@@ -4,9 +4,9 @@
 #import <Shadow.h>
 #import <stdint.h>
 
-// Hot hook paths share one cached, immortal Shadow singleton. Store the
-// pointer as an integer because this toolchain rejects atomic ObjC pointers
-// under ARC.
+// Per-translation-unit atomic cache of the immortal Shadow singleton; the
+// pointer is stored as an integer because the toolchain rejects atomic ObjC
+// pointers under ARC.
 static inline Shadow *shdw_shadow_instance(void) {
   static uintptr_t instance = 0;
   Shadow *cached =

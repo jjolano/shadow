@@ -5,6 +5,9 @@
 
 @class SHDWHookSession;
 
+// TalsecRuntime image suffix shared by detector autodetection and the adapter.
+#define SHDW_FREERASP_IMAGE_SUFFIX "/TalsecRuntime.framework/TalsecRuntime"
+
 typedef NS_OPTIONS(NSUInteger, SHDWUniversalFeatures) {
   SHDWUniversalFeatureImageRebinding = 1 << 0,
   SHDWUniversalFeatureFilesystemMetadata = 1 << 1,

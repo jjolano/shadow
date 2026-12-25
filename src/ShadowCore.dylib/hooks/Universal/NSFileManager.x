@@ -271,8 +271,8 @@ static NSArray* shdw_enumerator_filter_all(NSArray* array, NSString* base) {
 // runs inside the internal scope so Shadow's own opendir/readdir hooks pass
 // it through unfiltered. Depth-capped; fails open (NO) on any error, since
 // the site's root check already denied the directly-restricted case.
-static BOOL shdw_has_restricted_descendant_internal(NSString* path, NSDictionary* options, int depth, BOOL nofollow) {
-    if(!path || depth > 64) {
+static BOOL shdw_has_restricted_descendant_internal(NSString* path, NSDictionary* options, int depth, BOOL nofollow, NSUInteger* budget) {
+    if(!path || depth > 64 || *budget == 0) {
         return NO;
     }
 
@@ -287,11 +287,12 @@ static BOOL shdw_has_restricted_descendant_internal(NSString* path, NSDictionary
         if(dir) {
             struct dirent* entry;
 
-            while((entry = readdir(dir)) != NULL) {
+            while(*budget > 0 && (entry = readdir(dir)) != NULL) {
                 if(entry->d_name[0] == '.' && (entry->d_name[1] == '\0'
                     || (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
                     continue;
                 }
+                --*budget;
 
                 // Per-entry pool: a wide/deep tree would otherwise pile up the
                 // child strings and every isPathRestricted: temporary until the
@@ -309,7 +310,7 @@ static BOOL shdw_has_restricted_descendant_internal(NSString* path, NSDictionary
                     if(shdw_foundation_path_denied([NSFileManager defaultManager], absoluteChild, options, nofollow)) {
                         restricted = YES;
                     } else if(lstat(child.UTF8String, &st) == 0 && S_ISDIR(st.st_mode)
-                        && shdw_has_restricted_descendant_internal(child, options, depth + 1, nofollow)) {
+                        && shdw_has_restricted_descendant_internal(child, options, depth + 1, nofollow, budget)) {
                         restricted = YES;
                     }
                 }
@@ -329,40 +330,39 @@ static BOOL shdw_has_restricted_descendant_internal(NSString* path, NSDictionary
 }
 
 static BOOL shdw_has_restricted_descendant(NSString* path, NSDictionary* options, BOOL nofollow) {
-    return shdw_has_restricted_descendant_internal(path, options, 0, nofollow);
+    // ponytail: 4096-entry fail-open ceiling; use an indexed policy for larger trees.
+    NSUInteger budget = 4096;
+    return shdw_has_restricted_descendant_internal(path, options, 0, nofollow, &budget);
 }
 
-%group shadowhook_NSFileManager
-%hook NSDirectoryEnumerator
-- (NSArray *)allObjects __attribute__((annotate("hookkit:allow_inherited"))) {
-    // C0-2: filter unconditionally — app, detector, and system-framework
-    // callers (Foundation forwarding, for-in mediation) all get the same
-    // filtered stream; only Shadow-internal scopes see truth, and Shadow
-    // does not enumerate through NSDirectoryEnumerator.
-    NSString* base = shdw_enumerator_base(self);
+// The enumerator hooks below run these bodies for both concrete classes; the
+// block calls the hooked class's own original. They filter unconditionally:
+// app, detector, and system-framework callers (Foundation forwarding, for-in
+// mediation) all get the same filtered stream, and Shadow itself does not
+// enumerate through NSDirectoryEnumerator.
+static NSArray* shdw_enumerator_all(id enumerator, NSArray* (^original)(void)) {
+    NSString* base = shdw_enumerator_base(enumerator);
 
     if([_shadow isPathRestricted:base]) {
         return @[];
     }
 
-    NSArray* result = %orig;
-
-    return shdw_enumerator_filter_all(result, base);
+    return shdw_enumerator_filter_all(original(), base);
 }
 
-- (id)nextObject __attribute__((annotate("hookkit:allow_inherited"))) {
-    NSString* base = shdw_enumerator_base(self);
-    NSDictionary* childOptions = shdw_enumerator_child_options(self, base);
+static id shdw_enumerator_next(id enumerator, id (^original)(void)) {
+    NSString* base = shdw_enumerator_base(enumerator);
+    NSDictionary* childOptions = shdw_enumerator_child_options(enumerator, base);
 
     if([_shadow isPathRestricted:base]) {
         return nil;
     }
 
-    id result = %orig;
+    id result = original();
 
     // keep looping until we get something unrestricted or nil
     while(result && shdw_enumerator_item_hidden(result, base, childOptions)) {
-        result = %orig;
+        result = original();
     }
 
     return result;
@@ -370,21 +370,21 @@ static BOOL shdw_has_restricted_descendant(NSString* path, NSDictionary* options
 
 // Fast enumeration (for…in) bypasses nextObject, so it needs its own filter.
 // ABI notes: the runtime zeroes the NSFastEnumerationState before the first
-// call and reads itemsPtr/mutationsPtr after each call; %orig advances
+// call and reads itemsPtr/mutationsPtr after each call; the original advances
 // state->state (an opaque cursor) with every batch. The producer may return
 // its batch through stackbuf or through its own itemsPtr storage, and an
 // external batch may be larger than len. Read itemsPtr, compact from it, and
 // use stackbuf only when the fetched or kept count fits; retain per-state
 // storage for larger batches. A batch that filters to zero must NOT return 0
-// (that terminates enumeration), so we loop: fetch again — %orig continues
-// from the cursor it just advanced — until we have at least one item or
-// %orig reports end-of-stream.
+// (that terminates enumeration), so we loop: fetch again — the original
+// continues from the cursor it just advanced — until we have at least one
+// item or it reports end-of-stream.
 // The buffer type mirrors the SDK's NSFastEnumeration declaration
 // (id __unsafe_unretained): the enumerator's objects are borrowed, not
-// owned, and __unsafe_unenumerated is not a keyword in this toolchain.
-- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained *)stackbuf count:(NSUInteger)len __attribute__((annotate("hookkit:allow_inherited"))) {
-    NSString* base = shdw_enumerator_base(self);
-    NSDictionary* childOptions = shdw_enumerator_child_options(self, base);
+// owned.
+static NSUInteger shdw_enumerator_count(id enumerator, NSFastEnumerationState* state, id __unsafe_unretained* stackbuf, NSUInteger len, NSUInteger (^original)(void)) {
+    NSString* base = shdw_enumerator_base(enumerator);
+    NSDictionary* childOptions = shdw_enumerator_child_options(enumerator, base);
 
     if([_shadow isPathRestricted:base]) {
         return 0;
@@ -393,9 +393,9 @@ static BOOL shdw_has_restricted_descendant(NSString* path, NSDictionary* options
     NSUInteger filteredCount = 0;
 
     while(filteredCount == 0) {
-        shdw_enumerator_batch_release(self, state);
+        shdw_enumerator_batch_release(enumerator, state);
         state->itemsPtr = stackbuf;
-        NSUInteger fetched = %orig(state, stackbuf, len);
+        NSUInteger fetched = original();
 
         if(fetched == 0) {
             return 0;
@@ -424,7 +424,7 @@ static BOOL shdw_has_restricted_descendant(NSString* path, NSDictionary* options
                 memcpy(stackbuf, filtered, filteredCount * sizeof(id));
                 state->itemsPtr = stackbuf;
             } else {
-                shdw_enumerator_batch_store(self, state, storage);
+                shdw_enumerator_batch_store(enumerator, state, storage);
                 state->itemsPtr = filtered;
             }
         }
@@ -432,29 +432,30 @@ static BOOL shdw_has_restricted_descendant(NSString* path, NSDictionary* options
 
     return filteredCount;
 }
+
+%group shadowhook_NSFileManager
+%hook NSDirectoryEnumerator
+- (NSArray *)allObjects __attribute__((annotate("hookkit:allow_inherited"))) {
+    return shdw_enumerator_all(self, ^{
+        return %orig;
+    });
+}
+
+- (id)nextObject __attribute__((annotate("hookkit:allow_inherited"))) {
+    return shdw_enumerator_next(self, ^{
+        return %orig;
+    });
+}
+
+- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained *)stackbuf count:(NSUInteger)len __attribute__((annotate("hookkit:allow_inherited"))) {
+    return shdw_enumerator_count(self, state, stackbuf, len, ^{ return %orig(state, stackbuf, len); });
+}
 %end
 
 
 %hook NSFileManager
 - (BOOL)fileExistsAtPath:(NSString *)path __attribute__((annotate("hookkit:allow_inherited"))) {
     BOOL ext = isCallerExternal();
-    // Resolve-stable fast lane (see replaced_access in libc.x): pin the
-    // object so a planted link hides like its target, plus the bounded
-    // post on TRUE results. Ruleset verdicts are not consulted on this
-    // lane, exactly as before.
-    if(shdw_is_fast_allowed_nspath(path) && ext) {
-        const char* cpath = [path fileSystemRepresentation];
-        if(cpath && shdw_path_needs_verify(cpath) && shdw_verify_open_hidden(AT_FDCWD, cpath) == -1) {
-            return NO;
-        }
-        BOOL r = %orig;
-        // Fallback verdict for the TRUE shape (see shdw_at_post_verify
-        // in policy/PathPolicy.m).
-        if(r && cpath && shdw_at_post_verify(AT_FDCWD, cpath) != SHDW_POST_ADMIT) {
-            return NO;
-        }
-        return r;
-    }
     if(ext && (SHDWAdapterPathIsHidden(path) ||
        [_shadow isPathRestricted:path options:_shdw_optionsForAbsolute(self, [path isAbsolutePath])])) {
         return NO;
@@ -464,24 +465,6 @@ static BOOL shdw_has_restricted_descendant(NSString* path, NSDictionary* options
 }
 - (BOOL)fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory __attribute__((annotate("hookkit:allow_inherited"))) {
     BOOL ext = isCallerExternal();
-    // Resolve-stable fast lane (see the sibling above).
-    if(shdw_is_fast_allowed_nspath(path) && ext) {
-        const char* cpath = [path fileSystemRepresentation];
-        if(cpath && shdw_path_needs_verify(cpath) && shdw_verify_open_hidden(AT_FDCWD, cpath) == -1) {
-            if(isDirectory) {
-                *isDirectory = NO;
-            }
-            return NO;
-        }
-        BOOL r = %orig;
-        if(r && cpath && shdw_at_post_verify(AT_FDCWD, cpath) != SHDW_POST_ADMIT) {
-            if(isDirectory) {
-                *isDirectory = NO;
-            }
-            return NO;
-        }
-        return r;
-    }
     if(ext && (SHDWAdapterPathIsHidden(path) ||
        [_shadow isPathRestricted:path options:_shdw_optionsForAbsolute(self, [path isAbsolutePath])])) {
         // Out-param leak: the directory bit must not survive the hiding.
@@ -588,17 +571,8 @@ static BOOL shdw_has_restricted_descendant(NSString* path, NSDictionary* options
     }
     
     NSArray* result = %orig;
-    
-    if(result) {
-        result = [Shadow filterPathArray:result restricted:NO options:@{kShadowRestrictionWorkingDir : path}];
-        // The ruleset filter cannot see loader-visible objects by design.
-        NSString* base = path;
-        result = [result objectsAtIndexes:[result indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL* stop) {
-            return ![obj isKindOfClass:[NSString class]] || !shdw_enumerated_entry_hidden(base, obj);
-        }]];
-    }
 
-    return result;
+    return shdw_enumerator_filter_all(result, path);
 }
 
 - (NSDirectoryEnumerator<NSURL *> *)enumeratorAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray<NSURLResourceKey> *)keys options:(NSDirectoryEnumerationOptions)mask errorHandler:(BOOL (^)(NSURL *url, NSError *error))handler __attribute__((annotate("hookkit:allow_inherited"))) {
@@ -618,14 +592,14 @@ static BOOL shdw_has_restricted_descendant(NSString* path, NSDictionary* options
         // Suppress errors for restricted entries: the app handler must not
         // learn about (or be able to react to) hidden subtrees.
         if(shdw_enumerated_url_hidden(childURL, basePath) || [_shadow isURLRestricted:childURL options:nil]) {
-            return NO;  // continue enumeration, do not call the app handler
+            return YES;  // continue enumeration without calling the app handler
         }
 
         if(handler) {
             return handler(childURL, childError);
         }
 
-        return NO;
+        return YES; // continue by default when no handler was supplied
     };
     NSDirectoryEnumerator* result = %orig(url, keys, mask, filteredHandler);
     
@@ -672,17 +646,8 @@ static BOOL shdw_has_restricted_descendant(NSString* path, NSDictionary* options
     }
     
     NSArray* result = %orig;
-    
-    if(result) {
-        result = [Shadow filterPathArray:result restricted:NO options:@{kShadowRestrictionWorkingDir : path}];
-        // The ruleset filter cannot see loader-visible objects by design.
-        NSString* base = path;
-        result = [result objectsAtIndexes:[result indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL* stop) {
-            return ![obj isKindOfClass:[NSString class]] || !shdw_enumerated_entry_hidden(base, obj);
-        }]];
-    }
 
-    return result;
+    return shdw_enumerator_filter_all(result, path);
 }
 
 - (NSArray<NSString *> *)subpathsAtPath:(NSString *)path __attribute__((annotate("hookkit:allow_inherited"))) {
@@ -695,16 +660,8 @@ static BOOL shdw_has_restricted_descendant(NSString* path, NSDictionary* options
     }
     
     NSArray* result = %orig;
-    if(result) {
-        result = [Shadow filterPathArray:result restricted:NO options:@{kShadowRestrictionWorkingDir : path}];
-        // The ruleset filter cannot see loader-visible objects by design.
-        NSString* base = path;
-        result = [result objectsAtIndexes:[result indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL* stop) {
-            return ![obj isKindOfClass:[NSString class]] || !shdw_enumerated_entry_hidden(base, obj);
-        }]];
-    }
 
-    return result;
+    return shdw_enumerator_filter_all(result, path);
 }
 
 - (void)getFileProviderServicesForItemAtURL:(NSURL *)url completionHandler:(void (^)(NSDictionary *services, NSError *error))completionHandler __attribute__((annotate("hookkit:allow_inherited"))) {
@@ -859,17 +816,8 @@ static NSString* _shdw_resolveLinkDestination(NSString* linkPath, NSString* dest
     }
     
     NSArray* result = %orig;
-    
-    if(result) {
-        result = [Shadow filterPathArray:result restricted:NO options:@{kShadowRestrictionWorkingDir : path}];
-        // The ruleset filter cannot see loader-visible objects by design.
-        NSString* base = path;
-        result = [result objectsAtIndexes:[result indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL* stop) {
-            return ![obj isKindOfClass:[NSString class]] || !shdw_enumerated_entry_hidden(base, obj);
-        }]];
-    }
 
-    return result;
+    return shdw_enumerator_filter_all(result, path);
 }
 
 - (NSString *)pathContentOfSymbolicLinkAtPath:(NSString *)path __attribute__((annotate("hookkit:allow_inherited"))) {
@@ -1071,7 +1019,7 @@ static NSString* _shdw_resolveLinkDestination(NSString* linkPath, NSString* dest
     if(isCallerExternal()) {
         // Link location: write intent — a probe creating a link at a
         // restricted path must be denied even when the target is absent.
-        NSDictionary* writeOptions = @{kShadowRestrictionOperation : kShadowRestrictionOpWrite};
+        NSDictionary* writeOptions = shdw_restriction_write_options();
 
         if([_shadow isURLRestricted:url options:writeOptions]) {
             if(error) {
@@ -1301,7 +1249,7 @@ static NSString* _shdw_resolveLinkDestination(NSString* linkPath, NSString* dest
     if(isCallerExternal()) {
         // create:YES writes the directory (possibly creating it), so the
         // probe is classified with write intent; read intent otherwise.
-        NSDictionary* options = shouldCreate ? @{kShadowRestrictionOperation : kShadowRestrictionOpWrite} : nil;
+        NSDictionary* options = shouldCreate ? shdw_restriction_write_options() : nil;
 
         if(url && [_shadow isURLRestricted:url options:options]) {
             if(error) {
@@ -1359,83 +1307,19 @@ static NSString* _shdw_resolveLinkDestination(NSString* linkPath, NSString* dest
 %group shadowhook_NSURLDirectoryEnumerator
 %hook NSURLDirectoryEnumerator
 - (NSArray *)allObjects __attribute__((annotate("hookkit:allow_inherited"))) {
-    NSString* base = shdw_enumerator_base(self);
-
-    if([_shadow isPathRestricted:base]) {
-        return @[];
-    }
-
-    NSArray* result = %orig;
-
-    return shdw_enumerator_filter_all(result, base);
+    return shdw_enumerator_all(self, ^{
+        return %orig;
+    });
 }
 
 - (id)nextObject __attribute__((annotate("hookkit:allow_inherited"))) {
-    NSString* base = shdw_enumerator_base(self);
-    NSDictionary* childOptions = shdw_enumerator_child_options(self, base);
-
-    if([_shadow isPathRestricted:base]) {
-        return nil;
-    }
-
-    id result = %orig;
-
-    while(result && shdw_enumerator_item_hidden(result, base, childOptions)) {
-        result = %orig;
-    }
-
-    return result;
+    return shdw_enumerator_next(self, ^{
+        return %orig;
+    });
 }
 
 - (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained *)stackbuf count:(NSUInteger)len __attribute__((annotate("hookkit:allow_inherited"))) {
-    NSString* base = shdw_enumerator_base(self);
-    NSDictionary* childOptions = shdw_enumerator_child_options(self, base);
-
-    if([_shadow isPathRestricted:base]) {
-        return 0;
-    }
-
-    NSUInteger filteredCount = 0;
-
-    while(filteredCount == 0) {
-        shdw_enumerator_batch_release(self, state);
-        state->itemsPtr = stackbuf;
-        NSUInteger fetched = %orig(state, stackbuf, len);
-
-        if(fetched == 0) {
-            return 0;
-        }
-
-        id __unsafe_unretained* batch = state->itemsPtr ? state->itemsPtr : stackbuf;
-
-        if(fetched <= len) {
-            filteredCount = shdw_enumerator_compact(batch, stackbuf, fetched, base, childOptions);
-            state->itemsPtr = stackbuf;
-        } else {
-            NSMutableData* storage = shdw_enumerator_batch_alloc(fetched);
-
-            if(!storage) {
-                return 0;
-            }
-
-            id __unsafe_unretained* filtered = (id __unsafe_unretained*)storage.mutableBytes;
-            filteredCount = shdw_enumerator_compact(batch, filtered, fetched, base, childOptions);
-
-            if(filteredCount == 0) {
-                continue;
-            }
-
-            if(filteredCount <= len) {
-                memcpy(stackbuf, filtered, filteredCount * sizeof(id));
-                state->itemsPtr = stackbuf;
-            } else {
-                shdw_enumerator_batch_store(self, state, storage);
-                state->itemsPtr = filtered;
-            }
-        }
-    }
-
-    return filteredCount;
+    return shdw_enumerator_count(self, state, stackbuf, len, ^{ return %orig(state, stackbuf, len); });
 }
 %end
 %end
@@ -1528,9 +1412,7 @@ void shdw_universal_feature_symbolic_links(SHDWHookSession* hooks) {
 %end
 
 static void *gShadowFileExistsOrig = NULL;
-static void *gShadowFileExistsHook = NULL;
 void* shdw_universal_file_exists_original(void) { return gShadowFileExistsOrig; }
-void* shdw_universal_file_exists_replacement(void) { return gShadowFileExistsHook; }
 
 static void *gShadowReadableOrig = NULL;
 void* shdw_universal_readable_file_original(void) { return gShadowReadableOrig; }
@@ -1549,7 +1431,6 @@ void shdw_universal_filesystem_objc(SHDWHookSession* hooks) {
     if(objc_getClass("NSURLDirectoryEnumerator")) {
         %init(shadowhook_NSURLDirectoryEnumerator);
     }
-    if (fm) gShadowFileExistsHook = (void*)method_getImplementation(fm);
     if (!gShadowFileExistsOrig) {
         IMP orig = SHDWOriginalImplementationForMethod(fm);
         if (orig) gShadowFileExistsOrig = (void*)orig;

@@ -66,6 +66,7 @@ char ***shdw_env_filtered_snapshot(char **raw);
 extern char **shdw_env_published_array;
 void shdw_env_capture_real_environ(char ***realCell);
 void shdw_env_publish_filtered(void);
+void shdw_env_path_cache_invalidate(void);
 // The real, unfiltered environ (Shadow's own reads / child spawns): the
 // `environ` symbol is rebound process-wide to the filtered copy, so internal
 // callers that need the true array (with DYLD_INSERT_LIBRARIES for systemhook)

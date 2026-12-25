@@ -317,18 +317,8 @@
   if (indexPath.section == 0 && indexPath.row == 1)
     [self checkForUpdates:nil];
   else if (indexPath.section == 2 && indexPath.row == 1 && releaseURL &&
-           !fetchingLatestVersion) {
-    UIApplication *application = [UIApplication sharedApplication];
-    if ([application
-            respondsToSelector:@selector(openURL:options:completionHandler:)]) {
-      [application openURL:releaseURL options:@{} completionHandler:nil];
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      [application openURL:releaseURL];
-#pragma clang diagnostic pop
-    }
-  }
+           !fetchingLatestVersion)
+    SHDWOpenURL(releaseURL);
 }
 
 - (void)dealloc {

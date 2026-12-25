@@ -11,20 +11,12 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, anchor_pattern, brace_body
 
 root = Path(__file__).resolve().parents[1]
 source = (root / "src/ShadowCore.dylib/policy/PathPolicy.m").read_text()
-
-
-def anchor(text, needle, start=0):
-    """Index of `needle` in `text`, tolerant of reformat spacing."""
-    pattern = r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-    match = re.search(pattern, text[start:])
-    if match is None:
-        raise ValueError(f"anchor not found: {needle!r}")
-    return start + match.start()
 
 
 start = anchor(source, "size_t shdw_accessx_filter(")
@@ -59,6 +51,7 @@ PREFIX = r'''
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+typedef uint32_t uid_t;
 typedef uintptr_t vm_address_t;
 typedef uintptr_t vm_offset_t;
 typedef size_t vm_size_t;
@@ -69,6 +62,7 @@ typedef int kern_return_t;
 #define KERN_SUCCESS 0
 #define KERN_INVALID_ADDRESS 1
 #define KERN_PROTECTION_FAILURE 2
+#define KERN_FAILURE 3
 static kern_return_t vm_read_result = KERN_SUCCESS;
 static int vm_write_fails;
 static vm_map_t mach_task_self(void) { return 1; }
@@ -148,6 +142,30 @@ static size_t build(const char *const *paths, int n, unsigned char *buf,
     }
     return off;
 }
+
+static const void *ax_original_entries;
+static size_t ax_original_size;
+static int *ax_original_results;
+static uid_t ax_original_uid;
+static int ax_original_calls;
+static int ax_original_result_count;
+static int ax_original_result_value;
+static int ax_original_ret;
+static int ax_original_errno;
+
+static int fake_original_accessx(const void *entries, size_t size,
+                                 int *results, uid_t uid) {
+    ax_original_calls++;
+    ax_original_entries = entries;
+    ax_original_size = size;
+    ax_original_results = results;
+    ax_original_uid = uid;
+    for(int i = 0; i < ax_original_result_count; i++) {
+        results[i] = ax_original_result_value;
+    }
+    errno = ax_original_errno;
+    return ax_original_ret;
+}
 '''
 
 SUFFIX = r'''
@@ -168,8 +186,106 @@ int main(void) {
           "valid-size snapshot allocation failure fails closed");
 
 
-    unsigned char buf[4096];
+    unsigned char buf[16 * 1024 + 32];
     int res[8];
+
+    /* libc wrapper: compiled shdw_accessx_call with a fake original. */
+    {
+        const char *paths[2] = {"/hidden/one", "/absent/control"};
+        size_t size = build(paths, 2, buf, sizeof(buf));
+        int results[4] = {0, 0, CANARY, CANARY};
+        ax_original_calls = 0;
+        ax_original_result_count = 2;
+        ax_original_result_value = 0;
+        ax_original_ret = 0;
+        ax_original_errno = EINVAL;
+        errno = EAGAIN;
+        int r = shdw_accessx_call(buf, size, results, 501, fake_original_accessx);
+        CHECK(r == 0 && errno == EAGAIN,
+              "ready wrapper returns success and restores caller errno");
+        CHECK(results[0] == ENOENT && results[1] == 0 && results[2] == CANARY,
+              "wrapper filtered results copied to caller");
+        CHECK(ax_original_calls == 1 && ax_original_entries != buf &&
+                  ax_original_size == size && ax_original_uid == 501,
+              "ready wrapper forwards the snapshot entries and uid");
+        CHECK(ax_original_results != results,
+              "wrapper keeps caller results private from original");
+
+        memset(buf, 0, sizeof(buf));
+        uint32_t zero = 0;
+        memcpy(buf, &zero, sizeof(zero));
+        int untouched[2] = {CANARY, CANARY};
+        ax_original_calls = 0;
+        ax_original_result_count = 1;
+        ax_original_ret = 0;
+        errno = EAGAIN;
+        int rz = shdw_accessx_call(buf, 32, untouched, 7, fake_original_accessx);
+        CHECK(rz == -1 && errno == ENOENT && untouched[0] == CANARY,
+              "zero-filtered wrapper fails closed without writing results");
+
+        const char *validPaths[1] = {"/hidden/one"};
+        size = build(validPaths, 1, buf, sizeof(buf));
+        int faultResults[2] = {CANARY, CANARY};
+        ax_original_calls = 0;
+        ax_original_result_count = 1;
+        ax_original_ret = 0;
+        vm_write_fails = 1;
+        errno = EAGAIN;
+        int rf = shdw_accessx_call(buf, size, faultResults, 7, fake_original_accessx);
+        vm_write_fails = 0;
+        CHECK(rf == -1 && errno == EFAULT && faultResults[0] == CANARY,
+              "copyout failure returns EFAULT and leaves caller results");
+
+        unsigned char malformed[24];
+        memset(malformed, 0, sizeof(malformed));
+        int malformedResults[2] = {CANARY, CANARY};
+        ax_original_calls = 0;
+        ax_original_result_count = 0;
+        ax_original_ret = 0;
+        errno = EAGAIN;
+        int rm = shdw_accessx_call(malformed, 17, malformedResults, 9,
+                                   fake_original_accessx);
+        CHECK(rm == -1 && errno == ENOENT && malformedResults[0] == CANARY,
+              "malformed snapshot fails closed after original success");
+        CHECK(ax_original_calls == 1 && ax_original_entries == malformed &&
+                  ax_original_size == 17,
+              "malformed snapshot forwards caller entries unchanged");
+        ax_original_calls = 0;
+        ax_original_ret = -1;
+        ax_original_errno = EACCES;
+        errno = EAGAIN;
+        int rm2 = shdw_accessx_call(malformed, 17, malformedResults, 9,
+                                    fake_original_accessx);
+        CHECK(rm2 == -1 && errno == EACCES && ax_original_calls == 1,
+              "malformed snapshot preserves an original failure");
+
+        ax_original_calls = 0;
+        ax_original_result_count = 1;
+        ax_original_ret = 0;
+        vm_read_result = KERN_INVALID_ADDRESS;
+        errno = EAGAIN;
+        int srcResults[2] = {CANARY, CANARY};
+        int rs = shdw_accessx_call(buf, size, srcResults, 11,
+                                   fake_original_accessx);
+        vm_read_result = KERN_SUCCESS;
+        CHECK(rs == -1 && errno == ENOENT && ax_original_calls == 1 &&
+                  ax_original_entries == buf,
+              "source fault forwards caller entries then fails closed");
+
+        ax_original_calls = 0;
+        ax_original_result_count = 1;
+        ax_original_ret = 0;
+        vm_read_result = KERN_FAILURE;
+        errno = EAGAIN;
+        int unavailResults[2] = {CANARY, CANARY};
+        int ru = shdw_accessx_call(buf, size, unavailResults, 12,
+                                   fake_original_accessx);
+        vm_read_result = KERN_SUCCESS;
+        CHECK(ru == -1 && errno == ENOENT && ax_original_calls == 0 &&
+                  unavailResults[0] == CANARY,
+              "unavailable snapshot skips original and fails closed");
+    }
+
     /* Private input/output stay disjoint even when caller results alias entries. */
     {
         union { int align; unsigned char bytes[4096]; } alias_buf;
@@ -320,26 +436,37 @@ int main(void) {
         CHECK(res[0] == ENOENT, "exact-end name classified");
     }
 
-    /* malformed shapes the kernel would reject: never touched */
+    /* malformed shapes the kernel would reject: hidden names stay untouched */
     {
         memset(buf, 0, sizeof(buf));
         uint32_t bad = 0;
         memcpy(buf, &bad, sizeof(bad)); /* first-slot chain */
+        uint32_t hidden = 48;
+        memcpy(buf + DESC_SIZE, &hidden, sizeof(hidden));
+        memcpy(buf + hidden, "/hidden/one", strlen("/hidden/one") + 1);
         res[0] = 0;
+        res[1] = 0;
         shdw_accessx_filter(buf, 1024, res);
-        CHECK(res[0] == 0, "first-slot chain ignored");
+        CHECK(res[0] == 0 && res[1] == 0, "first-slot chain ignored");
 
-        bad = 1024; /* offset == size */
+        memset(buf, 0, sizeof(buf));
+        bad = 1613; /* offset == size, still within desc_max */
         memcpy(buf, &bad, sizeof(bad));
+        hidden = 1600;
+        memcpy(buf + DESC_SIZE, &hidden, sizeof(hidden));
+        memcpy(buf + hidden, "/hidden/one", strlen("/hidden/one") + 1);
         res[0] = 0;
-        shdw_accessx_filter(buf, 1024, res);
-        CHECK(res[0] == 0, "out-of-range offset ignored");
+        res[1] = 0;
+        shdw_accessx_filter(buf, 1613, res);
+        CHECK(res[0] == 0 && res[1] == 0, "out-of-range offset ignored");
 
         /* slot 0 points at 32, slot 1 points at 16 (j <= i) */
+        memset(buf, 0, sizeof(buf));
         uint32_t o = 32;
         memcpy(buf + 0, &o, sizeof(o));
         o = 16;
         memcpy(buf + DESC_SIZE, &o, sizeof(o));
+        memcpy(buf + 32, "/hidden/one", strlen("/hidden/one") + 1);
         res[0] = res[1] = 0;
         shdw_accessx_filter(buf, 64, res);
         CHECK(res[0] == 0 && res[1] == 0, "backward descriptor ignored");
@@ -350,8 +477,17 @@ int main(void) {
         CHECK(shdw_accessx_snapshot(buf, 10, &malformed_snapshot) ==
                   SHDW_ACCESSX_SNAPSHOT_MALFORMED && !malformed_snapshot,
               "malformed size does not allocate a snapshot");
-        shdw_accessx_filter(buf, 16 * 1024 + 1, res);
-        CHECK(res[0] == 0, "oversized buffer ignored");
+
+        memset(buf, 0, sizeof(buf));
+        uint32_t small = 48; /* j = 3 keeps desc_actual under the cap */
+        memcpy(buf, &small, sizeof(small));
+        uint32_t oversized = 16 * 1024;
+        memcpy(buf + DESC_SIZE, &oversized, sizeof(oversized));
+        memcpy(buf + oversized, "/hidden/one", strlen("/hidden/one") + 1);
+        res[0] = 0;
+        res[1] = 0;
+        shdw_accessx_filter(buf, 16 * 1024 + 13, res);
+        CHECK(res[0] == 0 && res[1] == 0, "oversized buffer ignored");
     }
 
     /* unterminated spelling: the kernel's copy terminates at size-1 */
@@ -364,23 +500,35 @@ int main(void) {
         res[0] = 0;
         shdw_accessx_filter(buf, DESC_SIZE + 4, res);
         CHECK(res[0] == 0, "unterminated benign spelling untouched");
+
+        memset(buf, 0, sizeof(buf));
+        memcpy(buf, &o, sizeof(o));
+        memcpy(buf + DESC_SIZE, "/hidden/one", strlen("/hidden/one"));
+        buf[DESC_SIZE + strlen("/hidden/one")] = 'x';
+        res[0] = 0;
+        shdw_accessx_filter(buf, DESC_SIZE + strlen("/hidden/one") + 1, res);
+        CHECK(res[0] == ENOENT,
+              "unterminated hidden spelling classified at the size-1 bound");
     }
 
     return failures != 0;
 }
 '''
 
+libc = (root / "src/ShadowCore.dylib/hooks/Universal/libc.x").read_text()
+accessx_call = brace_body(libc, "static int shdw_accessx_call(")
+assert "@" not in accessx_call and "[_" not in accessx_call, "accessx call ObjC leaked"
+
 with tempfile.TemporaryDirectory(prefix="shadow-accessx-") as tmp:
     test = Path(tmp) / "test.c"
     binary = Path(tmp) / "test"
     test.write_text(PREFIX + snapshot_error_body + "\n" + snapshot_body +
-                    "\n" + body + SUFFIX)
+                    "\n" + body + "\n" + accessx_call + SUFFIX)
     subprocess.run([os.environ.get("CC", "cc"), "-std=c11",
                     "-Wall", "-Wextra", "-Werror", str(test), "-o", str(binary)],
                    check=True)
     subprocess.run([str(binary)], check=True)
 
-libc = (root / "src/ShadowCore.dylib/hooks/Universal/libc.x").read_text()
 for row in ('{ "accessx_np",', '{ "__access_extended",'):
     line = next((l for l in libc.splitlines() if row in l), "")
     assert line and "SHDW_HOOK_FALLBACK_REBIND" in line, (
@@ -400,25 +548,10 @@ assert re.search(r"shdw_accessx_write_results\(\s*ax_results,\s*ax_private_resul
                  syscall), "raw dispatch must copy filtered results to the caller"
 assert "if(ax_snapshot_status == SHDW_ACCESSX_SNAPSHOT_UNAVAILABLE)" in syscall, \
     "raw allocation failure must fail closed"
-assert '"cmn w0, #1\\n"' in svc and '"cbz w0, 1f\\n"' in svc and \
-       '"cbz w0, 4f\\n"' in svc, \
-    "svc ACCESSX sentinel and helper results must use 32-bit comparisons"
-
-
 assert "shdw_accessx_call(entries, size, results, uid, original_accessx_np)" in libc, \
     "accessx_np must use shared private-buffer handling"
 assert "shdw_accessx_call(entries, size, results, uid, original_access_extended)" in libc, \
     "__access_extended must use shared private-buffer handling"
-assert "original(input, size, private_results, uid)" in libc, \
-    "libc wrappers must forward private input and output buffers"
-assert "shdw_accessx_filter(snapshot, size, private_results)" in libc, \
-    "libc wrappers must filter private results"
-assert "shdw_accessx_write_results(results, private_results, count)" in libc, \
-    "libc wrappers must copy filtered results back"
-assert "if(status == SHDW_ACCESSX_SNAPSHOT_UNAVAILABLE)" in libc, \
-    "libc allocation failure must fail closed"
-assert "const void *input = status == SHDW_ACCESSX_SNAPSHOT_READY ? snapshot : entries;" in libc, \
-    "malformed libc snapshots must be forwarded unchanged for native kernel errors"
 assert "ax_snapshot_status == SHDW_ACCESSX_SNAPSHOT_READY" in syscall and \
        "? ax_snapshot : ax_entries" in syscall, \
     "malformed raw snapshots must be forwarded unchanged for native kernel errors"

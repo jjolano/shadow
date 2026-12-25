@@ -2,7 +2,6 @@
 
 #import "../common.h"
 #import "SettingsMigration.h"
-#import <Shadow/JBPath.h>
 #import <Shadow/SHDWPlugin.h>
 
 static NSString *const kSHDWDetectorRunnerOverridesKey =

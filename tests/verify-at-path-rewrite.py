@@ -5,40 +5,14 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-
-
-def anchor_pattern(needle):
-    """Regex for `needle`, tolerant of reformat spacing.
-
-    These gates extract real bodies out of the hook sources and pin them. A
-    clang-format pass must not be able to break that, so the pattern matches
-    identifier/punctuation tokens separated by any whitespace, while the
-    token sequence itself stays exact.
-    """
-    return r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-
-
-def anchor(text, needle, start=0):
-    """Index of `needle` in `text`, tolerant of reformat spacing."""
-    match = re.search(anchor_pattern(needle), text[start:])
-    if match is None:
-        raise ValueError(f"anchor not found: {needle!r}")
-    return start + match.start()
-
-
-def pin_all(text, old, new):
-    """Replace every pinned occurrence, tolerant of reformat spacing.
-
-    Raises when the pin is gone, so a real rewrite still fails loudly."""
-    if re.search(anchor_pattern(old), text) is None:
-        raise ValueError(f"pinned snippet not found: {old!r}")
-    return re.sub(anchor_pattern(old), lambda _match: new, text)
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, brace_body, pin_all
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src/ShadowCore.dylib/hooks/Universal/libc.x"
+POLICY = ROOT / "src/ShadowCore.dylib/policy/PathPolicy.m"
 PATH_REWRITE = ROOT / "src/ShadowCore.dylib/hooks/Universal/path_rewrite.c"
 
 
@@ -50,7 +24,7 @@ def body(first, last):
     return source[start:anchor(source, last, start)]
 
 
-hook = body("static int (*original_fstatat)(int dirfd", "// readdir/readdir_r filtering")
+hook = body("static int (*original_fstatat)(int dirfd", "static BOOL shdw_dir_entry_external_hidden(")
 hook = pin_all(hook, "[_shadow isCPathRestricted:pathname]", "is_restricted(pathname)")
 
 prefix = r'''
@@ -109,11 +83,6 @@ static bool shdw_is_restricted_root(const char *path) {
     return path && !strcmp(path, "/restricted");
 }
 
-static bool fast_allowed;
-static bool shdw_is_fast_allowed_cpath(const char *path) {
-    (void)path;
-    return fast_allowed;
-}
 
 static bool shdw_path_is_external_hidden(const char *path) {
     (void)path;
@@ -440,29 +409,22 @@ int main(void) {
     }
     post_verify_result = SHDW_POST_ADMIT;
     assert(replaced_fstatat(42, fstatat_post, &st, 0) == 71 && sub_calls == 4);
-    need_verify = false;
-    // Resolve-stable fast lane: the access gate pins benign links like
-    // their targets and reports denials directly; gate-unavailable falls
-    // back to the original plus the shared re-verifier. The stat lane
-    // answers from the original plus the final link-appeared/vanish
-    // check (metadata only); ruleset verdicts stay unconsulted here.
-    fast_allowed = true;
+
+    // Non-zero fstatat flags break openat-equivalence: never substitute.
+    sub_calls = 0;
+    sub_result = 0;
+    assert(replaced_fstatat(42, fstatat_post, &st, AT_SYMLINK_NOFOLLOW) == 71 && sub_calls == 0);
+
+    // Fast-lane bypasses are gone: /tmp still goes through policy and the
+    // post-verify path, just like every other caller spelling.
     need_verify = true;
-    verify_gate_result = 0;
-    assert(replaced_access("/tmp/probe", F_OK) == 0);
-    verify_gate_result = -1;
+    post_hidden = false;
+    queries = 0;
+    assert(replaced_access("/tmp/probe", F_OK) == 0 && queries == 1);
+    post_hidden = true;
     assert(replaced_access("/tmp/probe", F_OK) == -1 && errno == ENOENT);
-    verify_gate_result = -2;
-    post_verify_result = SHDW_POST_ADMIT;
-    assert(replaced_access("/tmp/probe", F_OK) == 0);
-    post_verify_result = SHDW_POST_DENY_HIDDEN;
-    assert(replaced_access("/tmp/probe", F_OK) == -1 && errno == ENOENT);
-    post_verify_result = SHDW_POST_DENY_CONTRADICTION;
-    assert(replaced_access("/tmp/probe", F_OK) == -1 && errno == ENOENT);
-    post_verify_result = SHDW_POST_ADMIT;
-    verify_gate_result = 0;
-    // Fast stat lane: substitution answers, fallback re-verifies; ruleset
-    // verdicts stay unconsulted here.
+    post_hidden = false;
+
     sub_result = 0;
     memset(&st, 0, sizeof(st));
     assert(replaced_stat("/tmp/probe", &st) == 0);
@@ -484,8 +446,8 @@ int main(void) {
     assert(replaced_stat("/tmp/probe", &st) == -1 && errno == ENOENT);
     post_verify_result = SHDW_POST_DENY_CONTRADICTION;
     {
-        // Fast-lane fallback takes the same matched twin (identity from the
-        // answered buffer), not the admissibility-only shape.
+        // Fallback takes the matched twin (identity from the answered
+        // buffer), not the admissibility-only shape.
         struct stat before;
         memset(&before, 1, sizeof(before));
         memcpy(&st, &before, sizeof(st));
@@ -502,7 +464,6 @@ int main(void) {
         memset(&untouched, 1, sizeof(untouched));
         assert(!memcmp(&st, &untouched, sizeof(st)));
     }
-    fast_allowed = false;
     post_hidden = false;
     need_verify = false;
 
@@ -514,6 +475,10 @@ int main(void) {
 for first, last in [("static int (*original_access)", "static ssize_t (*original_readlink)"),
                     ("static int (*original_stat)", "static int (*original_lstat)")]:
     hook += pin_all(body(first, last), "[_shadow isCPathRestricted:pathname]", "is_restricted(pathname)")
+
+policy = POLICY.read_text()
+hook = "\n".join(brace_body(policy, signature) for signature in (
+    "static BOOL shdw_at_join(", "BOOL shdw_at_path_bundle_exempt(")) + "\n" + hook
 
 with tempfile.TemporaryDirectory(prefix="shadow-at-rewrite-") as tmp:
     test = Path(tmp) / "test.c"

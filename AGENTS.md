@@ -23,7 +23,7 @@
 - Requires `$THEOS` and HookKit in the lane-resolved location defined by `build-support/hookkit.mk` (CI provisioning: `.github/scripts/install-hookkit-theos.sh <lane>`).
 
 ## Test
-- Public host checks: `make -C tests test`; maintainer-script checks separately: `sh tests/MaintainerScriptTests.sh`. Prerequisites, individual checks, and CI coverage are in `tests/README.md`.
+- Public host checks: `make -C tests test` (includes maintainer-script checks). Prerequisites, individual checks, and CI coverage are in `tests/README.md`.
 - `scripts/check-compat.sh` runs automatically per lane in `build.sh build_lane` (it invokes `check-binary-compat.sh`); rerun manually only to debug a packaged .deb.
 
 ## Sources of truth

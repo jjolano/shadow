@@ -7,6 +7,7 @@ cd "$ROOT"
 
 # Lane matrix lives in one place; see build-support/lanes.sh.
 . "$ROOT/build-support/lanes.sh"
+. "$ROOT/build-support/hookkit.sh"
 
 PB=${PREBUILT_ROOT:-$ROOT/../prebuilt}
 CONTROL_VAR=_THEOS_DEB_PACKAGE_CONTROL_PATH
@@ -37,11 +38,8 @@ stage_deps() { # rootful-legacy|rootful-modern|rootless|roothide
         echo "missing $profile dependencies; run .github/scripts/build-deps.sh $profile" >&2
         return 1
     }
-    # HookKit framework dir is owned by build-support/hookkit.mk; consume its mapping.
-    local hookkit_dir
-    hookkit_dir=$(printf 'include %s\nshdw_print:\n\t@echo $(SHADOW_HOOKKIT_DIR)\n' \
-        "$ROOT/build-support/hookkit.mk" | make -f - THEOS="$THEOS" SHADOW_LANE="$profile" shdw_print)
-    local hookkit_theos="$hookkit_dir/HookKit.framework"
+    local hookkit_theos
+    hookkit_theos="$(shadow_hookkit_dir "$ROOT" "$profile")/HookKit.framework"
     [ -f "$hookkit_theos/HookKit" ] || {
         echo "missing Theos HookKit for $profile ($hookkit_theos); run 'make install-theos' in the HookKit repo" >&2
         return 1
@@ -90,16 +88,16 @@ stage_deps() { # rootful-legacy|rootful-modern|rootless|roothide
 # compiler a lane needs. macOS/Xcode compiles either ABI itself, so
 # theos_abi_args emits nothing there; on Linux it emits SDKBINPATH plus
 # IS_NEW_ABI=1, which wins on stock and roothide Theos alike.
-legacy_args() {
+legacy_args() { # sets ABI_ARGS for the old arm64e ABI
     theos_abi_require old rootful-legacy
-    mapfile -t LEGACY_ARGS < <(theos_abi_args old)
+    mapfile -t ABI_ARGS < <(theos_abi_args old)
 }
 
-modern_args() { # sets MODERN_ARGS for the new arm64e ABI
-    MODERN_ARGS=()
+modern_args() { # sets ABI_ARGS for the new arm64e ABI
+    ABI_ARGS=()
     [ "$(uname -s)" = Linux ] || return 0
     theos_abi_require new "${1:-modern lane}"
-    mapfile -t MODERN_ARGS < <(theos_abi_args new)
+    mapfile -t ABI_ARGS < <(theos_abi_args new)
 }
 
 prepare_scheme_framework() { # rootless|roothide
@@ -108,19 +106,10 @@ prepare_scheme_framework() { # rootless|roothide
     # derives ARCHS/TARGET/THEOS_PACKAGE_SCHEME from SHADOW_LANE -- so the scheme
     # matches the main build (a mismatch would leave stale caller objects compiled
     # without -DSHADOW_ROOTHIDE while JBPath.m recompiles empty).
-    make -C src/Shadow.framework "SHADOW_LANE=$lane" "${MAKE_PATHS[@]}" ${MODERN_ARGS[@]+"${MODERN_ARGS[@]}"}
+    make -C src/Shadow.framework "SHADOW_LANE=$lane" "${MAKE_PATHS[@]}" ${ABI_ARGS[@]+"${ABI_ARGS[@]}"}
     rm -rf "$LIBRARY_PATH/iphone/$lane/Shadow.framework"
     mkdir -p "$LIBRARY_PATH/iphone/$lane"
     cp -R src/Shadow.framework/.theos/obj/debug/Shadow.framework "$LIBRARY_PATH/iphone/$lane/"
-}
-
-last_package() {
-    local package
-    package=$(<.theos/last_package)
-    case "$package" in
-        /*) printf '%s\n' "$package" ;;
-        *) printf '%s/%s\n' "$ROOT" "$package" ;;
-    esac
 }
 
 copy_dependency_packages() { # profile
@@ -139,20 +128,12 @@ build_lane() { # profile
     make clean "SHADOW_LANE=$lane" "${MAKE_PATHS[@]}"
 
     case "$lane" in
-        rootful-legacy)
-            legacy_args
-            make package FINALPACKAGE=1 "SHADOW_LANE=$lane" "$CONTROL_VAR=$control" "${MAKE_PATHS[@]}" "${LEGACY_ARGS[@]}"
-            ;;
-        rootful-modern)
-            make package FINALPACKAGE=1 "SHADOW_LANE=$lane" "$CONTROL_VAR=$control" "${MAKE_PATHS[@]}" ${MODERN_ARGS[@]+"${MODERN_ARGS[@]}"}
-            ;;
-        rootless|roothide)
-            prepare_scheme_framework "$lane"
-            make package FINALPACKAGE=1 "SHADOW_LANE=$lane" "$CONTROL_VAR=$control" "${MAKE_PATHS[@]}" ${MODERN_ARGS[@]+"${MODERN_ARGS[@]}"}
-            ;;
+        rootful-legacy) legacy_args ;;
+        rootless|roothide) prepare_scheme_framework "$lane" ;;
     esac
+    make package FINALPACKAGE=1 "SHADOW_LANE=$lane" "$CONTROL_VAR=$control" "${MAKE_PATHS[@]}" ${ABI_ARGS[@]+"${ABI_ARGS[@]}"}
 
-    package=$(last_package)
+    package=$(shadow_last_package "$ROOT")
     destination="$ROOT/build/$(basename "$package")"
     cp -p "$package" "$destination"
     scripts/check-compat.sh "$lane" "$destination"
@@ -174,9 +155,9 @@ build_lane() { # profile
 build_quick() {
     stage_deps rootful-modern
     modern_args
-    make -C src/Shadow.framework SHADOW_LANE=rootful-modern "${MAKE_PATHS[@]}" ${MODERN_ARGS[@]+"${MODERN_ARGS[@]}"}
-    make -C src/Shadow.dylib SHADOW_LANE=rootful-modern "${MAKE_PATHS[@]}" ${MODERN_ARGS[@]+"${MODERN_ARGS[@]}"}
-    make -C src/ShadowCore.dylib SHADOW_LANE=rootful-modern "${MAKE_PATHS[@]}" ${MODERN_ARGS[@]+"${MODERN_ARGS[@]}"}
+    make -C src/Shadow.framework SHADOW_LANE=rootful-modern "${MAKE_PATHS[@]}" ${ABI_ARGS[@]+"${ABI_ARGS[@]}"}
+    make -C src/Shadow.dylib SHADOW_LANE=rootful-modern "${MAKE_PATHS[@]}" ${ABI_ARGS[@]+"${ABI_ARGS[@]}"}
+    make -C src/ShadowCore.dylib SHADOW_LANE=rootful-modern "${MAKE_PATHS[@]}" ${ABI_ARGS[@]+"${ABI_ARGS[@]}"}
 }
 
 case ${1:-all} in

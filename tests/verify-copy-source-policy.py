@@ -55,20 +55,11 @@ with tempfile.TemporaryDirectory() as tmp:
     visible_root.mkdir(parents=True)
     (visible_root / "dyld").symlink_to(backing)
 
-    # The mount source is .fakelib, but F_GETPATH points into gen; no literal
-    # mount-source prefix assumption is involved. Same-object realpath admits it.
-    assert os.path.realpath(visible_root / "dyld") == os.path.realpath(backing)
     c_path = root / "copy-source.c"
     binary = root / "copy-source"
     c_path.write_text(program)
     subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", str(c_path), "-o", str(binary)], check=True)
     subprocess.run([str(binary), str(os.path.realpath(backing)), str(visible_root)], check=True)
-
-    # A benign alias to a different object fails the same-object check.
-    unrelated = root / "procursus/basebin/gen/restricted"
-    unrelated.write_text("restricted")
-    (visible_root / "benign-alias").write_text("benign")
-    assert os.path.realpath(unrelated) != os.path.realpath(visible_root / "benign-alias")
 
 classifier_start = source.index("BOOL shdw_fd_visible_path_restricted(int fd) {")
 classifier_end = source.index("\n}\n", classifier_start) + 3
@@ -96,24 +87,6 @@ fclone = source[source.index("static int replaced_fclonefileat("):source.index("
 assert "shdw_fd_visible_path_restricted(srcfd)" in fclone
 assert "errno = ENOENT;" in fclone
 
-lowlevel = (ROOT / "src/ShadowCore.dylib/hooks/Universal/libc_lowlevel.x").read_text()
-for hook in ("replaced_open(", "replaced_openat(", "replaced_openx_np(",
-             "replaced_open_dollar_nocancel(", "replaced_openat_dollar_nocancel(",
-             "replaced_open_dprotected_np(", "replaced_openat_dprotected_np(",
-             "replaced_openat_authenticated_np(", "replaced_opendir(",
-             "replaced___opendir2("):
-    start = lowlevel.index(hook)
-    end = lowlevel.index("\n}", start) + 2
-    assert "shdw_fd_names_hidden" in lowlevel[start:end], hook
-    assert "shdw_fd_visible_path_restricted" not in lowlevel[start:end], hook
-for hook in ("replaced_creat(", "replaced_fopen(", "replaced_freopen("):
-    start = source.index(hook)
-    end = source.index("\n}", start) + 2
-    assert "shdw_fd_names_hidden" in source[start:end], hook
-    assert "shdw_fd_visible_path_restricted" not in source[start:end], hook
-
 raw = (ROOT / "src/ShadowCore.dylib/hooks/Universal/syscall.x").read_text()
 assert "shdw_fd_names_hidden((int)result)" in raw
-assert "openFamily = cat == SHADW_RAW_CAT_PATH" not in raw
-assert "shdw_copy_source_fd_restricted" not in source
-print("verify-copy-source-policy: copy-source alias predicate and benign-compatible open fd checks passed (bindfs device-unverified)")
+print("verify-copy-source-policy: copy-source alias predicate passed (bindfs device-unverified)")

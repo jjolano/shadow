@@ -60,31 +60,15 @@
 }
 
 - (void)openGitHub:(id)sender {
-  [self
-      openExternalURL:[NSURL
-                          URLWithString:@"https://github.com/jjolano/shadow"]];
+  SHDWOpenURL([NSURL URLWithString:@"https://github.com/jjolano/shadow"]);
 }
 
 - (void)openKofi:(id)sender {
-  [self openExternalURL:[NSURL URLWithString:@"https://ko-fi.com/jjolano"]];
+  SHDWOpenURL([NSURL URLWithString:@"https://ko-fi.com/jjolano"]);
 }
 
 - (void)openSponsors:(id)sender {
-  [self openExternalURL:
-            [NSURL URLWithString:@"https://github.com/sponsors/jjolano"]];
-}
-
-- (void)openExternalURL:(NSURL *)url {
-  UIApplication *application = [UIApplication sharedApplication];
-  if ([application
-          respondsToSelector:@selector(openURL:options:completionHandler:)]) {
-    [application openURL:url options:@{} completionHandler:nil];
-  } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [application openURL:url];
-#pragma clang diagnostic pop
-  }
+  SHDWOpenURL([NSURL URLWithString:@"https://github.com/sponsors/jjolano"]);
 }
 
 - (void)resetSettings:(id)sender {

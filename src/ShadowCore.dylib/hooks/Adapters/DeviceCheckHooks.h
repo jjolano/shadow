@@ -8,8 +8,8 @@
 // Result policy for accepted scalar encodings. (Object-returning rows always
 // return nil.)
 typedef NS_ENUM(uint8_t, DCHPolicy) {
-  DCHPolicyFalse = 0, // return NO / false / 0
-  DCHPolicyTrue = 1,  // return YES / true / 1
+  DCHPolicyFalse = 0,
+  DCHPolicyTrue = 1,
   // Fail-closed forgery: async completion receives stock-shaped
   // DCErrorFeatureUnsupported (nil result). See shdw_devicecheck forge note.
   DCHPolicyForgeUnsupported = 2,
@@ -34,16 +34,22 @@ typedef NS_OPTIONS(uint8_t, DCHTarget) {
 typedef struct {
   NSString *prefKey;
   DCHTarget target;
+  const char *classNames[3]; // classes whose hooks belong to this target
 } SHDWDeviceCheckTargetMapping;
 
 static const SHDWDeviceCheckTargetMapping kSHDWDeviceCheckTargets[] = {
-    {SHDWAdapterDTTJailbreakDetectionID, DCHTargetDTT},
-    {SHDWAdapterSafeDeviceID, DCHTargetSafeDevice},
-    {SHDWAdapterJailMonkeyID, DCHTargetJailMonkey},
+    {SHDWAdapterDTTJailbreakDetectionID,
+     DCHTargetDTT,
+     {"DTTJailbreakDetection", NULL}},
+    {SHDWAdapterSafeDeviceID,
+     DCHTargetSafeDevice,
+     {"SafeDeviceJailbreakDetection", "SafeDevicePlugin", NULL}},
+    {SHDWAdapterJailMonkeyID, DCHTargetJailMonkey, {"JailMonkey", NULL}},
 };
 static const NSUInteger kSHDWDeviceCheckTargetCount =
     sizeof(kSHDWDeviceCheckTargets) / sizeof(kSHDWDeviceCheckTargets[0]);
 
+DCHTarget shdw_devicecheck_target_for_class(const char *className);
 BOOL shdw_devicecheck_target_available(DCHTarget target);
 
 typedef struct {

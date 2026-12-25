@@ -1,6 +1,7 @@
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 #import "UniversalHooks.h"
+#import "sym_policy.h"
 #import "../../policy/EnvironmentPolicy.h"
 #import "../../policy/PathPolicy.h"
 
@@ -178,61 +179,37 @@ static int replaced___sigaction(int sig, const struct sigaction* act, struct sig
 // denied); reads with read intent. Relative paths resolve against the
 // process cwd, same as the *at family. Returns YES when the query must be
 // denied — the caller reports the normal positive denial (1).
-// One immutable options dict per operation kind (read vs write), built once:
-// no per-call NSMutableDictionary/NSString allocation. Relative paths get
-// the working-dir key from the process cwd, fetched ONCE and cached with the
-// dict; later relative queries reuse the existing cached cwd. The chdir/fchdir
-// hooks call shdw_sandbox_invalidate_cwd after a successful directory change,
-// so a relative query never resolves against a stale cwd.
-static char shdw_sandbox_cached_cwd[PATH_MAX];
-static NSDictionary* read_options = nil;
-static NSDictionary* write_options = nil;
-
-// Invalidates the cached process cwd (called by the chdir/fchdir hooks in
-// libc.x after a successful directory change): the next relative-path query
-// re-fetches getcwd and rebuilds the options dict.
-void shdw_sandbox_invalidate_cwd(void) {
-    shdw_sandbox_cached_cwd[0] = '\0';
-    read_options = nil;
-    write_options = nil;
-}
-
+// Base options are immutable singletons. Relative paths build one local
+// dictionary from a fresh getcwd, so chdir/fchdir cannot leave a stale cached
+// working directory and concurrent callers never mutate shared state.
 static NSDictionary* shdw_sandbox_check_options(BOOL is_write, BOOL needs_cwd) {
-    static dispatch_once_t read_once;
-    static dispatch_once_t write_once;
+    static dispatch_once_t once;
+    static NSDictionary* read_base = nil;
+    static NSDictionary* write_base = nil;
 
-    NSDictionary* options;
+    dispatch_once(&once, ^{
+        read_base = @{kShadowRestrictionOperation : kShadowRestrictionOpRead};
+        write_base = @{kShadowRestrictionOperation : kShadowRestrictionOpWrite};
+    });
 
-    if(is_write) {
-        dispatch_once(&write_once, ^{
-            write_options = @{kShadowRestrictionOperation : kShadowRestrictionOpWrite};
-        });
+    NSDictionary* base = is_write ? write_base : read_base;
 
-        options = write_options;
-    } else {
-        dispatch_once(&read_once, ^{
-            read_options = @{kShadowRestrictionOperation : kShadowRestrictionOpRead};
-        });
-
-        options = read_options;
+    if(!needs_cwd) {
+        return base;
     }
 
-    if(needs_cwd && !options[kShadowRestrictionWorkingDir]) {
-        if(!getcwd(shdw_sandbox_cached_cwd, sizeof(shdw_sandbox_cached_cwd))) {
-            return nil;
-        }
-
-        options = @{kShadowRestrictionOperation : (is_write ? kShadowRestrictionOpWrite : kShadowRestrictionOpRead),
-                    kShadowRestrictionWorkingDir : [NSString stringWithUTF8String:shdw_sandbox_cached_cwd]};
-
-        if(is_write) {
-            write_options = options;
-        } else {
-            read_options = options;
-        }
+    char cwd[PATH_MAX];
+    if(!getcwd(cwd, sizeof(cwd))) {
+        return nil;
     }
 
-    return options;
+    NSString* cwdString = [NSString stringWithUTF8String:cwd];
+    if(!cwdString) {
+        return nil;
+    }
+
+    return @{kShadowRestrictionOperation : (is_write ? kShadowRestrictionOpWrite : kShadowRestrictionOpRead),
+             kShadowRestrictionWorkingDir : cwdString};
 }
 
 static BOOL shdw_sandbox_check_file_denied(const char* operation, const char* path) {
@@ -248,15 +225,16 @@ static BOOL shdw_sandbox_check_file_denied(const char* operation, const char* pa
         return NO;
     }
 
-    NSString* pathString = [NSString stringWithUTF8String:path];
+    @autoreleasepool {
+        NSString* pathString = [NSString stringWithUTF8String:path];
+        NSDictionary* options = shdw_sandbox_check_options(is_write, path[0] != '/');
 
-    NSDictionary* options = shdw_sandbox_check_options(is_write, path[0] != '/');
+        if(!options) {
+            return NO;
+        }
 
-    if(!options) {
-        return NO;
+        return [_shadow isPathRestricted:pathString options:options];
     }
-
-    return [_shadow isPathRestricted:pathString options:options];
 }
 
 // Shared name/path inspection for sandbox_check and
@@ -431,6 +409,7 @@ static int replaced_fcntl(int fd, int cmd, ...) {
         }
 
         if(cmd == F_ADDFILESIGS_RETURN) {
+            errno = EINVAL;
             return -1;
         }
     }
@@ -478,9 +457,10 @@ static int shdw_spawn_deny_errno(const char* path) {
 
 // Collects the NULL-terminated variadic argv of an execl* call into a
 // malloc'd array (the varargs live in the caller's stack and are not
-// contiguous). Returns NULL on allocation failure. The result converts
-// implicitly to the char* const* the execve/execvp originals take.
-static char** shdw_execl_collect_argv(va_list args) {
+// contiguous). arg0 is included as argv[0]; when envp_out is non-NULL, the
+// environment pointer after the NULL terminator is also consumed. Returns
+// NULL on allocation failure.
+static char** shdw_execl_collect_argv(const char* arg0, char* const** envp_out, va_list args) {
     int count = 0;
 
     va_list count_args;
@@ -492,17 +472,26 @@ static char** shdw_execl_collect_argv(va_list args) {
 
     va_end(count_args);
 
-    char** argv = calloc((size_t) count + 1, sizeof(char *));
+    char** argv = calloc((size_t) count + 2, sizeof(char *));
 
     if(!argv) {
         return NULL;
     }
 
+    argv[0] = (char *) arg0;
+
     for(int i = 0; i < count; i++) {
-        argv[i] = (char *) va_arg(args, const char *);
+        argv[i + 1] = (char *) va_arg(args, const char *);
     }
 
-    argv[count] = NULL;
+    argv[count + 1] = NULL;
+
+    if(envp_out) {
+        // Consume the terminating NULL, then the environment pointer that
+        // execle places immediately after it.
+        (void) va_arg(args, const char *);
+        *envp_out = va_arg(args, char* const*);
+    }
 
     return argv;
 }
@@ -515,7 +504,7 @@ static int replaced_execl(const char* path, const char* arg0, ...) {
 
     va_list args;
     va_start(args, arg0);
-    char** argv = shdw_execl_collect_argv(args);
+    char** argv = shdw_execl_collect_argv(arg0, NULL, args);
     va_end(args);
 
     if(!argv) {
@@ -538,7 +527,7 @@ static int replaced_execlp(const char* file, const char* arg0, ...) {
 
     va_list args;
     va_start(args, arg0);
-    char** argv = shdw_execl_collect_argv(args);
+    char** argv = shdw_execl_collect_argv(arg0, NULL, args);
     va_end(args);
 
     if(!argv) {
@@ -560,9 +549,8 @@ static int replaced_execle(const char* path, const char* arg0, ...) {
 
     va_list args;
     va_start(args, arg0);
-    char** argv = shdw_execl_collect_argv(args);
-    // execle: the envp pointer follows the argv NULL terminator.
-    char* const* envp = argv ? (char* const*) va_arg(args, const char *) : NULL;
+    char* const* envp = NULL;
+    char** argv = shdw_execl_collect_argv(arg0, &envp, args);
     va_end(args);
 
     if(!argv) {
@@ -839,30 +827,33 @@ static kern_return_t replaced_task_get_exception_ports(task_t task, exception_ma
 // Only external callers are affected; internal Shadow reads pass through.
 // Tripwire B: external loopback+listed-port fires shdw_detector_detected("connect")
 // before denial so Tier-2 escalates even if detector never touches a JB file path.
+static BOOL shdw_connect_port_restricted(uint16_t port) {
+    return port == 27042 || port == 27043 || port == 4444 || port == 1234 ||
+           port == 2222 || port == 1337 || port == 44 || port == 22;
+}
+
 static int (*original_connect)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     if(!isCallerExternal()) {
         return original_connect(sockfd, addr, addrlen);
     }
 
-    if(addr) {
-        if(addr->sa_family == AF_INET) {
+    if(addr && addrlen >= sizeof(struct sockaddr)) {
+        if(addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
             const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
             if(sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
                 uint16_t port = ntohs(sin->sin_port);
-                if(port == 27042 || port == 27043 || port == 4444 || port == 1234 ||
-                   port == 2222 || port == 1337 || port == 44 || port == 22) {
+                if(shdw_connect_port_restricted(port)) {
                     shdw_detector_detected("connect");
                     errno = ECONNREFUSED;
                     return -1;
                 }
             }
-        } else if(addr->sa_family == AF_INET6) {
+        } else if(addr->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
             const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
             if(IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
                 uint16_t port = ntohs(sin6->sin6_port);
-                if(port == 27042 || port == 27043 || port == 4444 || port == 1234 ||
-                   port == 2222 || port == 1337 || port == 44 || port == 22) {
+                if(shdw_connect_port_restricted(port)) {
                     shdw_detector_detected("connect");
                     errno = ECONNREFUSED;
                     return -1;
@@ -1015,13 +1006,7 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
 // task_get_exception_ports) only resolve to their replacement when a callable
 // continuation is available. The exec family hooks with outOldPtr:NULL
 // (no original_* to check) are unconditional — always resolve to their replacement.
-typedef struct {
-    const char* name;
-    void* replacement;
-    void* const* original;
-} shdw_sandbox_sym_policy_entry_t;
-
-static const shdw_sandbox_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
+static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
     { "bsd_signal", (void*)&replaced_bsd_signal, (void* const*)&original_bsd_signal },
     { "connect", (void*)&replaced_connect, (void* const*)&original_connect },
     { "execl", (void*)&replaced_execl, NULL },
@@ -1051,26 +1036,26 @@ static const shdw_sandbox_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
 };
 
 void* shdw_sym_policy_lookup_sandbox(const char* name) {
-    if(!name) {
+    const shdw_sym_policy_entry_t* entry =
+        shdw_sym_policy_find(shdw_sandbox_sym_policy_table,
+                             sizeof(shdw_sandbox_sym_policy_table) /
+                                 sizeof(shdw_sandbox_sym_policy_table[0]),
+                             name);
+
+    if(!entry) {
         return NULL;
     }
 
-    for(size_t i = 0; i < sizeof(shdw_sandbox_sym_policy_table) / sizeof(shdw_sandbox_sym_policy_table[0]); i++) {
-        if(strcmp(name, shdw_sandbox_sym_policy_table[i].name) == 0) {
-            if(shdw_sandbox_sym_policy_table[i].original && *shdw_sandbox_sym_policy_table[i].original == NULL) {
-                // Some adapters resolve fork with dlsym(RTLD_DEFAULT). Keep
-                // that route covered even when its tiny entrypoint cannot be
-                // patched and the app has no fork import to rebind.
-                if(strcmp(name, "fork") != 0 || !resolved_fork) {
-                    return NULL;  // runtime-resolved symbol not installed
-                }
-            }
-
-            return shdw_sandbox_sym_policy_table[i].replacement;
+    if(entry->original && *entry->original == NULL) {
+        // Some adapters resolve fork with dlsym(RTLD_DEFAULT). Keep
+        // that route covered even when its tiny entrypoint cannot be
+        // patched and the app has no fork import to rebind.
+        if(strcmp(name, "fork") != 0 || !resolved_fork) {
+            return NULL;  // runtime-resolved symbol not installed
         }
     }
 
-    return NULL;
+    return entry->replacement;
 }
 
 // Reverse of the policy lookup: given a replacement address (what dlsym hands

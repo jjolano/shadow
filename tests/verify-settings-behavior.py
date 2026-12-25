@@ -14,6 +14,9 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, anchor_pattern, brace_body, pin_all
 
 root = Path(__file__).resolve().parents[1]
 settings = root / "src/ShadowSettings.bundle"
@@ -24,36 +27,6 @@ root_controller = (settings / "SHDWRootListController.m").read_text()
 keys = (root / "src/Shadow.framework/Headers/Shadow/SHDWPlugin.h").read_text()
 localization = runpy.run_path(str(root / "tests/verify-settings-localization.py"))
 localization_tables = localization["verify"]()
-
-
-def anchor_pattern(needle):
-    """Regex for `needle`, tolerant of reformat spacing.
-
-    These gates extract real bodies out of the settings sources and pin them.
-    A clang-format pass must not be able to break that, so the pattern matches
-    identifier/punctuation tokens separated by any whitespace, while the
-    token sequence itself stays exact.
-    """
-    return r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-
-
-def anchor(text, needle, start=0):
-    """Index of `needle` in `text`, tolerant of reformat spacing."""
-    match = re.search(anchor_pattern(needle), text[start:])
-    if match is None:
-        raise ValueError(f"anchor not found: {needle!r}")
-    return start + match.start()
-
-
-def pin_all(text, old, new):
-    """Replace every pinned occurrence, tolerant of reformat spacing.
-
-    Raises when the pin is gone, so a real rewrite still fails loudly."""
-    if re.search(anchor_pattern(old), text) is None:
-        raise ValueError(f"pinned snippet not found: {old!r}")
-    return re.sub(anchor_pattern(old), lambda _match: new, text)
 
 
 def body(text, first, last):
@@ -293,6 +266,7 @@ static NSString *installedVersion;
 static NSString *SHDWInstalledVersion(void) { return installedVersion; }
 @interface SHDWAboutListController : PSViewController @end
 '''
+source += brace_body(prefs, 'void SHDWOpenURL(') + '\n'
 source += body(about, '@implementation', '- (void)openGitHub:') + '\n@end\n'
 source += '@interface SHDWUpdatesController : PSViewController @end\n'
 source += updates[anchor(updates, '@implementation'):]

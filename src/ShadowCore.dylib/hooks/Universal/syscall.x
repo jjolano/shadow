@@ -31,18 +31,74 @@ static BOOL shdw_csops_apply_after_success(unsigned int ops, void* useraddr, siz
 // only when O_CREAT is set).
 static long (*original_syscall)(int number, ...);
 
+static int shdw_raw_root_statfs(struct statfs* root) {
+    return (int)original_syscall(SYS_statfs64, "/", root);
+}
+
 static long shdw_fwd_P1(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
 
     return original_syscall(number, (const char *) a1);
 }
 
-static long shdw_fwd_P2I(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
+#define SHDW_FWD_2(NAME, T1, T2) \
+    static long shdw_fwd_##NAME(int number, va_list args) { \
+        intptr_t a1 = va_arg(args, intptr_t); \
+        intptr_t a2 = va_arg(args, intptr_t); \
+        return original_syscall(number, (T1) a1, (T2) a2); \
+    }
 
-    return original_syscall(number, (const char *) a1, (int) a2);
-}
+#define SHDW_FWD_3(NAME, T1, T2, T3) \
+    static long shdw_fwd_##NAME(int number, va_list args) { \
+        intptr_t a1 = va_arg(args, intptr_t); \
+        intptr_t a2 = va_arg(args, intptr_t); \
+        intptr_t a3 = va_arg(args, intptr_t); \
+        return original_syscall(number, (T1) a1, (T2) a2, (T3) a3); \
+    }
+
+#define SHDW_FWD_4(NAME, T1, T2, T3, T4) \
+    static long shdw_fwd_##NAME(int number, va_list args) { \
+        intptr_t a1 = va_arg(args, intptr_t); \
+        intptr_t a2 = va_arg(args, intptr_t); \
+        intptr_t a3 = va_arg(args, intptr_t); \
+        intptr_t a4 = va_arg(args, intptr_t); \
+        return original_syscall(number, (T1) a1, (T2) a2, (T3) a3, (T4) a4); \
+    }
+
+#define SHDW_FWD_5(NAME, T1, T2, T3, T4, T5) \
+    static long shdw_fwd_##NAME(int number, va_list args) { \
+        intptr_t a1 = va_arg(args, intptr_t); \
+        intptr_t a2 = va_arg(args, intptr_t); \
+        intptr_t a3 = va_arg(args, intptr_t); \
+        intptr_t a4 = va_arg(args, intptr_t); \
+        intptr_t a5 = va_arg(args, intptr_t); \
+        return original_syscall(number, (T1) a1, (T2) a2, (T3) a3, (T4) a4, (T5) a5); \
+    }
+
+#define SHDW_FWD_6(NAME, T1, T2, T3, T4, T5, T6) \
+    static long shdw_fwd_##NAME(int number, va_list args) { \
+        intptr_t a1 = va_arg(args, intptr_t); \
+        intptr_t a2 = va_arg(args, intptr_t); \
+        intptr_t a3 = va_arg(args, intptr_t); \
+        intptr_t a4 = va_arg(args, intptr_t); \
+        intptr_t a5 = va_arg(args, intptr_t); \
+        intptr_t a6 = va_arg(args, intptr_t); \
+        return original_syscall(number, (T1) a1, (T2) a2, (T3) a3, (T4) a4, (T5) a5, (T6) a6); \
+    }
+
+#define SHDW_FWD_7(NAME, T1, T2, T3, T4, T5, T6, T7) \
+    static long shdw_fwd_##NAME(int number, va_list args) { \
+        intptr_t a1 = va_arg(args, intptr_t); \
+        intptr_t a2 = va_arg(args, intptr_t); \
+        intptr_t a3 = va_arg(args, intptr_t); \
+        intptr_t a4 = va_arg(args, intptr_t); \
+        intptr_t a5 = va_arg(args, intptr_t); \
+        intptr_t a6 = va_arg(args, intptr_t); \
+        intptr_t a7 = va_arg(args, intptr_t); \
+        return original_syscall(number, (T1) a1, (T2) a2, (T3) a3, (T4) a4, (T5) a5, (T6) a6, (T7) a7); \
+    }
+
+SHDW_FWD_2(P2I, const char *, int)
 
 static long shdw_fwd_EXECVE(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
@@ -52,13 +108,7 @@ static long shdw_fwd_EXECVE(int number, va_list args) {
     return original_syscall(number, (const char *) a1, (char *const *) a2, (char *const *) a3);
 }
 
-static long shdw_fwd_READLINK(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (const char *) a1, (char *) a2, (size_t) a3);
-}
+SHDW_FWD_3(READLINK, const char *, char *, size_t)
 
 static long shdw_fwd_OPEN(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
@@ -115,56 +165,24 @@ static long shdw_fwd_GETATTRLISTAT(int number, va_list args) {
     return original_syscall(number, (int) a1, (const char *) a2, (void *) a3, (void *) a4, (size_t) a5, (unsigned long) a6);
 }
 
-static long shdw_fwd_FSTATAT(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (const char *) a2, (struct stat *) a3, (int) a4);
-}
+SHDW_FWD_4(FSTATAT, int, const char *, struct stat *, int)
 
 // Gated to match its RawSyscalls.def entry: SYS_mknodat is absent on the
 // legacy SDK (iOS 13.7), where the def skips the case and the forwarder
 // would otherwise be an unused-function error under -Werror. ATMODE is
 // unconditional: linkat-family entries (unlinkat/mkdirat, present since iOS
 // 8) use it on every SDK, so it always has callers.
-static long shdw_fwd_ATMODE(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (const char *) a2, (mode_t) a3);
-}
+SHDW_FWD_3(ATMODE, int, const char *, mode_t)
 
 #ifdef SYS_mknodat
-static long shdw_fwd_ATMODEDEV(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (const char *) a2, (mode_t) a3, (dev_t) a4);
-}
+SHDW_FWD_4(ATMODEDEV, int, const char *, mode_t, dev_t)
 #endif
 
 // Phase 1 mutator shapes: plain (path, int/ids) and fd (fd, value...).
 // All unconditional — the SYS_ numbers exist since the 15.6 floor.
-static long shdw_fwd_PATH3I(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
+SHDW_FWD_3(PATH3I, const char *, uid_t, gid_t)
 
-    return original_syscall(number, (const char *) a1, (uid_t) a2, (gid_t) a3);
-}
-
-static long shdw_fwd_PATHMD(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (const char *) a1, (mode_t) a2, (dev_t) a3);
-}
+SHDW_FWD_3(PATHMD, const char *, mode_t, dev_t)
 
 static long shdw_fwd_PATHOFF(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
@@ -180,92 +198,32 @@ static long shdw_fwd_FDOFF(int number, va_list args) {
     return original_syscall(number, (int) a1, (off_t) a2);
 }
 
-static long shdw_fwd_FDMODE(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
+SHDW_FWD_2(FDMODE, int, mode_t)
 
-    return original_syscall(number, (int) a1, (mode_t) a2);
-}
-
-static long shdw_fwd_FDUIDGID(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (uid_t) a2, (gid_t) a3);
-}
+SHDW_FWD_3(FDUIDGID, int, uid_t, gid_t)
 
 // Phase 2 copy/clone shapes: (path, path, ...) and (dirfd, path, dirfd,
 // path, ...) / (fd, dirfd, path, ...). Trailing slots (state/flags) are
 // read and forwarded untouched — never inspected.
-static long shdw_fwd_PATHPATH(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
+SHDW_FWD_4(PATHPATH, const char *, const char *, void *, uint32_t)
 
-    return original_syscall(number, (const char *) a1, (const char *) a2, (void *) a3, (uint32_t) a4);
-}
+SHDW_FWD_5(CLONEAT, int, const char *, int, const char *, uint32_t)
 
-static long shdw_fwd_CLONEAT(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-    intptr_t a5 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (const char *) a2, (int) a3, (const char *) a4, (uint32_t) a5);
-}
-
-static long shdw_fwd_FDPATH(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (int) a2, (const char *) a3, (uint32_t) a4);
-}
+SHDW_FWD_4(FDPATH, int, int, const char *, uint32_t)
 
 // linkat-family shapes (present since iOS 8, unconditional): renameat is the
 // 4-arg two-pair form (fd, path, fd, path); symlinkat is (target, fd, linkpath).
-static long shdw_fwd_RENAMEAT(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (const char *) a2, (int) a3, (const char *) a4);
-}
+SHDW_FWD_4(RENAMEAT, int, const char *, int, const char *)
 
 // mount(type, dir, flags, data): neither two-pair shape fits. Slot 1 is the
 // filesystem-TYPE string (not a dirfd, so the RENAMEAT reuse narrowed a
 // pointer through a 32-bit slot) and slot 3 is the flags word. The policy
 // category still judges the mount point, which is slot 2.
-static long shdw_fwd_MOUNT(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
+SHDW_FWD_4(MOUNT, const char *, const char *, int, const char *)
 
-    return original_syscall(number, (const char *) a1, (const char *) a2, (int) a3, (const char *) a4);
-}
+SHDW_FWD_3(SYMLINKAT, const char *, int, const char *)
 
-static long shdw_fwd_SYMLINKAT(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (const char *) a1, (int) a2, (const char *) a3);
-}
-
-static long shdw_fwd_CSOPS(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (pid_t) a1, (unsigned int) a2, (void *) a3, (size_t) a4);
-}
+SHDW_FWD_4(CSOPS, pid_t, unsigned int, void *, size_t)
 
 static long shdw_fwd_SYSCTL(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
@@ -278,81 +236,28 @@ static long shdw_fwd_SYSCTL(int number, va_list args) {
     return original_syscall(number, (int *) a1, (u_int) a2, (void *) a3, (size_t *) a4, (void *) a5, (size_t) a6);
 }
 
-static long shdw_fwd_XATTR4(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
+SHDW_FWD_4(XATTR4, const char *, void *, void *, size_t)
 
-    return original_syscall(number, (const char *) a1, (void *) a2, (void *) a3, (size_t) a4);
-}
+// access_extended: (entries, size_t, results, uid_t) — a binary buffer,
+// NOT a path string. Forward the slots untouched; the dispatch walks the
+// buffer after success (CAT_ACCESSX).
+SHDW_FWD_4(ACCESSEXT, void *, size_t, void *, uid_t)
 
-static long shdw_fwd_ACCESSEXT(int number, va_list args) {
-    // Real signature: (entries, size_t, results, uid_t) — a binary
-    // buffer, NOT a path string. Forward the slots untouched; the
-    // dispatch walks the buffer after success (CAT_ACCESSX).
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (void *) a1, (size_t) a2, (void *) a3, (uid_t) a4);
-}
-
-static long shdw_fwd_PTRACE(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (pid_t) a2, (caddr_t) a3, (int) a4);
-}
+SHDW_FWD_4(PTRACE, int, pid_t, caddr_t, int)
 
 // Phase 4: kill(pid, sig) — same (pid) inspection as the libc hook.
-static long shdw_fwd_KILL(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (pid_t) a1, (int) a2);
-}
+SHDW_FWD_2(KILL, pid_t, int)
 
 // kevent(kq, changelist, nchanges, eventlist, nevents, timeout): same slot
 // shape as the SYSCTL forwarder (6 pointer-width slots), exact kevent types.
-static long shdw_fwd_KEVENT(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-    intptr_t a5 = va_arg(args, intptr_t);
-    intptr_t a6 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (const struct kevent *) a2, (int) a3, (struct kevent *) a4, (int) a5, (const struct timespec *) a6);
-}
+SHDW_FWD_6(KEVENT, int, const struct kevent *, int, struct kevent *, int, const struct timespec *)
 
 // kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout):
 // 7 slots; the changelist/eventlist elements are struct kevent64_s (SDK
 // sys/event.h), never struct kevent. Flags + timeout forward untouched.
-static long shdw_fwd_KEVENT64(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-    intptr_t a5 = va_arg(args, intptr_t);
-    intptr_t a6 = va_arg(args, intptr_t);
-    intptr_t a7 = va_arg(args, intptr_t);
+SHDW_FWD_7(KEVENT64, int, const struct kevent64_s *, int, struct kevent64_s *, int, unsigned int, const struct timespec *)
 
-    return original_syscall(number, (int) a1, (const struct kevent64_s *) a2, (int) a3, (struct kevent64_s *) a4, (int) a5, (unsigned int) a6, (const struct timespec *) a7);
-}
-
-static long shdw_fwd_GETATTRLIST(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-    intptr_t a5 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (const char *) a1, (void *) a2, (void *) a3, (size_t) a4, (unsigned long) a5);
-}
+SHDW_FWD_5(GETATTRLIST, const char *, void *, void *, size_t, unsigned long)
 static long shdw_fwd_GETATTRLISTBULK(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
     intptr_t a2 = va_arg(args, intptr_t);
@@ -362,141 +267,44 @@ static long shdw_fwd_GETATTRLISTBULK(int number, va_list args) {
     return original_syscall(number, (int) a1, (void *) a2, (void *) a3, (size_t) a4, (uint64_t) a5);
 }
 
-static long shdw_fwd_GETXATTR(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-    intptr_t a5 = va_arg(args, intptr_t);
-    intptr_t a6 = va_arg(args, intptr_t);
+SHDW_FWD_6(GETXATTR, const char *, const char *, void *, size_t, u_int32_t, int)
 
-    return original_syscall(number, (const char *) a1, (const char *) a2, (void *) a3, (size_t) a4, (u_int32_t) a5, (int) a6);
-}
+SHDW_FWD_6(FGETXATTR, int, const char *, void *, size_t, u_int32_t, int)
 
-static long shdw_fwd_FGETXATTR(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-    intptr_t a5 = va_arg(args, intptr_t);
-    intptr_t a6 = va_arg(args, intptr_t);
+SHDW_FWD_4(LISTXATTR, const char *, char *, size_t, int)
 
-    return original_syscall(number, (int) a1, (const char *) a2, (void *) a3, (size_t) a4, (u_int32_t) a5, (int) a6);
-}
+SHDW_FWD_4(FLISTXATTR, int, char *, size_t, int)
 
-static long shdw_fwd_LISTXATTR(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
+SHDW_FWD_3(REMOVEXATTR, const char *, const char *, int)
 
-    return original_syscall(number, (const char *) a1, (char *) a2, (size_t) a3, (int) a4);
-}
+SHDW_FWD_3(FREMOVEXATTR, int, const char *, int)
 
-static long shdw_fwd_FLISTXATTR(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
+SHDW_FWD_2(UTIMES, const char *, const struct timeval *)
 
-    return original_syscall(number, (int) a1, (char *) a2, (size_t) a3, (int) a4);
-}
+SHDW_FWD_2(FUTIMES, int, const struct timeval *)
 
-static long shdw_fwd_REMOVEXATTR(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (const char *) a1, (const char *) a2, (int) a3);
-}
-
-static long shdw_fwd_FREMOVEXATTR(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (const char *) a2, (int) a3);
-}
-
-static long shdw_fwd_UTIMES(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (const char *) a1, (const struct timeval *) a2);
-}
-
-static long shdw_fwd_FUTIMES(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (const struct timeval *) a2);
-}
-
-static long shdw_fwd_LINK(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (const char *) a1, (const char *) a2);
-}
+SHDW_FWD_2(LINK, const char *, const char *)
 
 // rename(from, to): the 2-slot pair shape (link's twin without the link
 // policy). The dispatch reads the same two endpoints for the entry-identity
 // verdict the libc rename hooks apply.
-static long shdw_fwd_RENAME(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (const char *) a1, (const char *) a2);
-}
+SHDW_FWD_2(RENAME, const char *, const char *)
 
 // exchangedata(path1, path2, options): the pair shape with a trailing
 // options word (no existing 3-slot path/path forwarder covers it).
-static long shdw_fwd_EXCHANGEDATA(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
+SHDW_FWD_3(EXCHANGEDATA, const char *, const char *, unsigned int)
 
-    return original_syscall(number, (const char *) a1, (const char *) a2, (unsigned int) a3);
-}
+SHDW_FWD_6(OPENEXT, const char *, int, uid_t, gid_t, int, void *)
 
-static long shdw_fwd_OPENEXT(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-    intptr_t a5 = va_arg(args, intptr_t);
-    intptr_t a6 = va_arg(args, intptr_t);
+SHDW_FWD_4(GETDIRENTRIES, int, void *, size_t, off_t *)
 
-    return original_syscall(number, (const char *) a1, (int) a2, (uid_t) a3, (gid_t) a4, (int) a5, (void *) a6);
-}
-
-static long shdw_fwd_GETDIRENTRIES(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-    intptr_t a4 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (void *) a2, (size_t) a3, (off_t *) a4);
-}
-
-static long shdw_fwd_GETFSSTAT(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-    intptr_t a3 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (struct statfs *) a1, (int) a2, (int) a3);
-}
+SHDW_FWD_3(GETFSSTAT, struct statfs *, int, int)
 
 // fstatfs64(fd, buf): two slots, fd first then the caller's record pointer.
 // Guarded with its RawSyscalls.def row (same #ifdef): an SDK without the
 // number has no dispatch case to reference this body from.
 #ifdef SYS_fstatfs64
-static long shdw_fwd_FSTATFS(int number, va_list args) {
-    intptr_t a1 = va_arg(args, intptr_t);
-    intptr_t a2 = va_arg(args, intptr_t);
-
-    return original_syscall(number, (int) a1, (struct statfs *) a2);
-}
+SHDW_FWD_2(FSTATFS, int, struct statfs *)
 #endif
 
 // proc_info(callnum, pid, flavor, arg, buffer, buffersize).
@@ -570,11 +378,11 @@ static BOOL shdw_raw_returns_fd(int number) {
 // (struct dirent is the dirent64 layout on arm64), so removing an entry
 // memmoves the tail down by its d_reclen — record alignment and each
 // survivor's d_seekoff stay intact. Returns the adjusted byte count; a
-// fully-filtered batch reports 0 (the caller reads it as end-of-directory,
-// the same hiding the libc readdir hooks achieve per-entry). The caller's
-// *basep is left untouched: it records the offset where the batch STARTED,
-// and the next batch resumes where the kernel advanced to, so removed
-// entries are simply never revisited. Reachable only from the
+// fully-filtered batch reports 0, and both callers retry the next kernel
+// batch rather than treating that removable subset as end-of-directory. The
+// caller's *basep is left untouched: it records the offset where the batch
+// STARTED, and the next batch resumes where the kernel advanced to, so
+// removed entries are simply never revisited. Reachable only from the
 // external-caller-gated after-success path in shdw_syscall_dispatch — the
 // classification is decided there, never re-read here.
 long shdw_dirents_filtered(char* buf, long count, const char* dir) {
@@ -671,6 +479,8 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
     // Raw getdirentries64 policy args (hoisted; used after the forward).
     int gd_fd = -1;
     char* gd_buf = NULL;
+    size_t gd_nbytes = 0;
+    off_t* gd_basep = NULL;
 
     // Raw getfsstat(64) policy args (hoisted; used after the forward).
     struct statfs* fs_buf = NULL;
@@ -691,15 +501,17 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
     struct statfs* sfs_buf = NULL;
     // Raw getattrlistbulk policy args (hoisted; used after the forward).
     int gb_fd = -1;
+    void* gb_attrlist = NULL;
     void* gb_buf = NULL;
     size_t gb_size = 0;
+    uint64_t gb_flags = 0;
 
     // Raw access_extended policy args (hoisted; used after the forward).
     void* ax_entries = NULL;
     size_t ax_size = 0;
     int* ax_results = NULL;
     uid_t ax_uid = 0;
-    int ax_private_results[128];
+    int ax_private_results[128] = {0};
 
     // Caller classification is read at the HOOK SITE (replaced_syscall /
     // replaced___syscall) and threaded in: this dispatch is a real, non-inlined
@@ -917,16 +729,10 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                     pid_t self = getpid();
                     int limit = nchanges > SHDW_KEVENT_SCAN_MAX ? SHDW_KEVENT_SCAN_MAX : nchanges;
 
-                    for(int i = 0; i < limit; i++) {
-                        if(changelist[i].filter == EVFILT_PROC) {
-                            pid_t pid = (pid_t) changelist[i].ident;
-
-                            if(pid > 0 && pid != self && shdw_pid_is_restricted(pid)) {
-                                errno = ESRCH;
-                                va_end(inspect);
-                                return -1;
-                            }
-                        }
+                    if(shdw_kevent_proc_restricted(changelist, limit, self)) {
+                        errno = ESRCH;
+                        va_end(inspect);
+                        return -1;
                     }
                 }
             } break;
@@ -946,16 +752,10 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                     pid_t self = getpid();
                     int limit = nchanges64 > SHDW_KEVENT_SCAN_MAX ? SHDW_KEVENT_SCAN_MAX : nchanges64;
 
-                    for(int i = 0; i < limit; i++) {
-                        if(changelist64[i].filter == EVFILT_PROC) {
-                            pid_t pid = (pid_t) changelist64[i].ident;
-
-                            if(pid > 0 && pid != self && shdw_pid_is_restricted(pid)) {
-                                errno = ESRCH;
-                                va_end(inspect);
-                                return -1;
-                            }
-                        }
+                    if(shdw_kevent64_proc_restricted(changelist64, limit, self)) {
+                        errno = ESRCH;
+                        va_end(inspect);
+                        return -1;
                     }
                 }
             } break;
@@ -1035,10 +835,12 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
 
             case SHADW_RAW_CAT_DIRENT:
                 // Raw readdir-style enumeration bypasses the libc readdir hooks;
-                // the buffer is filtered after success instead. Hoist fd/buf;
+                // the buffer is filtered after success instead. Hoist all args;
                 // the dir path is resolved (F_GETPATH) only if the call succeeds.
                 gd_fd = (int) va_arg(inspect, intptr_t);
                 gd_buf = (char *) va_arg(inspect, intptr_t);
+                gd_nbytes = (size_t) va_arg(inspect, intptr_t);
+                gd_basep = (off_t *) va_arg(inspect, intptr_t);
                 break;
             case SHADW_RAW_CAT_GETATTRLISTBULK: {
                 // Raw getattrlistbulk bypasses the libc bulk-record filter;
@@ -1047,7 +849,7 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 // the call succeeds. A restricted dirfd answers the same
                 // empty-listing shape the libc hook serves.
                 int bulkfd = (int) va_arg(inspect, intptr_t);
-                (void) va_arg(inspect, intptr_t);  // attrList (request bitmap)
+                void* bulkattrlist = (void *) va_arg(inspect, intptr_t);
                 void* bulkbuf = (void *) va_arg(inspect, intptr_t);
                 size_t bulksize = (size_t) va_arg(inspect, intptr_t);
                 uint64_t bulkflags = (uint64_t) va_arg(inspect, intptr_t);
@@ -1071,8 +873,10 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                     }
                 }
                 gb_fd = bulkfd;
+                gb_attrlist = bulkattrlist;
                 gb_buf = bulkbuf;
                 gb_size = bulksize;
+                gb_flags = bulkflags;
             } break;
 
             case SHADW_RAW_CAT_GETFSSTAT:
@@ -1305,7 +1109,26 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                     char dir[PATH_MAX];
 
                     if(fcntl(gd_fd, F_GETPATH, dir) != -1) {
-                        result = shdw_dirents_filtered(gd_buf, result, dir);
+                        long saved_errno = errno;
+                        for(;;) {
+                            long filtered = shdw_dirents_filtered(gd_buf, result, dir);
+                            if(filtered > 0) {
+                                result = filtered;
+                                errno = saved_errno;
+                                break;
+                            }
+                            if(result <= 0) {
+                                break;
+                            }
+                            // All entries in this kernel batch were hidden:
+                            // fetch the next batch instead of reporting EOF.
+                            result = original_syscall(number, gd_fd, gd_buf,
+                                                      gd_nbytes, gd_basep);
+                            saved_errno = errno;
+                            if(result <= 0) {
+                                break;
+                            }
+                        }
                     }
                 }
             } break;
@@ -1316,12 +1139,32 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 // through unfiltered — fail open, the fd may be a tty/pipe.
                 if(result > 0 && gb_buf) {
                     char dir[PATH_MAX];
+                    BOOL have_dir = NO;
                     if(gb_fd == AT_FDCWD) {
-                        if(getcwd(dir, sizeof(dir))) {
-                            result = shdw_getattrlistbulk_filter(gb_buf, gb_size, (int) result, dir);
-                        }
+                        have_dir = getcwd(dir, sizeof(dir)) != NULL;
                     } else if(fcntl(gb_fd, F_GETPATH, dir) != -1) {
-                        result = shdw_getattrlistbulk_filter(gb_buf, gb_size, (int) result, dir);
+                        have_dir = YES;
+                    }
+                    if(have_dir) {
+                        long saved_errno = errno;
+                        for(;;) {
+                            long filtered = shdw_getattrlistbulk_filter(
+                                gb_buf, gb_size, (int) result, dir);
+                            if(filtered > 0) {
+                                result = filtered;
+                                errno = saved_errno;
+                                break;
+                            }
+                            if(result <= 0) {
+                                break;
+                            }
+                            result = original_syscall(number, gb_fd, gb_attrlist,
+                                                      gb_buf, gb_size, gb_flags);
+                            saved_errno = errno;
+                            if(result <= 0) {
+                                break;
+                            }
+                        }
                     }
                 }
             } break;
@@ -1372,22 +1215,7 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                    && shdw_filter_mounts(sfs_buf, 1, YES) == 0) {
                     BOOL systemBind = (sfs_path && shdw_path_under_system_bind_root(sfs_path))
                         || shdw_path_under_system_bind_root(sfs_buf->f_mntonname);
-                    if(systemBind) {
-                        int savedErrno = errno;
-                        struct statfs root;
-                        memset(&root, 0, sizeof(root));
-                        if(original_syscall(SYS_statfs64, "/", &root) == 0) {
-                            strlcpy(sfs_buf->f_mntonname, root.f_mntonname, sizeof(sfs_buf->f_mntonname));
-                            strlcpy(sfs_buf->f_mntfromname, root.f_mntfromname, sizeof(sfs_buf->f_mntfromname));
-                            strlcpy(sfs_buf->f_fstypename, root.f_fstypename, sizeof(sfs_buf->f_fstypename));
-                            sfs_buf->f_fssubtype = root.f_fssubtype;
-                            errno = savedErrno;
-                        } else {
-                            memset(sfs_buf, 0, sizeof(*sfs_buf));
-                            errno = ENOENT;
-                            return -1;
-                        }
-                    } else {
+                    if(!systemBind || !shdw_statfs_copy_rootfs(sfs_buf, shdw_raw_root_statfs)) {
                         memset(sfs_buf, 0, sizeof(*sfs_buf));
                         errno = ENOENT;
                         return -1;
@@ -1460,32 +1288,25 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
     return result;
 }
 
-static long replaced_syscall(int number, ...) {
-    // Non-intercepted numbers pass through WITHOUT reading any vararg
-    // (reading absent varargs is UB). Apple's syscall(2) is a
-    // register-passing wrapper: the caller's argument registers are still
-    // live at our entry and the trampoline leaves them untouched, so a
-    // zero-argument forward is exact. This requires the passthrough to be
-    // the first thing this function does — no calls (NSLog,
-    // isCallerExternal, ...) may run first, since they clobber x1-x7 — and
-    // the intercept test below must stay an OR-chain of compares on
-    // `number` (clang lowers it to cmp/branch only; do not turn it into a
-    // helper function or switch table). The chain is generated from
-    // hooks/RawSyscalls.def — still a plain OR-chain of compares on
-    // `number` (clang folds the trailing constant-true operand away and
-    // lowers the rest to cmp/branch only).
-    if(
-#define SHADW_RAWSYSCALL(NUM, CAT, FWD, REWRITE, FD) number != NUM &&
+// Raw syscall registry membership table, generated from the same def as the
+// dispatcher. The naked trampolines index it without touching argument
+// registers (x16/r12 are the IP scratch registers on Darwin arm64/armv7).
+enum { SHADW_RAW_SYSCALL_TABLE_SIZE = 1024 };
+static const unsigned char shdw_raw_syscall_set[SHADW_RAW_SYSCALL_TABLE_SIZE]
+    __attribute__((used)) = {
+#define SHADW_RAWSYSCALL(NUM, CAT, FWD, REWRITE, FD) [NUM] = 1,
 #include "RawSyscalls.def"
 #undef SHADW_RAWSYSCALL
-    1) {
-        return original_syscall(number);
-    }
+};
 
-    // Read the caller classification HERE (real hook frame) — the dispatch is
-    // a separate non-inlined function, so it cannot read the return address
-    // itself. Safe now: the passthrough OR-chain above already ran, so the
-    // argument registers the zero-arg forward relied on are no longer needed.
+static long (*original___syscall)(int number, ...);
+static BOOL shdw___syscall_alias = NO;
+
+// C handlers reached only by the naked trampolines below. They keep the
+// original hook return address (the trampolines use a branch, not a call), so
+// isCallerExternal() still classifies the original caller.
+static __attribute__((used, noinline)) long
+shdw_replaced_syscall_dispatch(int number, ...) {
     BOOL ext = isCallerExternal();
 
     va_list args;
@@ -1496,24 +1317,8 @@ static long replaced_syscall(int number, ...) {
     return result;
 }
 
-// __syscall is libsystem_kernel's twin of syscall(2): same register-passing
-// convention and (number, ...) shape. Hooked with the same dispatcher.
-// Runtime-resolved; skipped cleanly when absent.
-static long (*original___syscall)(int number, ...);
-static BOOL shdw___syscall_alias = NO;
-static long replaced___syscall(int number, ...) {
-    // Same def-generated passthrough chain as replaced_syscall: it must
-    // remain the first thing this function does, as a chain of compares on
-    // `number` (no helper calls — they would clobber the argument
-    // registers the zero-argument forward relies on).
-    if(
-#define SHADW_RAWSYSCALL(NUM, CAT, FWD, REWRITE, FD) number != NUM &&
-#include "RawSyscalls.def"
-#undef SHADW_RAWSYSCALL
-    1) {
-        return original___syscall(number);
-    }
-
+static __attribute__((used, noinline)) long
+shdw_replaced___syscall_dispatch(int number, ...) {
     BOOL ext = isCallerExternal();
 
     va_list args;
@@ -1522,6 +1327,66 @@ static long replaced___syscall(int number, ...) {
     va_end(args);
 
     return result;
+}
+
+#if defined(__arm64e__)
+#define SHDW_SYSCALL_TAIL_BRANCH "braaz x16\n"
+#else
+#define SHDW_SYSCALL_TAIL_BRANCH "br x16\n"
+#endif
+
+#if defined(__arm64__)
+#define SHDW_SYSCALL_PASSTHROUGH_ASM(DISPATCH_SYM, ORIGINAL_SYM)              \
+    "cmp w0, #1024\n"                                                         \
+    "b.hs 1f\n"                                                               \
+    "mov w17, w0\n"                                                           \
+    "adrp x16, _shdw_raw_syscall_set@PAGE\n"                                  \
+    "add x16, x16, _shdw_raw_syscall_set@PAGEOFF\n"                           \
+    "ldrb w16, [x16, x17]\n"                                                  \
+    "cbz w16, 1f\n"                                                           \
+    "b " DISPATCH_SYM "\n"                                                    \
+    "1:\n"                                                                    \
+    "adrp x16, " ORIGINAL_SYM "@PAGE\n"                                       \
+    "add x16, x16, " ORIGINAL_SYM "@PAGEOFF\n"                                \
+    "ldr x16, [x16]\n"                                                        \
+    SHDW_SYSCALL_TAIL_BRANCH
+#elif defined(__arm__)
+#define SHDW_SYSCALL_PASSTHROUGH_ASM(DISPATCH_SYM, ORIGINAL_SYM)              \
+    "cmp.w r0, #1024\n"                                                       \
+    "bhs 1f\n"                                                                \
+    "movw r12, :lower16:(_shdw_raw_syscall_set - (2f + 4))\n"                 \
+    "movt r12, :upper16:(_shdw_raw_syscall_set - (2f + 4))\n"                 \
+    "2:\n"                                                                    \
+    "add r12, pc\n"                                                           \
+    "ldrb.w r12, [r12, r0]\n"                                                 \
+    "cmp.w r12, #0\n"                                                         \
+    "beq 1f\n"                                                                \
+    "b.w " DISPATCH_SYM "\n"                                                  \
+    "1:\n"                                                                    \
+    "movw r12, :lower16:(" ORIGINAL_SYM " - (3f + 4))\n"                      \
+    "movt r12, :upper16:(" ORIGINAL_SYM " - (3f + 4))\n"                      \
+    "3:\n"                                                                    \
+    "add r12, pc\n"                                                           \
+    "ldr.w r12, [r12]\n"                                                      \
+    "bx r12\n"
+#else
+#define SHDW_SYSCALL_PASSTHROUGH_ASM(DISPATCH_SYM, ORIGINAL_SYM)
+#endif
+
+static __attribute__((naked, used)) long replaced_syscall(int number, ...) {
+    __asm__ volatile(
+        SHDW_SYSCALL_PASSTHROUGH_ASM("_shdw_replaced_syscall_dispatch",
+                                      "_original_syscall")
+    );
+}
+
+// __syscall is libsystem_kernel's twin of syscall(2): same variadic shape.
+// Runtime-resolved; skipped cleanly when absent.
+static __attribute__((naked, used)) long replaced___syscall(int number, ...) {
+    __asm__ volatile(
+        SHDW_SYSCALL_PASSTHROUGH_ASM("_shdw_replaced___syscall_dispatch",
+                                      "_original___syscall")
+    );
 }
 
 void *shdw_sym_policy_lookup_syscall(const char *name) {
@@ -1735,15 +1600,18 @@ static int shdw_sysctlbyname_policy(const char* name, void* oldp, size_t* oldlen
             return ret;
         }
 
-        static const char procargsPrefix[] = "kern.procargs";
-
-        // "kern.procargs" is a PREFIX of "kern.procargs2.": match the
-        // "kern.procargs2." form first, then the legacy "kern.procargs."
-        // form (exact-prefix + pid digits, so one can't shadow the other).
         static const char procargs2Prefix[] = "kern.procargs2.";
+        static const char procargsPrefix[] = "kern.procargs.";
+        const char* procargsPid = NULL;
 
         if(strncmp(name, procargs2Prefix, sizeof(procargs2Prefix) - 1) == 0) {
-            pid_t pid = (pid_t) atoi(name + sizeof(procargs2Prefix) - 1);
+            procargsPid = name + sizeof(procargs2Prefix) - 1;
+        } else if(strncmp(name, procargsPrefix, sizeof(procargsPrefix) - 1) == 0) {
+            procargsPid = name + sizeof(procargsPrefix) - 1;
+        }
+
+        if(procargsPid) {
+            pid_t pid = (pid_t) atoi(procargsPid);
 
             if(pid != getpid()) {
                 if(shdw_pid_restricted_uncached(pid)) {
@@ -1757,28 +1625,6 @@ static int shdw_sysctlbyname_policy(const char* name, void* oldp, size_t* oldlen
             int ret = original(name, oldp, oldlenp, newp, newlen);
 
             // Own payload: rebuild to agree with the filtered argv/env views.
-            if(ret == 0 && oldp && oldlenp && *oldlenp > (size_t) sizeof(int)) {
-                shdw_procargs2_filter(oldp, oldlenp);
-            }
-
-            return ret;
-        }
-
-        if(strncmp(name, procargsPrefix, sizeof(procargsPrefix) - 1) == 0
-        && name[sizeof(procargsPrefix) - 1] == '.') {
-            pid_t pid = (pid_t) atoi(name + sizeof(procargsPrefix));
-
-            if(pid != getpid()) {
-                if(shdw_pid_restricted_uncached(pid)) {
-                    errno = ENOENT;
-                    return -1;
-                }
-
-                return original(name, oldp, oldlenp, newp, newlen);
-            }
-
-            int ret = original(name, oldp, oldlenp, newp, newlen);
-
             if(ret == 0 && oldp && oldlenp && *oldlenp > (size_t) sizeof(int)) {
                 shdw_procargs2_filter(oldp, oldlenp);
             }

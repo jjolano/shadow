@@ -4,11 +4,8 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-# Device-tool path check resolves against the private harness checkout
-
 root=src/ShadowSettings.bundle/Resources/Root.plist
 app=src/ShadowSettings.bundle/Resources/App.plist
-runtime=src/ShadowCore.dylib/shadowcore.x
 loader=src/Shadow.dylib/dylib.x
 settings=src/Shadow.framework/Settings.m
 profile=src/Shadow.framework/HookConfiguration.m
@@ -85,20 +82,8 @@ import re
 import sys
 from pathlib import Path
 
-
-def anchor_pattern(needle):
-    """Regex for `needle`, tolerant of reformat spacing."""
-    return r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-
-
-def anchor(text, needle, start=0):
-    """Index of `needle` in `text`, tolerant of reformat spacing."""
-    match = re.search(anchor_pattern(needle), text[start:])
-    if match is None:
-        raise ValueError(f"anchor not found: {needle!r}")
-    return start + match.start()
+sys.path.insert(0, str(Path.cwd() / "tests"))
+from verify_common import anchor, anchor_pattern
 
 
 def unsplit(text):
@@ -306,7 +291,6 @@ for obsolete in Hooks Individual Dangerous Adapters Troubleshooting DetectorLog;
     fi
 done
 
-# The detector log is gone entirely: no controller, no runtime recorder.
 if [ -e src/ShadowSettings.bundle/SHDWDetectorLogListController.m ]; then
     echo 'SETTINGS DRIFT: detector log controller returned'
     exit 1

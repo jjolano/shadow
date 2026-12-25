@@ -1,15 +1,9 @@
 // Host-runnable check for the anti-fishhook journal + repair core in
 // src/ShadowCore.dylib/hooks/Universal/rebind_slots.h (pure C, no mach or
 // Foundation, so it compiles and runs on the build host).
-//
-// Build and run:
-//   cc -std=c99 -Wall -Wextra -o /tmp/shadow-rebind-test tests/verify-rebind-repair.c
-//   /tmp/shadow-rebind-test
-//
-// What it simulates: a fishhook-style rebind writes replacement R into import
-// slot S (note), swift-anti-fishhook writes the true address T back (direct
-// store, bypassing the vm_protect guard), and the event-driven repair loop
-// restores R.
+
+// A fishhook-style rebind writes replacement R into import slot S, an
+// anti-fishhook pass writes the true address T back, and repair restores R.
 
 #include <assert.h>
 #include <pthread.h>
@@ -60,7 +54,6 @@ int main(void) {
     uintptr_t replA = 0x11111111u, replB = 0x22222222u;
     uintptr_t trueA = 0xAAAAAAAAu;
 
-    // Note + healthy repair is a no-op.
     shdw_rebind_slots_note(&t, (uintptr_t)&cellA, sizeof(cellA), replA);
     shdw_rebind_slots_note(&t, (uintptr_t)&cellB, sizeof(cellB), replB);
     assert(t.count == 2);
@@ -112,7 +105,6 @@ int main(void) {
     assert(shdw_rebind_slots_repair(&t, t.count) == 1);
     assert(cellD == replD);
 
-    // Forgetting a range that covers nothing changes nothing.
     uint32_t count_before = t.count;
     shdw_rebind_slots_forget_range(&t, (uintptr_t)&cellC, (uintptr_t)&cellC + sizeof(cellC));
     assert(t.count == count_before);

@@ -1,6 +1,7 @@
 #import "UniversalHooks.h"
 #import "../../policy/EnvironmentPolicy.h"
 
+#import <stdlib.h>
 #import <string.h>
 
 // getenv: hidden names answer NULL and PATH is sanitized — shared policy
@@ -31,6 +32,42 @@ char* replaced_getenv(const char* name) {
     return result;
 }
 
+static int (*original_setenv)(const char *name, const char *value,
+                              int overwrite);
+static int replaced_setenv(const char *name, const char *value, int overwrite) {
+    shdw_env_path_cache_invalidate();
+    int result = original_setenv(name, value, overwrite);
+    shdw_env_publish_filtered();
+    return result;
+}
+
+static int (*original_unsetenv)(const char *name);
+static int replaced_unsetenv(const char *name) {
+    shdw_env_path_cache_invalidate();
+    int result = original_unsetenv(name);
+    shdw_env_publish_filtered();
+    return result;
+}
+
+static int (*original_putenv)(char *string);
+static int replaced_putenv(char *string) {
+    shdw_env_path_cache_invalidate();
+    int result = original_putenv(string);
+    shdw_env_publish_filtered();
+    return result;
+}
+
 void shdw_universal_envvars_c(SHDWHookSession* hooks) {
     shdw_libc_install_group(hooks, SHADW_HOOK_GROUP_ENVVAR);
+    // Keep the PATH sanitization cache coherent with the live environment and
+    // the published `environ` view coherent with setenv/putenv mutations.
+    [hooks hookFunction:setenv
+        withReplacement:replaced_setenv
+              outOldPtr:(void **)&original_setenv];
+    [hooks hookFunction:unsetenv
+        withReplacement:replaced_unsetenv
+              outOldPtr:(void **)&original_unsetenv];
+    [hooks hookFunction:putenv
+        withReplacement:replaced_putenv
+              outOldPtr:(void **)&original_putenv];
 }

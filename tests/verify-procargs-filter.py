@@ -25,33 +25,17 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, anchor_pattern, brace_body
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = ROOT / "src/ShadowCore.dylib/policy/EnvironmentPolicy.m"
 
 
-def anchor_pattern(needle):
-    """Regex for `needle`, tolerant of reformat spacing (see verify-image-span)."""
-    return r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-
-
-def body(source, signature):
-    """Brace-matched body (signature included) of one function."""
-    match = re.search(anchor_pattern(signature), source)
-    if match is None:
-        raise ValueError(f"anchor not found: {signature!r}")
-    start = source.index("{", match.end())
-    depth, end = 1, start + 1
-    while depth:
-        depth += (source[end] == "{") - (source[end] == "}")
-        end += 1
-    return source[match.start():end]
-
-
 policy_src = POLICY.read_text()
-procargs_fn = body(policy_src, "void shdw_procargs2_filter(")
+flag_fn = brace_body(policy_src, "static BOOL shdw_env_argv_is_injection_flag(")
+procargs_fn = brace_body(policy_src, "void shdw_procargs2_filter(")
 
 # Adapt the two Objective-C sites. Each must match exactly once: a reformatted
 # or renamed site has to fail the extraction check, not silently shrink what is
@@ -134,6 +118,8 @@ static BOOL shdw_test_cpath_restricted(const char *path) {
 }
 
 /* ---- extracted production logic ---- */
+__FLAG_FN__
+
 __PROCARGS_FN__
 
 static int failures = 0;
@@ -304,14 +290,12 @@ int main(void) {
     /* Unterminated tail: preserved, never read past the reported length. */
     len = build_payload(payload, sizeof(payload), 1, exec_path, clean_argv, 2,
                         clean_env, 2);
-    char *tail_start = payload + len - strlen("TERM=xterm-256color") - 1;
-    size_t tail_len = (size_t)(payload + len - tail_start);
     len -= 1; /* drop the final NUL: the tail string is now unterminated */
     before = len;
     memcpy(snapshot, payload, len);
     shdw_procargs2_filter(payload, &len);
-    CHECK(len >= before - tail_len && len <= before,
-          "an unterminated tail must not lengthen or truncate the payload "
+    CHECK(len == before && memcmp(snapshot, payload, len) == 0,
+          "an unterminated tail must be preserved byte-for-byte "
           "(%zu -> %zu)", before, len);
 
     /* argc that the payload cannot back: refused, not guessed. */
@@ -335,7 +319,7 @@ int main(void) {
 
 
 def build_source():
-    return HARNESS.replace("__PROCARGS_FN__", procargs_c)
+    return HARNESS.replace("__FLAG_FN__", flag_fn).replace("__PROCARGS_FN__", procargs_c)
 
 
 def run():

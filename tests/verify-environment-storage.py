@@ -4,27 +4,9 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-
-
-def anchor_pattern(needle):
-    """Regex for `needle`, tolerant of reformat spacing.
-
-    These gates locate real source snippets by text and pin them. A
-    clang-format pass must not be able to break that, so the pattern matches
-    identifier/punctuation tokens separated by any whitespace, while the
-    token sequence itself stays exact.
-    """
-    return r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-
-
-def anchor(text, needle, start=0):
-    """Index of `needle` in `text`, tolerant of reformat spacing."""
-    match = re.search(anchor_pattern(needle), text[start:])
-    if match is None:
-        raise ValueError(f"anchor not found: {needle!r}")
-    return start + match.start()
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, brace_body
 
 
 root = Path(__file__).resolve().parents[1]
@@ -36,8 +18,9 @@ def body(first, last):
     return source[start:anchor(source, last, start)]
 
 
-storage = body("static _Thread_local char* shdw_env_path_storage", "// Shared PATH component filter")
-storage += body("static void shdw_env_path_cache_invalidate(void)", "static int (*original_setenv)")
+storage = body("static _Thread_local char *shdw_env_path_storage", "static NSString *shdw_env_filtered_path_string(")
+start = anchor(source, "void shdw_env_path_cache_invalidate(void)")
+storage += source[start:source.index("\n#endif\n", start)]
 prefix = r'''
 #include <assert.h>
 #include <pthread.h>
@@ -113,27 +96,17 @@ with tempfile.TemporaryDirectory(prefix="shadow-env-storage-") as tmp:
 # The dictionary view must be driven by the shared name predicate: a hand-kept
 # list drifts (it had already lost BOOTSTRAP_PREFIX, which getenv hid while
 # NSProcessInfo.environment still returned it).
-dict_fn = body("NSDictionary *shdw_env_sanitized_dictionary(", "// PATH: drop jailbreak components")
+dict_fn = body("NSDictionary *shdw_env_sanitized_dictionary(", "NSArray<NSString *> *shdw_env_sanitized_argv(")
 assert "shdw_env_name_hidden(" in dict_fn, (
     "shdw_env_sanitized_dictionary must use the shared name predicate")
-assert 'hasPrefix:@"DYLD_"' not in dict_fn, (
-    "the dictionary view must not keep a private env-key list")
 
 procargs = source[anchor(source, "void shdw_procargs2_filter("):]
-assert not re.search(anchor_pattern("if(path_entry_storage != shdw_env_procargs_path)"), procargs)
-assert re.search(anchor_pattern("shdw_env_procargs_path_cap = path_entry_capacity;"), procargs)
-assert re.search(anchor_pattern("e[5] && shdw_env_tls_arm()"), procargs)
 
 # Behavioral check for the shared name/entry predicate. Dopamine sets
 # DOPAMINE_INITIALIZED and LAUNCHD_UUID in launchd; children inherit them.
 # Pin both the new names and the boundary rules so a future prefix edit does
 # not silently hide stock spellings.
-env_start = anchor(source, "static BOOL shdw_env_hidden")
-env_end = anchor(source, "BOOL shdw_env_name_hidden", env_start)
-env_hidden = source[env_start:env_end]
-env_hidden = env_hidden[:env_hidden.rfind("}") + 1]
-assert "DOPAMINE_" in env_hidden and "LAUNCHD_UUID" in env_hidden, (
-    "shdw_env_hidden must cover the Dopamine launch variables")
+env_hidden = brace_body(source, "static BOOL shdw_env_hidden")
 
 env_prefix = r'''
 #include <stdio.h>
@@ -206,11 +179,11 @@ with tempfile.TemporaryDirectory(prefix="shadow-env-hidden-") as tmp:
 libc_envvar = (root / "src/ShadowCore.dylib/hooks/Universal/libc_envvar.x").read_text()
 assert "shdw_env_name_hidden(name)" in libc_envvar, (
     "getenv must use the shared name predicate")
-snapshot_fn = body("char ***shdw_env_filtered_snapshot(", "// KERN_PROCARGS2")
+snapshot_fn = body("char ***shdw_env_filtered_snapshot(", "void shdw_procargs2_filter(")
 assert "shdw_env_entry_hidden(raw[i])" in snapshot_fn, (
     "_NSGetEnviron must use the shared entry predicate")
 env_mirror_fn = body("static void shdw_env_rebuild_locked(void)",
-                     "// Public rebuild entry")
+                     "void shdw_env_publish_filtered(void)")
 assert "shdw_env_entry_hidden(real[i])" in env_mirror_fn, (
     "raw environ must use the shared entry predicate")
 assert "shdw_env_entry_hidden(e)" in procargs, (

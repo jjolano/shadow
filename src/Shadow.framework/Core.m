@@ -1,6 +1,7 @@
 #import <Shadow/Core+Utilities.h>
 #import <Shadow/Core.h>
 #import <Shadow/JBPath.h>
+#import <Shadow/SHDWPlugin.h>
 
 #import "RestrictionEngine.h"
 #import "RestrictionQuery.h"
@@ -9,7 +10,6 @@
 #import <errno.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
-#import <pwd.h>
 #import <stdlib.h>
 
 #import "../../vendor/apple/dyld_priv.h"
@@ -57,7 +57,7 @@ shdwInstallHarnessSDKFallback(void) {
 }
 
 @implementation Shadow
-@synthesize bundlePath, homePath, realHomePath, hasAppSandbox, rootless;
+@synthesize bundlePath, homePath, hasAppSandbox;
 
 + (void)shdwEnterInternalRead {
   shdw_internal_busy += 1;
@@ -67,10 +67,6 @@ shdwInstallHarnessSDKFallback(void) {
   if (shdw_internal_busy > 0) {
     shdw_internal_busy -= 1;
   }
-}
-
-+ (BOOL)shdwIsInternalRead {
-  return shdw_internal_busy > 0;
 }
 
 + (NSString *)shdwMCMContainerPathForBundleID:(NSString *)bid
@@ -129,15 +125,8 @@ shdwInstallHarnessSDKFallback(void) {
         [[[self class] getExecutablePath] stringByDeletingLastPathComponent];
     homePath = NSHomeDirectory();
 
-    // getpwuid can return NULL (no passwd entry / unreadable database in a
-    // sandboxed context); dereferencing it crashes every app that loads
-    // Shadow. Fall back to NSHomeDirectory().
-    struct passwd *pw = getpwuid(getuid());
-    realHomePath = (pw && pw->pw_dir) ? @(pw->pw_dir) : homePath;
-
     bundlePath = [[self class] getStandardizedPath:bundlePath];
     homePath = [[self class] getStandardizedPath:homePath];
-    realHomePath = [[self class] getStandardizedPath:realHomePath];
 
     hasAppSandbox = [[bundlePath pathExtension] isEqualToString:@"app"];
     // hasAppSandbox fix: appex inside .app is still sandboxed
@@ -161,7 +150,7 @@ shdwInstallHarnessSDKFallback(void) {
       }
     }
 #endif
-    rootless = JBIsRootless();
+    BOOL rootless = JBIsRootless();
     NSMutableArray *groupContainers = [NSMutableArray array];
 #ifndef SHADOW_TEST_HARNESS
     SHADOW_INTERNAL_SCOPE {
@@ -205,7 +194,6 @@ shdwInstallHarnessSDKFallback(void) {
 
 - (BOOL)isAddrRestricted:(const void *)addr {
   if (addr) {
-    // See if this address belongs to a restricted file.
     const char *image_path = dyld_image_path_containing_address(addr);
     return [self isCPathRestricted:image_path];
   }
@@ -218,20 +206,11 @@ shdwInstallHarnessSDKFallback(void) {
     return NO;
   }
 
-  // C fast-path: single-source predicate shdw_is_restricted_root
+  // Single-source restricted-root fast path; every other path runs the full
+  // pipeline because a ruleset can deny any path.
   if (shdw_is_restricted_root(path)) {
     return YES;
   }
-
-  // No indicator fast-path here (the lane's strstr list was reverted): a
-  // ruleset can deny ANY path (test rulesets, user blacklists), so a C
-  // surface that short-circuits indicator-free paths would diverge from
-  // the ObjC surface — the differential contract (tests/main.m) requires
-  // them to agree. The rootful /Library prefixes and the canonical
-  // indicator strings are denied by the shipped rulesets via the full
-  // pipeline below; the indicator prefilters that remain live in
-  // ShadowCore (shdw_path_can_be_restricted), where the sites judge only
-  // image paths or are mandated by the *at contract.
 
   // Pool-less pthread_create threads (see isPathRestricted:options:):
   // [NSString stringWithUTF8String:] here is autoreleased, and the libc
@@ -265,7 +244,6 @@ shdwInstallHarnessSDKFallback(void) {
   return [self isPathRestricted:path options:nil];
 }
 
-// Translate the public option dictionary once at the facade boundary.
 static ShadowRestrictionQuery *
 shdwQueryFromOptions(NSString *path, NSDictionary<NSString *, id> *options) {
   ShadowRestrictionQuery *query = [ShadowRestrictionQuery queryWithPath:path];
@@ -302,7 +280,9 @@ shdwQueryFromOptions(NSString *path, NSDictionary<NSString *, id> *options) {
 
 - (BOOL)isPathRestricted:(NSString *)path
                  options:(NSDictionary<NSString *, id> *)options {
-  return [self isPathRestrictedQuery:shdwQueryFromOptions(path, options)];
+  @autoreleasepool {
+    return [self isPathRestrictedQuery:shdwQueryFromOptions(path, options)];
+  }
 }
 
 - (BOOL)isPathRestrictedQuery:(ShadowRestrictionQuery *)query {
@@ -321,12 +301,18 @@ shdwQueryFromOptions(NSString *path, NSDictionary<NSString *, id> *options) {
   // Hostile strings (empty, invalid UTF-16, control characters) make
   // Darwin's fileSystemRepresentation throw mid-evaluation; GNUstep
   // tolerates them. A detection filter must not crash its host app:
-  // fail open, matching GNUstep semantics.
-  @try {
-    SHADOW_INTERNAL_SCOPE { restricted = [engine isPathRestrictedQuery:query]; }
-  } @catch (NSException *exception) {
-    NSLog(@"[Shadow] path query evaluation threw: %@", exception);
-    restricted = NO;
+  // fail open, matching GNUstep semantics. Pool-less pthread callers can
+  // reach this method through several hooks, so contain the engine's
+  // autoreleased temporaries here as well.
+  @autoreleasepool {
+    @try {
+      SHADOW_INTERNAL_SCOPE {
+        restricted = [engine isPathRestrictedQuery:query];
+      }
+    } @catch (NSException *exception) {
+      NSLog(@"[Shadow] path query evaluation threw: %@", exception);
+      restricted = NO;
+    }
   }
 
   return restricted;
@@ -449,11 +435,7 @@ shdwQueryFromOptions(NSString *path, NSDictionary<NSString *, id> *options) {
     static dispatch_once_t onceToken = 0;
 
     dispatch_once(&onceToken, ^{
-      protectedNames = [NSSet setWithArray:@[
-        @"shadow.dylib", @"shadowcore", @"shadow.framework", @"libsandy.dylib",
-        @"hookkit.framework", @"substrate", @"libsubstrate", @"substitute",
-        @"libsubstitute", @"ellekit", @"libellekit", @"libroot", @"libroothide"
-      ]];
+      protectedNames = [NSSet setWithArray:SHDWProtectedImageNameList()];
     });
 
     NSString *basename = [[path lastPathComponent] lowercaseString];
@@ -477,13 +459,5 @@ shdwQueryFromOptions(NSString *path, NSDictionary<NSString *, id> *options) {
   query.operation = ShadowRestrictionOperationRead;
   query.flags = ShadowRestrictionFlagResolve;
   return query;
-}
-
-- (NSString *)description {
-  return
-      [NSString stringWithFormat:
-                    @"<ShadowRestrictionQuery path=%@ wd=%@ op=%ld flags=%lu>",
-                    self.path, self.workingDirectory, (long)self.operation,
-                    (unsigned long)self.flags];
 }
 @end

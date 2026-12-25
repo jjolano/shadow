@@ -67,15 +67,22 @@ BOOL shdw_fd_path_restricted(int fd);
 // with no nameable path is never exempt.
 BOOL shdw_fd_path_bundle_exempt(int fd);
 
+// Own-bundle exemption for a path operand of the *at family: absolute
+// operands as spelled, relative ones joined onto the directory `dirfd` names.
+BOOL shdw_at_path_bundle_exempt(int dirfd, const char *pathname);
+
+// Joins a relative path onto the current directory's vnode path. Leaves errno
+// unchanged; NO when the directory cannot be named or the result does not fit.
+BOOL shdw_cwd_join(const char *pathname, char *out, size_t outlen);
+
 // Lexical-only half of shdw_path_is_external_hidden (no filesystem — safe
 // on hot paths): the exact list plus the container predicate. Relative
 // spellings never match. Pre-call verdicts whose resolving post
 // (substitution/fd-verify) already covers the alias window consult this
 // instead of the full predicate.
-// Lightweight verifier pin for non-stat lanes (access, fileExists) on the
-// resolve-stable fast lane: O_RDONLY pin + resolved-union classification,
-// no data fill. -1: pinned-hidden or verifier-ENOENT (ENOENT set); 0:
-// pinned-and-benign (caller still runs the original plus the bounded
+// Lightweight verifier pin for lookup lanes: O_RDONLY pin + resolved-union
+// classification, no data fill. -1: pinned-hidden or verifier-ENOENT (ENOENT
+// set); 0: pinned-and-benign (caller still runs the original plus the bounded
 // post); -2: verifier unavailable (errno preserved).
 int shdw_verify_open_hidden(int dirfd, const char *pathname);
 BOOL shdw_path_is_external_hidden_lexical(const char *path);
@@ -95,6 +102,9 @@ BOOL shdw_resolved_spelling_hidden(const char *canon);
 // hidden file reports different identities through the bindfs mount than
 // canonically (measured on device).
 BOOL shdw_fd_names_hidden(int fd);
+// Hand-out gate for a descriptor an open just returned: `fd` itself, or -1
+// with ENOENT after closing it when it names a hidden object.
+int shdw_fd_admit(int fd);
 BOOL shdw_path_post_hidden(const char *path);
 BOOL shdw_at_post_hidden(int dirfd, const char *pathname);
 // Tri-state re-verification of a successful lookup: re-opens the request
@@ -221,6 +231,13 @@ void shdw_region_path_result_sanitize(int flavor, void *buffer, int buffersize);
 // at the hook site.
 void shdw_vnodepath_result_sanitize(void *buffer, int buffersize);
 
+// Reshapes a filtered jailbreak bind-mount record into the covering rootfs
+// record (name/type fields; geometry left as the kernel answered). Returns NO
+// when the root record cannot be fetched; errno is preserved on both paths.
+typedef int (*shdw_statfs_root_fn)(struct statfs *root);
+BOOL shdw_statfs_copy_rootfs(struct statfs *buf,
+                             shdw_statfs_root_fn rootStatfs);
+
 // The rootfs (mnton "/") device id, cached from the first stat("/"). Zero if
 // unavailable. Used to equalise a system bind mount's st_dev with its parent's.
 dev_t shdw_rootfs_dev(void);
@@ -239,7 +256,10 @@ BOOL shdw_is_jb_probe(const char *path);
 // Once detector behavior is established, reproduce a stock app sandbox's
 // write boundary independently of detector names.
 void shdw_detector_write_policy_set_enabled(BOOL enabled);
-BOOL shdw_detector_write_policy_is_enabled(void);
+// Shadow.framework resolves this getter through dlsym (ShadowCore is built
+// with -fvisibility=hidden), so the declaration carries default visibility.
+__attribute__((visibility("default"))) BOOL
+shdw_detector_write_policy_is_enabled(void);
 BOOL shdw_detector_write_path_denied(NSString *path);
 BOOL shdw_detector_c_write_path_denied(const char *path);
 

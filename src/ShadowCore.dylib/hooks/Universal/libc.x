@@ -22,12 +22,6 @@
 #import <ftw.h>
 #import <pthread.h>
 
-_Atomic BOOL shdw_path_rewrite_active = NO;
-
-void shdw_path_rewrite_configure(BOOL enabled) {
-    atomic_store_explicit(&shdw_path_rewrite_active, enabled, memory_order_release);
-}
-
 static int (*original_access)(const char* pathname, int mode);
 // Objects hidden identically from every external API surface
 // (shdw_path_is_external_hidden, policy/PathPolicy.m) yet left resolvable to
@@ -35,28 +29,6 @@ static int (*original_access)(const char* pathname, int mode);
 // them because the loader's own dlopen/spawn must still see them.
 static int replaced_access(const char* pathname, int mode) {
     BOOL ext = isCallerExternal();
-    // Resolve-stable fast lane: the verifier pins the object, so a planted
-    // link under a writable prefix hides like its target. (Ruleset verdicts
-    // are not consulted on this lane, exactly as before.) Verifier-ENOENT
-    // (dangling link) reports ENOENT directly; an unclassifiable lookup
-    // falls back to the bounded kernel re-resolution.
-    if(shdw_is_fast_allowed_cpath(pathname)) {
-        if(ext && pathname && shdw_path_needs_verify(pathname)) {
-            int v = shdw_verify_open_hidden(AT_FDCWD, pathname);
-            if(v == -1) {
-                errno = ENOENT;
-                return -1;
-            } else if(v == -2) {
-                int r = original_access(pathname, mode);
-                if(r == 0 && shdw_at_post_verify(AT_FDCWD, pathname) != SHDW_POST_ADMIT) {
-                    errno = ENOENT;
-                    return -1;
-                }
-                return r;
-            }
-        }
-        return original_access(pathname, mode);
-    }
     int caller_errno = errno;
     SHADOW_TRIP(pathname, "access", ext);
 
@@ -190,6 +162,11 @@ static ssize_t replaced_readlink(const char* pathname, char* buf, size_t bufsize
         return original_readlink(pathname, buf, bufsize);
     }
 
+    if(shdw_path_is_external_hidden_nofollow(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+
     if([_shadow isCPathRestricted:pathname]) {
         const char *rw = shdw_libc_try_rewrite(pathname);
         if(rw) {
@@ -197,18 +174,20 @@ static ssize_t replaced_readlink(const char* pathname, char* buf, size_t bufsize
         }
     }
 
-    NSString* path = [NSString stringWithUTF8String:pathname];
+    @autoreleasepool {
+        NSString* path = [NSString stringWithUTF8String:pathname];
 
-    // NoFollow: this is a link-LOCATION check — Core's resolve-before-exempt
-    // must not realpath through the link, which would evaluate its target
-    // instead of the link path itself.
-    // A spelling that is not valid UTF-8 produces no string, and the string
-    // engine answers NO for a nil path (silently skipping the check), so the
-    // byte verdict — the only one left — decides for those.
-    if((path && [_shadow isPathRestricted:path options:@{kShadowRestrictionNoFollow : @YES}]) ||
-       (!path && [_shadow isCPathRestricted:pathname])) {
-        errno = ENOENT;
-        return -1;
+        // NoFollow: this is a link-LOCATION check — Core's resolve-before-exempt
+        // must not realpath through the link, which would evaluate its target
+        // instead of the link path itself.
+        // A spelling that is not valid UTF-8 produces no string, and the string
+        // engine answers NO for a nil path (silently skipping the check), so the
+        // byte verdict — the only one left — decides for those.
+        if((path && [_shadow isPathRestricted:path options:@{kShadowRestrictionNoFollow : @YES}]) ||
+           (!path && [_shadow isCPathRestricted:pathname])) {
+            errno = ENOENT;
+            return -1;
+        }
     }
 
     // buf NULL or bufsize 0: stock readlink fails (EFAULT/EINVAL); the
@@ -220,13 +199,13 @@ static ssize_t replaced_readlink(const char* pathname, char* buf, size_t bufsize
     // Read into a temp buffer first: a link stored in a safe location can
     // still name a restricted path in its CONTENT, and on denial the
     // caller's buffer must be left untouched.
-    char content[PATH_MAX];
+    char content[PATH_MAX + 1];
     ssize_t result = original_readlink(pathname, content, sizeof(content));
 
     if(result != -1 && result < (ssize_t) sizeof(content)) {
         content[result] = '\0';
 
-        if([_shadow isCPathRestricted:content]) {
+        if(shdw_readlink_target_restricted(AT_FDCWD, pathname, content)) {
             errno = ENOENT;
             return -1;
         }
@@ -244,8 +223,13 @@ static ssize_t replaced_readlink(const char* pathname, char* buf, size_t bufsize
         return (ssize_t) copy_len;
     }
 
-    // ponytail: a link longer than PATH_MAX can't be validated as a string;
-    // it can't be a JB indicator path either (those are short), so forward.
+    if(result == (ssize_t) sizeof(content)) {
+        // Target exceeds the local validation buffer: preserve stock buffer
+        // fill semantics rather than returning a positive count with an
+        // untouched caller buffer.
+        return original_readlink(pathname, buf, bufsize);
+    }
+
     return result;
 }
 
@@ -267,20 +251,30 @@ static ssize_t replaced_freadlink(int fd, char* buf, size_t bufsize) {
         return original_freadlink(fd, buf, bufsize);
     }
 
-    if(shdw_fd_path_restricted(fd)) {
+    if(shdw_fd_names_hidden(fd) || shdw_fd_path_restricted(fd)) {
         errno = ENOENT;
         return -1;
     }
 
     // Read into a temp buffer first (same content check as readlink): a
     // link in a safe location can still name a restricted path.
-    char content[PATH_MAX];
+    char content[PATH_MAX + 1];
     ssize_t result = original_freadlink(fd, content, sizeof(content));
 
     if(result != -1 && result < (ssize_t) sizeof(content)) {
         content[result] = '\0';
 
-        if([_shadow isCPathRestricted:content]) {
+        char linkpath[PATH_MAX];
+        BOOL named = fcntl(fd, F_GETPATH, linkpath) != -1;
+        BOOL denied;
+        if(content[0] == '/') {
+            denied = shdw_readlink_target_restricted(AT_FDCWD, NULL, content);
+        } else if(named) {
+            denied = shdw_readlink_target_restricted(AT_FDCWD, linkpath, content);
+        } else {
+            denied = YES; // relative target on an unnameable fd: cannot classify
+        }
+        if(denied) {
             errno = ENOENT;
             return -1;
         }
@@ -296,6 +290,10 @@ static ssize_t replaced_freadlink(int fd, char* buf, size_t bufsize) {
         }
 
         return (ssize_t) copy_len;
+    }
+
+    if(result == (ssize_t) sizeof(content)) {
+        return original_freadlink(fd, buf, bufsize);
     }
 
     return result;
@@ -325,7 +323,7 @@ static ssize_t replaced_readlinkat(int dirfd, const char* pathname, char* buf, s
     // Read into a temp buffer first: a link in a safe location can still
     // name a restricted path in its CONTENT, and on denial the caller's
     // buffer must be left untouched.
-    char content[PATH_MAX];
+    char content[PATH_MAX + 1];
     ssize_t result = original_readlinkat(dirfd, pathname, content, sizeof(content));
 
     if(result != -1 && result < (ssize_t) sizeof(content)) {
@@ -349,8 +347,10 @@ static ssize_t replaced_readlinkat(int dirfd, const char* pathname, char* buf, s
         return (ssize_t) copy_len;
     }
 
-    // ponytail: a link longer than PATH_MAX can't be validated as a string;
-    // it can't be a JB indicator path either (those are short), so forward.
+    if(result == (ssize_t) sizeof(content)) {
+        return original_readlinkat(dirfd, pathname, buf, bufsize);
+    }
+
     return result;
 }
 
@@ -358,16 +358,7 @@ static int (*original_chdir)(const char* pathname);
 static int replaced_chdir(const char* pathname) {
     if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname)
                                || [_shadow isCPathRestricted:pathname])) {
-        int result = original_chdir(pathname);
-
-        // A successful chdir changes the process cwd: drop the sandbox
-        // hook's cached cwd so the next relative-path query resolves
-        // against the new one.
-        if(result == 0) {
-            shdw_sandbox_invalidate_cwd();
-        }
-
-        return result;
+        return original_chdir(pathname);
     }
 
     errno = ENOENT;
@@ -376,24 +367,16 @@ static int replaced_chdir(const char* pathname) {
 
 static int (*original_fchdir)(int fd);
 static int replaced_fchdir(int fd) {
-    int result;
-
     if(!isCallerExternal()) {
-        result = original_fchdir(fd);
-    } else if(shdw_fd_path_restricted(fd)) {
+        return original_fchdir(fd);
+    }
+
+    if(shdw_fd_path_restricted(fd)) {
         errno = EBADF;
         return -1;
-    } else {
-        result = original_fchdir(fd);
     }
 
-    // A successful fchdir changes the process cwd: drop the sandbox hook's
-    // cached cwd so the next relative-path query resolves against the new one.
-    if(result == 0) {
-        shdw_sandbox_invalidate_cwd();
-    }
-
-    return result;
+    return original_fchdir(fd);
 }
 
 static int (*original_chroot)(const char* pathname);
@@ -412,13 +395,7 @@ static int replaced_creat(const char* pathname, mode_t mode) {
     if(!ext || ![_shadow isCPathRestricted:pathname]) {
         int fd = original_creat(pathname, mode);
         // Verify-after-use (alias TOCTOU): the handed-out fd decides.
-        // (This also covers the static alias this lane previously admitted.)
-        if(fd >= 0 && ext && shdw_fd_names_hidden(fd)) {
-            close(fd);
-            errno = ENOENT;
-            return -1;
-        }
-        return fd;
+        return ext ? shdw_fd_admit(fd) : fd;
     }
 
     errno = ENOENT;
@@ -597,28 +574,18 @@ static int (*original_statfs)(const char* pathname, struct statfs* buf);
 
 // A jailbreak bindfs (Dopamine's .fakelib) mounted OVER a stock system path
 // leaves statfs(<stock path>) reporting a jailbreak f_mntfromname while
-// f_mntonname stays the stock path itself, and its own f_fstypename ("bindfs")
-// and f_fssubtype. A probe that expects a stock system path to live on the
-// root filesystem (f_mntonname == "/") flags the divergent mount point OR the
-// impossible rootfs-that-isn't-apfs pairing. For an external caller querying
-// such a path, adopt the covering rootfs record's name/type fields so the
-// reshaped record is internally consistent with a genuine rootfs; leave
-// geometry as the kernel reported it so nothing else the caller relies on
-// changes. Returns YES if it reshaped.
+// f_mntonname stays the stock path itself. For an external caller querying
+// such a path, adopt the covering rootfs record's name/type fields (shared
+// with the raw syscall lane); leave geometry as the kernel reported it.
+static int shdw_root_statfs(struct statfs* root) {
+    return original_statfs("/", root);
+}
+
 static BOOL shdw_statfs_reshape_over_system(const char* pathname, struct statfs* buf) {
     if(!buf) return NO;
     if((!pathname || !shdw_path_under_system_bind_root(pathname))
        && !shdw_path_under_system_bind_root(buf->f_mntonname)) return NO;
-
-    int savedErrno = errno;
-    struct statfs root;
-    if(original_statfs("/", &root) != 0) return NO;
-    strlcpy(buf->f_mntonname, root.f_mntonname, sizeof(buf->f_mntonname));
-    strlcpy(buf->f_mntfromname, root.f_mntfromname, sizeof(buf->f_mntfromname));
-    strlcpy(buf->f_fstypename, root.f_fstypename, sizeof(buf->f_fstypename));
-    buf->f_fssubtype = root.f_fssubtype;
-    errno = savedErrno;
-    return YES;
+    return shdw_statfs_copy_rootfs(buf, shdw_root_statfs);
 }
 
 static BOOL shdw_mount_argument_restricted(const char* pathname) {
@@ -628,18 +595,8 @@ static BOOL shdw_mount_argument_restricted(const char* pathname) {
     int savedErrno = errno;
     BOOL restricted = NO;
     SHADOW_INTERNAL_SCOPE {
-        char cwd[PATH_MAX], joined[PATH_MAX * 2];
-        // Avoid getcwd's metadata-scan fallback; only name the directory vnode.
-        int fd = open(".", O_RDONLY | O_CLOEXEC);
-        if(fd != -1) {
-            if(fcntl(fd, F_GETPATH, cwd) != -1) {
-                int n = snprintf(joined, sizeof(joined), "%s/%s", cwd, pathname);
-                if(n > 0 && n < (int)sizeof(joined)) {
-                    restricted = [_shadow isMountPathRestricted:joined];
-                }
-            }
-            close(fd);
-        }
+        char joined[PATH_MAX * 2];
+        restricted = shdw_cwd_join(pathname, joined, sizeof(joined)) && [_shadow isMountPathRestricted:joined];
     }
     errno = savedErrno;
     return restricted;
@@ -801,41 +758,13 @@ static int replaced_fstatvfs(int fd, struct statvfs* buf) {
 
     return result;
 }
-// Forward declarations: the substitution verifier and the fstat hook slot
-// below (the real slots are declared with their hooks). Spaced to not
-// collide with the host tests' exact-match extraction markers.
 static int shdw_stat_substitute(int dirfd, const char* pathname, struct stat* buf, int flags);
-static int(*original_fstat)(int fd, struct stat *buf);
 
 static int (*original_stat)(const char* pathname, struct stat* buf);
-static int replaced_stat(const char* pathname, struct stat* buf) {
-    BOOL ext = isCallerExternal();
-    // Resolve-stable fast lane (see replaced_access): answer from the
-    // pinned object. Ruleset verdicts are not consulted on this lane,
-    // exactly as before; bind-root st_dev reshaping does not apply (a
-    // writable-prefix spelling never names a bind root).
-    if(shdw_is_fast_allowed_cpath(pathname)) {
-        if(ext && buf && pathname && shdw_path_needs_verify(pathname)) {
-            int sub = shdw_stat_substitute(AT_FDCWD, pathname, buf, 0);
-            if(sub != -2) {
-                return sub;
-            }
-            int r = original_stat(pathname, buf);
-            if(r != -1 && (shdw_at_post_verify_match(AT_FDCWD, pathname, (uint64_t)buf->st_dev, (uint64_t)buf->st_ino) != SHDW_POST_ADMIT ||
-                           shdw_verify_open_hidden(AT_FDCWD, pathname) == -1)) {
-                memset(buf, 0, sizeof(struct stat));
-                errno = ENOENT;
-                return -1;
-            }
-            return r;
-        }
-        return original_stat(pathname, buf);
-    }
-    SHADOW_TRIP(pathname, "stat", ext);
-
+int shdw_stat_filtered(int (*original)(const char*, struct stat*), const char* pathname, struct stat* buf, BOOL ext) {
     // Same own-bundle exemption as access()/open family (see replaced_access).
     if(ext && shdw_path_is_main_bundle_exempt(pathname)) {
-        return original_stat(pathname, buf);
+        return original(pathname, buf);
     }
 
     BOOL hidden = ext && shdw_path_is_external_hidden_lexical(pathname);
@@ -846,12 +775,13 @@ static int replaced_stat(const char* pathname, struct stat* buf) {
     if(!hidden && restricted) {
         const char *rw = shdw_libc_try_rewrite(pathname);
         if(rw) {
-            return original_stat(rw, buf);   // natural ENOENT (caller buffer untouched)
+            return original(rw, buf);   // natural ENOENT (caller buffer untouched)
         }
     }
 
     // A hidden denial traps into a scratch buffer and denies after, so it
     // costs the same trapped lookup as a genuinely-absent path while the
+    // caller's buffer stays untouched.
     struct stat trapbuf;
     int result;
     int sub = -2;
@@ -863,7 +793,7 @@ static int replaced_stat(const char* pathname, struct stat* buf) {
     if(sub != -2) {
         result = sub;
     } else {
-        result = original_stat(pathname, hidden ? &trapbuf : buf);
+        result = original(pathname, hidden ? &trapbuf : buf);
     }
     if(hidden) {
         errno = ENOENT;
@@ -899,6 +829,7 @@ static int replaced_stat(const char* pathname, struct stat* buf) {
     // handing back the previous occupant's identity. Settled namespaces
     // still admit (both samples name the same object).
     if(sub == -2 && result != -1 && !hidden && ext && buf &&
+        shdw_path_needs_verify(pathname) &&
         (shdw_at_post_verify_match(AT_FDCWD, pathname, (uint64_t)buf->st_dev, (uint64_t)buf->st_ino) != SHDW_POST_ADMIT ||
          shdw_verify_open_hidden(AT_FDCWD, pathname) == -1)) {
         memset(buf, 0, sizeof(struct stat));
@@ -919,18 +850,17 @@ static int replaced_stat(const char* pathname, struct stat* buf) {
     return result;
 }
 
-static int (*original_lstat)(const char* pathname, struct stat* buf);
-static int replaced_lstat(const char* pathname, struct stat* buf) {
+static int replaced_stat(const char* pathname, struct stat* buf) {
     BOOL ext = isCallerExternal();
-    SHADOW_TRIP(pathname, "lstat", ext);
+    SHADOW_TRIP(pathname, "stat", ext);
+    return shdw_stat_filtered(original_stat, pathname, buf, ext);
+}
 
-    if(!ext) {
-        return original_lstat(pathname, buf);
-    }
-
+static int (*original_lstat)(const char* pathname, struct stat* buf);
+int shdw_lstat_filtered(int (*original)(const char*, struct stat*), const char* pathname, struct stat* buf) {
     // Same own-bundle exemption as access()/open family (see replaced_access).
     if(shdw_path_is_main_bundle_exempt(pathname)) {
-        return original_lstat(pathname, buf);
+        return original(pathname, buf);
     }
 
     BOOL hidden = shdw_path_is_external_hidden_lexical(pathname);
@@ -940,32 +870,37 @@ static int replaced_lstat(const char* pathname, struct stat* buf) {
     // answered with the stock EFAULT for the malformed call, not ENOENT.
     // A hidden path still answers ENOENT: it traps into scratch below.
     if(!hidden && buf == NULL) {
-        return original_lstat(pathname, NULL);
+        return original(pathname, NULL);
     }
 
     if(!hidden && [_shadow isCPathRestricted:pathname]) {
         const char *rw = shdw_libc_try_rewrite(pathname);
         if(rw) {
-            return original_lstat(rw, buf);   // natural ENOENT (caller buffer untouched)
+            return original(rw, buf);   // natural ENOENT (caller buffer untouched)
         }
     }
 
     struct stat _buf;
-    int result = original_lstat(pathname, &_buf);
+    int result = original(pathname, &_buf);
 
     if(result == 0) {
-        NSString* path = [NSString stringWithUTF8String:pathname];
+        BOOL locationRestricted = NO;
+        @autoreleasepool {
+            NSString* path = [NSString stringWithUTF8String:pathname];
 
-        // Only use resolve flag if target is not a symlink. NoFollow keeps
-        // Core's resolve-before-exempt from realpath-ing through the link:
-        // this is a link-LOCATION check, not a target check. As in
-        // replaced_readlink, a non-UTF-8 spelling has no string to hand the
-        // engine, so the byte predicate decides for it.
-        if((path && [_shadow isPathRestricted:path options:@{
-                kShadowRestrictionEnableResolve : @(!S_ISLNK(_buf.st_mode)),
-                kShadowRestrictionNoFollow : @YES
-            }]) ||
-           (!path && [_shadow isCPathRestricted:pathname])) {
+            // Only use resolve flag if target is not a symlink. NoFollow keeps
+            // Core's resolve-before-exempt from realpath-ing through the link:
+            // this is a link-LOCATION check, not a target check. As in
+            // replaced_readlink, a non-UTF-8 spelling has no string to hand the
+            // engine, so the byte predicate decides for it.
+            locationRestricted =
+                (path && [_shadow isPathRestricted:path options:@{
+                    kShadowRestrictionEnableResolve : @(!S_ISLNK(_buf.st_mode)),
+                    kShadowRestrictionNoFollow : @YES
+                }]) ||
+                (!path && [_shadow isCPathRestricted:pathname]);
+        }
+        if(locationRestricted) {
             errno = ENOENT;
             return -1;
         }
@@ -1003,20 +938,26 @@ static int replaced_lstat(const char* pathname, struct stat* buf) {
     return result;
 }
 
+static int replaced_lstat(const char* pathname, struct stat* buf) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(pathname, "lstat", ext);
+    return ext ? shdw_lstat_filtered(original_lstat, pathname, buf) : original_lstat(pathname, buf);
+}
+
 
 // Deterministic answer for a resolution-unstable spelling (see
 // shdw_path_needs_verify): pin the object with O_RDONLY|O_NONBLOCK (never
 // CREAT/TRUNC — the lookup cannot mutate), classify the pinned fd, and
 // fill buf from fstat — the same object the kernel would have statted, so
-// flips before or after cannot move the answer. openat() routes through
-// the replaced_openat hook below but resolves as internal (ShadowCore
-// frame) and terminates; original_fstat skips re-policy on the verified
-// fd. Callers gate on resolution-unstable, buffered, follow-mode lookups
-// and fall back to the original path (plus the shared re-verifier) on -2.
+// flips before or after cannot move the answer. openat() and fstat() may
+// route through Shadow's own hooks but resolve as internal (ShadowCore
+// frame), so the verified fd is not judged again. Callers gate on
+// resolution-unstable, buffered, follow-mode lookups and fall back to the
+// original path (plus the shared re-verifier) on -2.
 // Returns 0 (buf filled), -1 (denied hidden, ENOENT set, buf zeroed), or
 // -2 (verifier unavailable — perm/device/fd pressure — caller falls back).
 static int shdw_stat_substitute(int dirfd, const char* pathname, struct stat* buf, int flags) {
-    if((flags & AT_SYMLINK_NOFOLLOW) != 0) return -2;
+    if(flags != 0) return -2;
     int vfd = openat(dirfd, pathname, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if(vfd < 0 && errno != ENOENT) {
         // One retry: a racing flipper can fail the first sample with a
@@ -1044,7 +985,7 @@ static int shdw_stat_substitute(int dirfd, const char* pathname, struct stat* bu
             memset(buf, 0, sizeof(struct stat));
             errno = ENOENT;
             r = -1;
-        } else if(original_fstat(vfd, buf) == 0) {
+        } else if(fstat(vfd, buf) == 0) {
             r = 0;
         }
     }
@@ -1052,41 +993,27 @@ static int shdw_stat_substitute(int dirfd, const char* pathname, struct stat* bu
     return r;
 }
 
-static int (*original_fstat)(int fd, struct stat* buf);
-static int replaced_fstat(int fd, struct stat* buf) {
-    if(!isCallerExternal()) {
-        return original_fstat(fd, buf);
-    }
-
-    // Same own-bundle exemption as the path sibling (see replaced_stat):
-    // an fd naming the caller's own bundle answers truthfully. Keys off
-    // the resolved fd path; the external gate above is the hook frame.
-    if(shdw_fd_path_bundle_exempt(fd)) {
-        return original_fstat(fd, buf);
-    }
-
-    if(shdw_fd_path_restricted(fd)) {
+int shdw_fstat_filtered(int (*original)(int, struct stat*), int fd, struct stat* buf) {
+    // Same own-bundle exemption as the path sibling (see shdw_stat_filtered):
+    // an fd naming the caller's own bundle answers truthfully.
+    if(!shdw_fd_path_bundle_exempt(fd) && shdw_fd_path_restricted(fd)) {
         errno = EBADF;
         return -1;
     }
 
-    return original_fstat(fd, buf);
+    return original(fd, buf);
 }
 
+static int (*original_fstat)(int fd, struct stat* buf);
+static int replaced_fstat(int fd, struct stat* buf) {
+    return isCallerExternal() ? shdw_fstat_filtered(original_fstat, fd, buf) : original_fstat(fd, buf);
+}
 
 static int (*original_fstatat)(int dirfd, const char* pathname, struct stat* buf, int flags);
-static int replaced_fstatat(int dirfd, const char* pathname, struct stat* buf, int flags) {
-    BOOL ext = isCallerExternal();
-    SHADOW_TRIP(pathname, "fstatat", ext);
-
-    if(!ext) {
-        return original_fstatat(dirfd, pathname, buf, flags);
-    }
-
-    // Same own-bundle exemption as access()/open family (see replaced_access);
-    // absolute operands only — relative ones resolve through the dirfd.
-    if(shdw_path_is_absolute(pathname) && shdw_path_is_main_bundle_exempt(pathname)) {
-        return original_fstatat(dirfd, pathname, buf, flags);
+int shdw_fstatat_filtered(int (*original)(int, const char*, struct stat*, int), int dirfd, const char* pathname, struct stat* buf, int flags) {
+    // Same own-bundle exemption as access()/open family (see replaced_access).
+    if(shdw_at_path_bundle_exempt(dirfd, pathname)) {
+        return original(dirfd, pathname, buf, flags);
     }
 
     BOOL hidden = shdw_path_is_absolute(pathname) && shdw_path_is_external_hidden_lexical(pathname);
@@ -1095,20 +1022,7 @@ static int replaced_fstatat(int dirfd, const char* pathname, struct stat* buf, i
        [_shadow isCPathRestricted:pathname]) {
         const char *rw = shdw_libc_try_rewrite(pathname);
         if(rw) {
-            return original_fstatat(dirfd, rw, buf, flags);   // natural ENOENT (caller buffer untouched)
-        }
-    }
-
-    // Relative operands joining onto the caller's own bundle pass through,
-    // mirroring the absolute exemption above (same shape as replaced_openat).
-    if(!hidden && !shdw_path_is_absolute(pathname) && pathname && pathname[0] != '\0') {
-        char parent[PATH_MAX];
-        if(shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent)) == SHADW_DIRFD_OK) {
-            char joined[PATH_MAX * 2];
-            int n = snprintf(joined, sizeof(joined), "%s/%s", parent, pathname);
-            if(n > 0 && n < (int)sizeof(joined) && shdw_path_is_main_bundle_exempt(joined)) {
-                return original_fstatat(dirfd, pathname, buf, flags);
-            }
+            return original(dirfd, rw, buf, flags);   // natural ENOENT (caller buffer untouched)
         }
     }
 
@@ -1124,13 +1038,13 @@ static int replaced_fstatat(int dirfd, const char* pathname, struct stat* buf, i
     // Fully allowed, follow-mode, buffered lookup of a resolution-unstable
     // spelling: answer from the pinned object (deterministic — dirfd-pinned
     // parent and fd-pinned object); anything else takes the original path.
-    if(!hidden && buf && (flags & AT_SYMLINK_NOFOLLOW) == 0 && shdw_path_needs_verify(pathname)) {
+    if(!hidden && buf && flags == 0 && shdw_path_needs_verify(pathname)) {
         sub = shdw_stat_substitute(dirfd, pathname, buf, flags);
     }
     if(sub != -2) {
         result = sub;
     } else {
-        result = original_fstatat(dirfd, pathname, hidden ? &trapbuf : buf, flags);
+        result = original(dirfd, pathname, hidden ? &trapbuf : buf, flags);
     }
 
     if(hidden) {
@@ -1141,16 +1055,11 @@ static int replaced_fstatat(int dirfd, const char* pathname, struct stat* buf, i
     // re-verified with the same resolving shape as substitution, so an
     // atomic-swap move between the answer and this sample denies as
     // contradictory instead of disclosing the previous occupant.
-    if(sub == -2 && result != -1 && !hidden && buf &&
+    if(sub == -2 && result != -1 && !hidden && buf && flags == 0 &&
+        shdw_path_needs_verify(pathname) &&
         (shdw_at_post_verify_match(dirfd, pathname, (uint64_t)buf->st_dev, (uint64_t)buf->st_ino) != SHDW_POST_ADMIT ||
          shdw_verify_open_hidden(dirfd, pathname) == -1)) {
-        if(buf) {
-            memset(buf, 0, sizeof(struct stat));
-        }
-        errno = ENOENT;
-        return -1;
-    }
-    if(hidden) {
+        memset(buf, 0, sizeof(struct stat));
         errno = ENOENT;
         return -1;
     }
@@ -1169,6 +1078,13 @@ static int replaced_fstatat(int dirfd, const char* pathname, struct stat* buf, i
     return result;
 }
 
+static int replaced_fstatat(int dirfd, const char* pathname, struct stat* buf, int flags) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(pathname, "fstatat", ext);
+    return ext ? shdw_fstatat_filtered(original_fstatat, dirfd, pathname, buf, flags)
+               : original_fstatat(dirfd, pathname, buf, flags);
+}
+
 static int (*original_faccessat)(int dirfd, const char* pathname, int mode, int flags);
 static int replaced_faccessat(int dirfd, const char* pathname, int mode, int flags) {
     int caller_errno = errno;
@@ -1179,28 +1095,13 @@ static int replaced_faccessat(int dirfd, const char* pathname, int mode, int fla
         return original_faccessat(dirfd, pathname, mode, flags);
     }
 
-    // Same own-bundle exemption as access()/open family (see replaced_access);
-    // absolute operands only — relative ones resolve through the dirfd.
-    if(shdw_path_is_absolute(pathname) && shdw_path_is_main_bundle_exempt(pathname)) {
+    // Same own-bundle exemption as access()/open family (see replaced_access).
+    if(shdw_at_path_bundle_exempt(dirfd, pathname)) {
         errno = caller_errno;
         return original_faccessat(dirfd, pathname, mode, flags);
     }
 
     BOOL hidden = shdw_path_is_absolute(pathname) && shdw_path_is_external_hidden_lexical(pathname);
-
-    // Relative operands joining onto the caller's own bundle pass through,
-    // mirroring the absolute exemption above (same shape as replaced_openat).
-    if(!hidden && !shdw_path_is_absolute(pathname) && pathname && pathname[0] != '\0') {
-        char parent[PATH_MAX];
-        if(shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent)) == SHADW_DIRFD_OK) {
-            char joined[PATH_MAX * 2];
-            int n = snprintf(joined, sizeof(joined), "%s/%s", parent, pathname);
-            if(n > 0 && n < (int)sizeof(joined) && shdw_path_is_main_bundle_exempt(joined)) {
-                errno = caller_errno;
-                return original_faccessat(dirfd, pathname, mode, flags);
-            }
-        }
-    }
 
     // Relative operands must be classified against dirfd by shdw_at_path_denied.
     // The direct classification is only safe for absolute paths.
@@ -1253,19 +1154,25 @@ static int replaced_faccessat(int dirfd, const char* pathname, int mode, int fla
 // A parent listing must not expose an object the point-lookup hooks hide:
 // join the entry onto the resolved parent (the readdir options' working dir)
 // and consult the same external-hidden set access()/stat() use.
-static BOOL shdw_dir_entry_external_hidden(NSDictionary* options, const char* d_name) {
+static BOOL shdw_dir_entry_external_hidden(NSDictionary* options, const char* d_name, unsigned char d_type) {
     if(!d_name) return NO;
     // The parent's F_GETPATH can name a bind mount's backing store rather than
     // its mount point, so a full-path join may not match the external-hidden
     // set. Consult the leaf-name predicate too: the entry is hidden if its
     // basename is a hidden leaf under a system bind directory (mount point or
     // backing), keeping readdir consistent with the point-lookup hooks.
+    // Non-link entries are classified by name without opening every child;
+    // links and unknown types retain the kernel-resolved target check.
     NSString* wd = options[kShadowRestrictionWorkingDir];
     if(wd.length) {
         char joined[PATH_MAX * 2];
         int n = snprintf(joined, sizeof(joined), "%s/%s", wd.fileSystemRepresentation, d_name);
-        if(n > 0 && n < (int)sizeof(joined) && shdw_path_is_external_hidden(joined)) {
-            return YES;
+        if(n > 0 && n < (int)sizeof(joined)) {
+            BOOL resolvedCheck = (d_type == DT_LNK || d_type == DT_UNKNOWN);
+            if(resolvedCheck ? shdw_path_is_external_hidden(joined)
+                             : shdw_path_is_external_hidden_nofollow(joined)) {
+                return YES;
+            }
         }
     }
     return shdw_dir_leaf_external_hidden(wd.length ? wd.fileSystemRepresentation : NULL, d_name);
@@ -1306,7 +1213,7 @@ static int replaced_readdir_r(DIR* dirp, struct dirent* entry, struct dirent** o
                 // (no pool) leak every skipped name.
                 @autoreleasepool {
                     if([_shadow isPathRestricted:@((*oresult)->d_name) options:options]
-                       || shdw_dir_entry_external_hidden(options, (*oresult)->d_name)) {
+                       || shdw_dir_entry_external_hidden(options, (*oresult)->d_name, (*oresult)->d_type)) {
                         result = original_readdir_r(dirp, entry, oresult);
                     } else {
                         break;
@@ -1348,7 +1255,7 @@ static struct dirent* replaced_readdir(DIR* dirp) {
             // skipped name.
             @autoreleasepool {
                 if([_shadow isPathRestricted:@(result->d_name) options:options]
-                   || shdw_dir_entry_external_hidden(options, result->d_name)) {
+                   || shdw_dir_entry_external_hidden(options, result->d_name, result->d_type)) {
                     result = original_readdir(dirp);
                 } else {
                     break;
@@ -1834,7 +1741,7 @@ static struct dirent* replaced___readdir_unlocked(DIR* dirp) {
             // skipped name.
             @autoreleasepool {
                 if([_shadow isPathRestricted:@(result->d_name) options:options]
-                   || shdw_dir_entry_external_hidden(options, result->d_name)) {
+                   || shdw_dir_entry_external_hidden(options, result->d_name, result->d_type)) {
                     // call the unlocked reader again to skip ahead
                     result = original___readdir_unlocked(dirp);
                 } else {
@@ -1907,19 +1814,6 @@ static Boolean replaced_CFPreferencesAppSynchronize(CFStringRef applicationID) {
 static FILE* (*original_fopen)(const char* pathname, const char* mode);
 static FILE* replaced_fopen(const char* pathname, const char* mode) {
     BOOL ext = isCallerExternal();
-    // Resolve-stable fast lane: the layered hooks below AND their post-use
-    // re-resolution both key on the pinned object, so verify the handed-out
-    // FILE the same way (the fd already exists — no extra lookup). Ruleset
-    // verdicts are not consulted on this lane, exactly as before.
-    if(shdw_is_fast_allowed_cpath(pathname)) {
-        FILE* fp = original_fopen(pathname, mode);
-        if(fp && ext && shdw_fd_names_hidden(fileno(fp))) {
-            fclose(fp);
-            errno = ENOENT;
-            return NULL;
-        }
-        return fp;
-    }
     SHADOW_TRIP(pathname, "fopen", ext);
 
     if(ext && shdw_path_is_main_bundle_exempt(pathname)) {
@@ -2430,52 +2324,9 @@ static int replaced_fgetattrlist(int fd, struct attrlist* attrList, void* attrBu
 // the original call so the kernel reports the genuine EBADF/ENOTDIR.
 static int (*original_getattrlistat)(int dirfd, const char* path, void* attrList, void* attrBuf, size_t attrBufSize, unsigned long options);
 static int replaced_getattrlistat(int dirfd, const char* path, void* attrList, void* attrBuf, size_t attrBufSize, unsigned long options) {
-    if(!isCallerExternal()) {
-        return original_getattrlistat(dirfd, path, attrList, attrBuf, attrBufSize, options);
-    }
-
-    char parent[PATH_MAX];
-    shdw_dirfd_status_t status = shdw_resolve_dirfd_path(dirfd, path, parent, sizeof(parent));
-
-    if(status == SHADW_DIRFD_ORIGINAL) {
-        return original_getattrlistat(dirfd, path, attrList, attrBuf, attrBufSize, options);
-    }
-
-    if(status == SHADW_DIRFD_DENY) {
-        errno = ENOENT;
+    // Same own-bundle exemption as plain getattrlist (see replaced_getattrlist).
+    if(isCallerExternal() && !shdw_at_path_bundle_exempt(dirfd, path) && shdw_at_path_denied(dirfd, path)) {
         return -1;
-    }
-
-    // Same own-bundle exemption as plain getattrlist (see
-    // replaced_getattrlist); absolute operands only.
-    if(status == SHADW_DIRFD_ABSOLUTE && path && shdw_path_is_main_bundle_exempt(path)) {
-        return original_getattrlistat(dirfd, path, attrList, attrBuf, attrBufSize, options);
-    }
-
-    if(status == SHADW_DIRFD_ABSOLUTE) {
-        // Same predicate PAIR as the absolute stat/getattrlist hooks: the
-        // external-hidden set AND the ruleset.
-        if(shdw_path_is_external_hidden(path) || [_shadow isCPathRestricted:path]) {
-            errno = ENOENT;
-            return -1;
-        }
-    } else {
-        char joined[PATH_MAX * 2];
-        int n = snprintf(joined, sizeof(joined), "%s/%s", parent, path);
-
-        // Exempt join (own bundle) passes through, mirroring plain getattrlist.
-        if(n > 0 && n < (int) sizeof(joined) && shdw_path_is_main_bundle_exempt(joined)) {
-            return original_getattrlistat(dirfd, path, attrList, attrBuf, attrBufSize, options);
-        }
-
-        // Join overflow: can't classify — pass through (kernel answers).
-        if(n > 0 && n < (int) sizeof(joined)
-           && (shdw_path_is_external_hidden(joined)
-               || shdw_dir_leaf_external_hidden(parent, path)
-               || [_shadow isPathRestricted:@(joined) options:nil])) {
-            errno = ENOENT;
-            return -1;
-        }
     }
 
     return original_getattrlistat(dirfd, path, attrList, attrBuf, attrBufSize, options);
@@ -2674,11 +2525,24 @@ static int replaced_getattrlistbulk(int dirfd, void* attrList, void* attrBuf, si
 
     int result = original_getattrlistbulk(dirfd, attrList, attrBuf, attrBufSize, flags);
 
-    if(result > 0 && attrBuf) {
-        result = shdw_getattrlistbulk_filter(attrBuf, attrBufSize, result, dirPath);
+    if(result <= 0 || !attrBuf) {
+        return result;
     }
 
-    return result;
+    for(;;) {
+        int saved_errno = errno;
+        int filtered = shdw_getattrlistbulk_filter(attrBuf, attrBufSize, result, dirPath);
+        if(filtered > 0) {
+            errno = saved_errno;
+            return filtered;
+        }
+        // A batch whose records were all hidden is not end-of-directory:
+        // fetch the next kernel batch so later visible entries survive.
+        result = original_getattrlistbulk(dirfd, attrList, attrBuf, attrBufSize, flags);
+        if(result <= 0) {
+            return result;
+        }
+    }
 }
 
 static int (*original_symlink)(const char* path1, const char* path2);
@@ -3506,12 +3370,36 @@ static int replaced_futimes(int fd, const struct timeval times[2]) {
 
 static int (*original_getdirentries64)(int fd, char* buf, int nbytes, long* basep);
 static int replaced_getdirentries64(int fd, char* buf, int nbytes, long* basep) {
+    BOOL ext = isCallerExternal();
     int result = original_getdirentries64(fd, buf, nbytes, basep);
     int result_errno = errno;
-    if(isCallerExternal() && result > 0 && buf) {
+    if(ext && result > 0 && buf) {
         char dir[PATH_MAX];
-        if(fcntl(fd, F_GETPATH, dir) != -1 && !shdw_path_is_main_bundle_exempt(dir)) {
-            result = (int) shdw_dirents_filtered(buf, result, dir);
+        if(fcntl(fd, F_GETPATH, dir) == -1) {
+            errno = result_errno;
+            return result;
+        }
+        if(shdw_path_is_main_bundle_exempt(dir)) {
+            errno = result_errno;
+            return result;
+        }
+
+        for(;;) {
+            int filtered = (int) shdw_dirents_filtered(buf, result, dir);
+            errno = result_errno;
+            if(filtered > 0) {
+                return filtered;
+            }
+            if(result <= 0) {
+                return result;
+            }
+            // A batch whose entries were all hidden is not end-of-directory:
+            // fetch the next kernel batch so later visible entries survive.
+            result = original_getdirentries64(fd, buf, nbytes, basep);
+            result_errno = errno;
+            if(result <= 0) {
+                return result;
+            }
         }
     }
     errno = result_errno;
@@ -3983,6 +3871,7 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
         }
 
     }
+    shdw_process_policy_set_sysctl(original_sysctl);
     [Shadow shdwExitInternalRead];
 }
 

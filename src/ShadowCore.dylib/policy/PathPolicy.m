@@ -3,7 +3,8 @@
 
 #import "PathPolicy.h"
 
-#import "../hooks/hooks.h"
+#import "../HookRuntime.h"
+#include "../hooks/Universal/jb-identifiers.h"
 #import <Shadow/JBPath.h>
 
 #import <fcntl.h>
@@ -15,6 +16,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <sys/mman.h>
+#import <sys/mount.h>
 #import <sys/stat.h>
 #import <unistd.h>
 
@@ -65,6 +67,18 @@ BOOL shdw_detector_c_write_path_denied(const char *path) {
          shdw_detector_write_path_denied([NSString stringWithUTF8String:path]);
 }
 
+// Joins a relative operand onto the directory `dirfd` names. NO when that
+// directory cannot be named or the result does not fit.
+static BOOL shdw_at_join(int dirfd, const char *path, char *out,
+                         size_t outlen) {
+  char parent[PATH_MAX];
+  if (shdw_resolve_dirfd_path(dirfd, path, parent, sizeof(parent)) !=
+      SHADW_DIRFD_OK)
+    return NO;
+  int n = snprintf(out, outlen, "%s/%s", parent, path);
+  return n > 0 && (size_t)n < outlen;
+}
+
 // Dirfd-aware twin (see the header contract): the gate itself only names
 // absolute spellings, so dirfd-relative operands resolve first — against
 // the dirfd, never the process cwd, which names a different directory.
@@ -74,16 +88,9 @@ BOOL shdw_detector_c_write_path_at_denied(int dirfd, const char *path) {
   if (path[0] == '/')
     return shdw_detector_c_write_path_denied(path);
   int saved_errno = errno;
-  char parent[PATH_MAX];
-  BOOL denied = NO;
-  if (shdw_resolve_dirfd_path(dirfd, path, parent, sizeof(parent)) ==
-      SHADW_DIRFD_OK) {
-    char joined[PATH_MAX * 2];
-    int n = snprintf(joined, sizeof(joined), "%s/%s", parent, path);
-    if (n > 0 && n < (int)sizeof(joined)) {
-      denied = shdw_detector_c_write_path_denied(joined);
-    }
-  }
+  char joined[PATH_MAX * 2];
+  BOOL denied = shdw_at_join(dirfd, path, joined, sizeof(joined)) &&
+                shdw_detector_c_write_path_denied(joined);
   errno = saved_errno;
   return denied;
 }
@@ -106,8 +113,7 @@ BOOL shdw_is_jb_probe(const char *path) {
     return YES;
   }
 
-  return strstr(path, "/var/binpack") != NULL ||
-         strstr(path, "/binpack") != NULL || strstr(path, "/jbroot") != NULL ||
+  return strstr(path, "/binpack") != NULL || strstr(path, "/jbroot") != NULL ||
          strstr(path, "/.jbroot") != NULL ||
          strstr(path, "/.installed_") != NULL ||
          strstr(path, "/.bootstrapped_") != NULL ||
@@ -151,28 +157,9 @@ static BOOL shdw_path_is_jb_app_container(const char *pathname) {
   const char *leaf = strrchr(rest, '/');
   leaf = leaf ? leaf + 1 : rest;
 
-  static const char *const jbAppIDs[] = {
-      "com.xina.jailbreak",
-      "com.opa334.Dopamine",
-      "com.electrateam.chimera",
-      "org.coolstar.odyssey",
-      "com.spark.meridian",
-      "com.coolstar.electra",
-      "com.roothide.Bootstrap",
-      "com.roothide.manager",
-      "com.tigisoftware.Filza",
-      "org.coolstar.SileoStore",
-      "ws.hbang.Terminal",
-      "ru.domo.cocoatop64",
-      "org.coolstar.coolstor",
-      "com.opa334.sileo",
-      "us.diatr.shshd",
-      "xyz.willy.Zebra",
-      NULL,
-  };
-  for (int i = 0; jbAppIDs[i]; i++) {
-    size_t n = strlen(jbAppIDs[i]);
-    if (strncmp(leaf, jbAppIDs[i], n) == 0)
+  for (const char *const *p = shdw_jb_preference_domain_ids; *p; p++) {
+    size_t n = strlen(*p);
+    if (strncmp(leaf, *p, n) == 0)
       return YES;
   }
   return NO;
@@ -266,6 +253,37 @@ static const char *shdw_path_kernel_spelling(const char *path);
 // naming), defined after the leaf check it consults so the pinned
 // standardizer extraction above stays self-contained.
 BOOL shdw_resolved_spelling_hidden(const char *canon);
+// Hidden system artifacts named in more than one place: the point-lookup
+// exact list and the directory-listing leaf check read this table together.
+typedef struct {
+  const char *path;
+  const char *parent;
+  const char *leaf;
+} shdw_hidden_artifact_t;
+
+static const shdw_hidden_artifact_t kHiddenSystemArtifacts[] = {
+    {"/usr/lib/systemhook.dylib", "/usr/lib", "systemhook.dylib"},
+    {"/usr/lib/sandbox.plist", "/usr/lib", "sandbox.plist"},
+    {"/var/log/launchdhook.log", "/var/log", "launchdhook.log"},
+    {NULL, NULL, NULL},
+};
+
+BOOL shdw_cwd_join(const char *pathname, char *out, size_t outlen) {
+  int saved_errno = errno;
+  int fd = open(".", O_RDONLY | O_CLOEXEC);
+  BOOL ok = NO;
+  if (fd >= 0) {
+    char cwd[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, cwd) != -1) {
+      int n = snprintf(out, outlen, "%s/%s", cwd, pathname);
+      ok = n > 0 && (size_t)n < outlen;
+    }
+    close(fd);
+  }
+  errno = saved_errno;
+  return ok;
+}
+
 // Lexical-only half of the hidden predicate (no filesystem): the exact
 // list plus the container predicate over the standardized spelling.
 // Relative spellings never match (callers join first). Exported for
@@ -282,14 +300,8 @@ BOOL shdw_path_is_external_hidden_lexical(const char *path) {
   size_t n = strlen(std);
   if (n > 1 && std[n - 1] == '/')
     n--;
-  static const char *const paths[] = {
-      "/usr/lib/systemhook.dylib",
-      "/usr/lib/sandbox.plist",
-      "/var/log/launchdhook.log",
-      NULL,
-  };
-  for (int i = 0; paths[i]; i++) {
-    if (strlen(paths[i]) == n && strncmp(std, paths[i], n) == 0)
+  for (const shdw_hidden_artifact_t *a = kHiddenSystemArtifacts; a->path; a++) {
+    if (strlen(a->path) == n && strncmp(std, a->path, n) == 0)
       return YES;
   }
   return shdw_path_is_jb_app_container(std);
@@ -305,23 +317,9 @@ BOOL shdw_path_is_external_hidden(const char *pathname) {
   // kernel fails those lookups the same way). Absolute spellings skip
   // this entirely, so dirfd-joined callers pay nothing extra.
   if (pathname[0] != '/') {
-    int saved_errno = errno;
-    int fd = open(".", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-      char cwd[PATH_MAX];
-      BOOL ok = fcntl(fd, F_GETPATH, cwd) != -1;
-      close(fd);
-      errno = saved_errno;
-      if (ok) {
-        char joined[PATH_MAX * 2];
-        int n = snprintf(joined, sizeof(joined), "%s/%s", cwd, pathname);
-        if (n > 0 && n < (int)sizeof(joined)) {
-          return shdw_path_is_external_hidden(joined);
-        }
-      }
-    } else {
-      errno = saved_errno;
-    }
+    char joined[PATH_MAX * 2];
+    if (shdw_cwd_join(pathname, joined, sizeof(joined)))
+      return shdw_path_is_external_hidden(joined);
   }
   // The lexical half below (no filesystem) is also consulted directly by
   // pre-call verdicts whose resolving post (substitution/fd-verify)
@@ -358,23 +356,9 @@ BOOL shdw_path_is_external_hidden_nofollow(const char *pathname) {
   if (!pathname)
     return NO;
   if (pathname[0] != '/') {
-    int saved_errno = errno;
-    int fd = open(".", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-      char cwd[PATH_MAX];
-      BOOL ok = fcntl(fd, F_GETPATH, cwd) != -1;
-      close(fd);
-      errno = saved_errno;
-      if (ok) {
-        char joined[PATH_MAX * 2];
-        int n = snprintf(joined, sizeof(joined), "%s/%s", cwd, pathname);
-        if (n > 0 && n < (int)sizeof(joined)) {
-          return shdw_path_is_external_hidden_nofollow(joined);
-        }
-      }
-    } else {
-      errno = saved_errno;
-    }
+    char joined[PATH_MAX * 2];
+    if (shdw_cwd_join(pathname, joined, sizeof(joined)))
+      return shdw_path_is_external_hidden_nofollow(joined);
   }
   if (shdw_path_is_external_hidden_lexical(pathname))
     return YES;
@@ -395,50 +379,37 @@ BOOL shdw_path_ruleset_denied_nofollow(const char *path) {
   if (!path || !path[0])
     return NO;
   int saved_errno = errno;
-  NSString *p = [NSString stringWithUTF8String:path];
-  BOOL denied =
-      (p != nil) && [_shadow isPathRestricted:p
-                                      options:@{
-                                        kShadowRestrictionNoFollow : @YES
-                                      }];
+  BOOL denied = NO;
+  @autoreleasepool {
+    NSString *p = [NSString stringWithUTF8String:path];
+    denied = (p != nil) && [_shadow isPathRestricted:p
+                                             options:@{
+                                               kShadowRestrictionNoFollow : @YES
+                                             }];
+  }
   errno = saved_errno;
   return denied;
 }
 
 BOOL shdw_dir_leaf_external_hidden(const char *parent, const char *d_name) {
-  if (!d_name)
+  if (!d_name || !parent || !parent[0])
     return NO;
-  static const char *const leaves[] = {
-      "systemhook.dylib",
-      "sandbox.plist",
-      NULL,
-  };
-  BOOL leafHidden = NO;
-  for (int i = 0; leaves[i]; i++) {
-    if (strcmp(d_name, leaves[i]) == 0) {
-      leafHidden = YES;
-      break;
-    }
+
+  const char *stdparent = shdw_standardize_lexical(parent);
+  for (const shdw_hidden_artifact_t *a = kHiddenSystemArtifacts; a->path; a++) {
+    if (strcmp(d_name, a->leaf) != 0)
+      continue;
+    if (strcmp(stdparent, a->parent) == 0)
+      return YES;
+    // A bind mount's backing store can name a system directory differently.
+    if (shdw_path_under_system_bind_root(stdparent) ||
+        strstr(stdparent, ".fakelib") != NULL ||
+        strstr(stdparent, "/procursus/basebin") != NULL)
+      return YES;
   }
-  if (!leafHidden)
-    return NO;
-  if (!parent || !parent[0])
-    return NO;
-  // Standardize the parent: user-controlled directory spellings ("//",
-  // "/./") must classify like the kernel-resolved form.
-  parent = shdw_standardize_lexical(parent);
-  // The listed directory is a system location a jailbreak binds over, named
-  // either by its mount point (/usr/lib, …) or by the backing store the mount
-  // comes from (…/.fakelib or …/procursus/basebin). Either way the leaf is
-  // the injection artifact the point-lookup hooks already hide.
-  if (shdw_path_under_system_bind_root(parent))
-    return YES;
-  if (strstr(parent, ".fakelib") != NULL)
-    return YES;
-  if (strstr(parent, "/procursus/basebin") != NULL)
-    return YES;
   return NO;
 }
+
 // Union check for a kernel-resolved spelling: F_GETPATH can name a bind
 // mount's BACKING store (.../procursus/basebin/...) instead of its mount
 // point (/usr/lib/...) for the same object, depending on how the lookup
@@ -448,7 +419,10 @@ BOOL shdw_dir_leaf_external_hidden(const char *parent, const char *d_name) {
 BOOL shdw_resolved_spelling_hidden(const char *canon) {
   if (!canon || canon[0] == '\0')
     return NO;
-  if (shdw_path_is_external_hidden(canon))
+  // `canon` came from F_GETPATH/realpath: it is already canonical, so a
+  // resolving external-hidden query would only re-open the same path. Use
+  // the lexical half; the bind-root leaf union below covers backing names.
+  if (shdw_path_is_external_hidden_lexical(canon))
     return YES;
   const char *slash = strrchr(canon, '/');
   if (!slash || slash == canon || slash[1] == '\0')
@@ -485,23 +459,30 @@ BOOL shdw_path_under_system_bind_root(const char *pathname) {
 // — caller still runs the original for the authoritative answer plus the
 // bounded post), or -2 (verifier unavailable — caller falls back). No
 // CREAT/TRUNC flag exists on this path, so the lookup cannot mutate.
-// Callers gate on fully-allowed lookups; errno is preserved on the -2 path.
+// Callers gate on fully-allowed lookups; errno is preserved on 0/-2 and
+// ENOENT is set on -1.
 int shdw_verify_open_hidden(int dirfd, const char *pathname) {
+  int saved_errno = errno;
   int vfd = openat(dirfd, pathname, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   if (vfd < 0) {
     if (errno == ENOENT) {
+      errno = ENOENT;
       return -1;
     }
+    errno = saved_errno;
     return -2;
   }
   char canon[PATH_MAX];
   int r = -2;
   if (fcntl(vfd, F_GETPATH, canon) != -1) {
     r = shdw_resolved_spelling_hidden(canon) ? -1 : 0;
-    if (r == -1)
-      errno = ENOENT;
   }
   close(vfd);
+  if (r == -1) {
+    errno = ENOENT;
+  } else {
+    errno = saved_errno;
+  }
   return r;
 }
 
@@ -720,24 +701,24 @@ BOOL shdw_fd_names_hidden(int fd) {
   return hidden;
 }
 
+int shdw_fd_admit(int fd) {
+  if (!shdw_fd_names_hidden(fd))
+    return fd;
+  close(fd);
+  errno = ENOENT;
+  return -1;
+}
+
 BOOL shdw_path_post_hidden(const char *path) {
   if (!path || !path[0])
     return NO;
   int saved_errno = errno;
   BOOL hidden = NO;
   if (path[0] != '/') {
-    int fd = open(".", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-      char cwd[PATH_MAX];
-      if (fcntl(fd, F_GETPATH, cwd) != -1) {
-        char joined[PATH_MAX * 2];
-        int n = snprintf(joined, sizeof(joined), "%s/%s", cwd, path);
-        if (n > 0 && n < (int)sizeof(joined)) {
-          const char *k = shdw_path_kernel_spelling(joined);
-          hidden = k && shdw_resolved_spelling_hidden(k);
-        }
-      }
-      close(fd);
+    char joined[PATH_MAX * 2];
+    if (shdw_cwd_join(path, joined, sizeof(joined))) {
+      const char *k = shdw_path_kernel_spelling(joined);
+      hidden = k && shdw_resolved_spelling_hidden(k);
     }
   } else {
     const char *k = shdw_path_kernel_spelling(path);
@@ -818,16 +799,9 @@ BOOL shdw_at_post_hidden(int dirfd, const char *pathname) {
   if (pathname[0] == '/')
     return shdw_path_post_hidden(pathname);
   int saved_errno = errno;
-  BOOL hidden = NO;
-  char parent[PATH_MAX];
-  if (shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent)) ==
-      SHADW_DIRFD_OK) {
-    char joined[PATH_MAX * 2];
-    int n = snprintf(joined, sizeof(joined), "%s/%s", parent, pathname);
-    if (n > 0 && n < (int)sizeof(joined)) {
-      hidden = shdw_path_post_hidden(joined);
-    }
-  }
+  char joined[PATH_MAX * 2];
+  BOOL hidden = shdw_at_join(dirfd, pathname, joined, sizeof(joined)) &&
+                shdw_path_post_hidden(joined);
   errno = saved_errno;
   return hidden;
 }
@@ -1005,6 +979,25 @@ void shdw_vnodepath_result_sanitize(void *buffer, int buffersize) {
   }
 }
 
+BOOL shdw_statfs_copy_rootfs(struct statfs *buf,
+                             shdw_statfs_root_fn rootStatfs) {
+  if (!buf || !rootStatfs)
+    return NO;
+  int saved_errno = errno;
+  struct statfs root;
+  memset(&root, 0, sizeof(root));
+  if (rootStatfs(&root) != 0) {
+    errno = saved_errno;
+    return NO;
+  }
+  strlcpy(buf->f_mntonname, root.f_mntonname, sizeof(buf->f_mntonname));
+  strlcpy(buf->f_mntfromname, root.f_mntfromname, sizeof(buf->f_mntfromname));
+  strlcpy(buf->f_fstypename, root.f_fstypename, sizeof(buf->f_fstypename));
+  buf->f_fssubtype = root.f_fssubtype;
+  errno = saved_errno;
+  return YES;
+}
+
 dev_t shdw_rootfs_dev(void) {
   static _Atomic(dev_t) cached = 0;
   dev_t d = atomic_load_explicit(&cached, memory_order_acquire);
@@ -1062,7 +1055,6 @@ shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd, const char *path,
   struct stat st;
 
   if (fstat(dirfd, &st) == 0 && S_ISDIR(st.st_mode)) {
-    // Valid directory vnode that can't be named: fail closed.
     errno = saved_errno;
     return SHADW_DIRFD_DENY;
   }
@@ -1077,131 +1069,88 @@ shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd, const char *path,
 // when the query must be denied (errno = ENOENT already set). Each hook gates
 // on isCallerExternal() first, keeping the return-address read inline at the
 // hook site — this helper is never reached for Shadow-internal callers.
+static BOOL shdw_at_path_denied_impl(int dirfd, const char *pathname,
+                                     BOOL nofollow);
+
 BOOL shdw_at_path_denied(int dirfd, const char *pathname) {
-  if (pathname == NULL || pathname[0] == '\0') {
-    return NO;
-  }
-
-  int saved_errno = errno;
-  char parent[PATH_MAX];
-  shdw_dirfd_status_t status =
-      shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent));
-
-  if (status == SHADW_DIRFD_ABSOLUTE) {
-    // Absolute operand: dirfd ignored. Same external-hidden set the
-    // absolute stat/access hooks apply, then the ruleset.
-    if (shdw_path_is_external_hidden(pathname) ||
-        [_shadow isCPathRestricted:pathname]) {
-      errno = ENOENT;
-      return YES;
-    }
-  } else if (status == SHADW_DIRFD_DENY) {
-    errno = ENOENT;
-    return YES;
-  } else if (status == SHADW_DIRFD_OK) {
-    // dirfd + relative leaf: join to the resolved parent and consult the
-    // same external-hidden predicates the absolute and readdir hooks use,
-    // so a lookup through a directory fd cannot expose what every absolute
-    // probe hides. Then the ruleset.
-    char joined[PATH_MAX * 2];
-    int n = snprintf(joined, sizeof(joined), "%s/%s", parent, pathname);
-    if ((n > 0 && n < (int)sizeof(joined) &&
-         shdw_path_is_external_hidden(joined)) ||
-        shdw_dir_leaf_external_hidden(parent, pathname)) {
-      errno = ENOENT;
-      return YES;
-    }
-
-    // A spelling that cannot be represented as a string cannot be judged by the
-    // string-keyed engine (and a nil would raise inside a dictionary literal).
-    // Fail closed, like the sibling resolver below does for an unresolvable
-    // parent: never expose an entry unclassified.
-    NSString *path = [NSString stringWithUTF8String:pathname];
-    NSString *workingDir = [NSString stringWithUTF8String:parent];
-
-    if (!path || !workingDir) {
-      errno = ENOENT;
-      return YES;
-    }
-
-    BOOL restricted =
-        [_shadow isPathRestricted:path
-                          options:@{kShadowRestrictionWorkingDir : workingDir}];
-
-    if (restricted) {
-      errno = ENOENT;
-      return YES;
-    }
-  }
-
-  // SHADW_DIRFD_ORIGINAL: let the kernel answer.
-  errno = saved_errno;
-  return NO;
+  return shdw_at_path_denied_impl(dirfd, pathname, NO);
 }
 
-// Entry-identity twin of shdw_at_path_denied (see the header contract):
-// identical resolution, leaf verdict, ruleset shape and errno contract —
-// only the hidden half is the nofollow variant, so link operands classify
-// as the entries the *at mutators move rather than their targets.
+BOOL shdw_at_path_bundle_exempt(int dirfd, const char *pathname) {
+  if (!pathname || !pathname[0])
+    return NO;
+  if (pathname[0] == '/')
+    return shdw_path_is_main_bundle_exempt(pathname);
+  char joined[PATH_MAX * 2];
+  return shdw_at_join(dirfd, pathname, joined, sizeof(joined)) &&
+         shdw_path_is_main_bundle_exempt(joined);
+}
+
+// Entry-identity twin of shdw_at_path_denied (see the header contract).
 BOOL shdw_at_path_denied_nofollow(int dirfd, const char *pathname) {
+  return shdw_at_path_denied_impl(dirfd, pathname, YES);
+}
+
+static BOOL shdw_at_path_denied_impl(int dirfd, const char *pathname,
+                                     BOOL nofollow) {
   if (pathname == NULL || pathname[0] == '\0') {
     return NO;
   }
 
   int saved_errno = errno;
-  char parent[PATH_MAX];
-  shdw_dirfd_status_t status =
-      shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent));
+  BOOL denied = NO;
+  @autoreleasepool {
+    char parent[PATH_MAX];
+    shdw_dirfd_status_t status =
+        shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent));
 
-  if (status == SHADW_DIRFD_ABSOLUTE) {
-    // Absolute operand: dirfd ignored. Entry identity on both halves —
-    // the spelling as named, never kernel-resolved (see the header).
-    if (shdw_path_is_external_hidden_nofollow(pathname) ||
-        shdw_path_ruleset_denied_nofollow(pathname)) {
-      errno = ENOENT;
-      return YES;
-    }
-  } else if (status == SHADW_DIRFD_DENY) {
-    errno = ENOENT;
-    return YES;
-  } else if (status == SHADW_DIRFD_OK) {
-    char joined[PATH_MAX * 2];
-    int n = snprintf(joined, sizeof(joined), "%s/%s", parent, pathname);
-    if ((n > 0 && n < (int)sizeof(joined) &&
-         shdw_path_is_external_hidden_nofollow(joined)) ||
-        shdw_dir_leaf_external_hidden(parent, pathname)) {
-      errno = ENOENT;
-      return YES;
-    }
+    if (status == SHADW_DIRFD_ABSOLUTE) {
+      if (nofollow) {
+        denied = shdw_path_is_external_hidden_nofollow(pathname) ||
+                 shdw_path_ruleset_denied_nofollow(pathname);
+      } else {
+        denied = shdw_path_is_external_hidden(pathname) ||
+                 [_shadow isCPathRestricted:pathname];
+      }
+    } else if (status == SHADW_DIRFD_DENY) {
+      denied = YES;
+    } else if (status == SHADW_DIRFD_OK) {
+      char joined[PATH_MAX * 2];
+      int n = snprintf(joined, sizeof(joined), "%s/%s", parent, pathname);
+      BOOL hidden = NO;
+      if (n > 0 && n < (int)sizeof(joined)) {
+        hidden = nofollow ? shdw_path_is_external_hidden_nofollow(joined)
+                          : shdw_path_is_external_hidden(joined);
+      }
+      hidden = hidden || shdw_dir_leaf_external_hidden(parent, pathname);
 
-    // Dirfd-joined spelling judged as named (NoFollow): the parent is
-    // already kernel-resolved, so resolving again could only re-name
-    // the entry the kernel will move.
-    // Same rule as the resolving twin: an unrepresentable spelling cannot be
-    // judged, and a nil would raise inside the dictionary literal.
-    NSString *path = [NSString stringWithUTF8String:pathname];
-    NSString *workingDir = [NSString stringWithUTF8String:parent];
+      if (hidden) {
+        denied = YES;
+      } else {
+        NSString *path = [NSString stringWithUTF8String:pathname];
+        NSString *workingDir = [NSString stringWithUTF8String:parent];
 
-    if (!path || !workingDir) {
-      errno = ENOENT;
-      return YES;
-    }
-
-    BOOL restricted =
-        [_shadow isPathRestricted:path
-                          options:@{
-                            kShadowRestrictionWorkingDir : workingDir,
-                            kShadowRestrictionNoFollow : @YES
-                          }];
-
-    if (restricted) {
-      errno = ENOENT;
-      return YES;
+        if (!path || !workingDir) {
+          denied = YES;
+        } else {
+          NSDictionary *options =
+              nofollow ? @{
+                kShadowRestrictionWorkingDir : workingDir,
+                kShadowRestrictionNoFollow : @YES
+              }
+                       : @{kShadowRestrictionWorkingDir : workingDir};
+          denied = [_shadow isPathRestricted:path options:options];
+        }
+      }
     }
   }
 
-  errno = saved_errno;
-  return NO;
+  if (denied) {
+    errno = ENOENT;
+  } else {
+    errno = saved_errno;
+  }
+  return denied;
 }
 
 // fd→path classification for the fd-based hooks. F_GETPATH is deliberately
@@ -1241,17 +1190,20 @@ NSDictionary *shdw_readdir_options(DIR *dirp, BOOL *denied) {
     // A parent path that cannot be represented as a string cannot drive the
     // string-keyed engine, and a nil would raise inside the dictionary
     // literal. Same verdict as an unresolvable DIR*: entries are hidden.
-    NSString *workingDir = [NSString stringWithUTF8String:pathname];
+    @autoreleasepool {
+      NSString *workingDir = [NSString stringWithUTF8String:pathname];
 
-    if (!workingDir) {
-      *denied = YES;
-      errno = ENOENT;
-      return nil;
+      if (!workingDir) {
+        *denied = YES;
+        errno = ENOENT;
+        return nil;
+      }
+
+      NSDictionary *options = @{kShadowRestrictionWorkingDir : workingDir};
+      errno = saved_errno;
+      return (__bridge NSDictionary *)CFRetain(
+          (__bridge CFDictionaryRef)options);
     }
-
-    NSDictionary *options = @{kShadowRestrictionWorkingDir : workingDir};
-    errno = saved_errno;
-    return (__bridge NSDictionary *)CFRetain((__bridge CFDictionaryRef)options);
   }
 
   if (status == SHADW_DIRFD_DENY) {
@@ -1270,49 +1222,62 @@ NSDictionary *shdw_readdir_options(DIR *dirp, BOOL *denied) {
 // be resolved is denied — never exposed unclassified.
 BOOL shdw_readlink_target_restricted(int dirfd, const char *pathname,
                                      const char *target) {
-  if (target[0] == '/') {
-    return [_shadow isCPathRestricted:target];
+  if (!target) {
+    return YES;
   }
 
-  NSString *linkPath = nil;
-
-  if (pathname[0] == '/') {
-    linkPath = [NSString stringWithUTF8String:pathname];
-  } else {
-    char parent[PATH_MAX];
-    shdw_dirfd_status_t status =
-        shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent));
-
-    if (status != SHADW_DIRFD_OK) {
-      // The link's parent can't be resolved: fail closed. (The
-      // unresolvable-dirfd case was already denied by the location
-      // check before this helper ran.)
-      return YES;
+  @autoreleasepool {
+    if (target[0] == '/') {
+      return shdw_path_is_external_hidden(target) ||
+             [_shadow isCPathRestricted:target];
     }
 
-    NSString *parentString = [NSString stringWithUTF8String:parent];
-    NSString *leafString = [NSString stringWithUTF8String:pathname];
-
-    if (!parentString || !leafString) {
-      // Unrepresentable spelling: the join below would be nil and the verdict
-      // would silently fall through to "not restricted". Fail closed, same as
-      // an unresolvable parent.
-      return YES;
+    if (!pathname || !pathname[0]) {
+      return YES; // relative target without a link location: unclassifiable
     }
 
-    linkPath = [parentString stringByAppendingPathComponent:leafString];
+    NSString *linkPath = nil;
+
+    if (pathname[0] == '/') {
+      linkPath = [NSString stringWithUTF8String:pathname];
+    } else {
+      char parent[PATH_MAX];
+      shdw_dirfd_status_t status =
+          shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent));
+
+      if (status != SHADW_DIRFD_OK) {
+        // The link's parent can't be resolved: fail closed. (The
+        // unresolvable-dirfd case was already denied by the location
+        // check before this helper ran.)
+        return YES;
+      }
+
+      NSString *parentString = [NSString stringWithUTF8String:parent];
+      NSString *leafString = [NSString stringWithUTF8String:pathname];
+
+      if (!parentString || !leafString) {
+        // Unrepresentable spelling: the join below would be nil and the verdict
+        // would silently fall through to "not restricted". Fail closed, same as
+        // an unresolvable parent.
+        return YES;
+      }
+
+      linkPath = [parentString stringByAppendingPathComponent:leafString];
+    }
+
+    NSString *targetString = [NSString stringWithUTF8String:target];
+
+    if (!linkPath || !targetString) {
+      return YES; // unrepresentable join: never exposed unclassified
+    }
+
+    NSString *joined = [[[linkPath stringByDeletingLastPathComponent]
+        stringByAppendingPathComponent:targetString] stringByStandardizingPath];
+
+    const char *joinedC = [joined fileSystemRepresentation];
+    return (joinedC && (shdw_path_is_external_hidden(joinedC) ||
+                        [_shadow isCPathRestricted:joinedC]));
   }
-
-  NSString *targetString = [NSString stringWithUTF8String:target];
-
-  if (!linkPath || !targetString) {
-    return YES; // unrepresentable join: never exposed unclassified
-  }
-
-  NSString *joined = [[[linkPath stringByDeletingLastPathComponent]
-      stringByAppendingPathComponent:targetString] stringByStandardizingPath];
-
-  return [_shadow isCPathRestricted:[joined fileSystemRepresentation]];
 }
 
 shdw_accessx_snapshot_status_t
@@ -1404,7 +1369,6 @@ size_t shdw_accessx_filter(const void *entries, size_t size, int *results) {
       continue;
     }
 
-    // Keep the name bound inside the copied entry buffer.
     if (offset >= size) {
       chain_external_hidden = NO;
       chain_ruleset_hidden = NO;

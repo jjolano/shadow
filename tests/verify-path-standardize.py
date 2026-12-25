@@ -10,45 +10,18 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, anchor_pattern
 
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = ROOT / "src/ShadowCore.dylib/policy/PathPolicy.m"
 
 
-def anchor_pattern(needle):
-    """Regex for `needle`, tolerant of reformat spacing.
-
-    These gates extract real bodies out of the hook sources and pin them. A
-    clang-format pass must not be able to break that, so the pattern matches
-    identifier/punctuation tokens separated by any whitespace, while the
-    token sequence itself stays exact.
-    """
-    return r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-
-
-def anchor(text, needle, start=0):
-    """Index of `needle` in `text`, tolerant of reformat spacing."""
-    match = re.search(anchor_pattern(needle), text[start:])
-    if match is None:
-        raise ValueError(f"anchor not found: {needle!r}")
-    return start + match.start()
-
-
-    """Replace a pinned source snippet, tolerant of reformat spacing.
-
-    Raises when the pin is gone, so a real rewrite still fails loudly."""
-    match = re.search(anchor_pattern(old), text)
-    if match is None:
-        raise ValueError(f"pinned snippet not found: {old!r}")
-    return text[:match.start()] + new + text[match.end():]
-
-
 source = POLICY.read_text()
 start = anchor(source, "const char* shdw_standardize_lexical(const char* path) {")
-end = anchor(source, "BOOL shdw_path_is_external_hidden", start)
+end = anchor(source, "static const char *shdw_path_physical_spelling(const char *path);", start)
 routine = source[start:end]
 # Immutable-prefix gate for alias resolution (pure C like the
 # standardizer): system hot paths skip the resolving open, anything

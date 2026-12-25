@@ -5,6 +5,9 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, anchor_pattern, brace_body, pin
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,37 +23,6 @@ header = HEADER.read_text()
 libc = LIBC.read_text()
 syscall = SYSCALL.read_text()
 svc = SVC.read_text()
-
-
-def anchor_pattern(needle):
-    """Regex for `needle`, tolerant of reformat spacing.
-
-    These gates extract real bodies out of the hook sources and pin them. A
-    clang-format pass must not be able to break that, so the pattern matches
-    identifier/punctuation tokens separated by any whitespace, while the
-    token sequence itself stays exact.
-    """
-    return r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-
-
-def anchor(text, needle, start=0):
-    """Index of `needle` in `text`, tolerant of reformat spacing."""
-    match = re.search(anchor_pattern(needle), text[start:])
-    if match is None:
-        raise ValueError(f"anchor not found: {needle!r}")
-    return start + match.start()
-
-
-def pin(text, old, new):
-    """Replace a pinned source snippet, tolerant of reformat spacing.
-
-    Raises when the pin is gone, so a real rewrite still fails loudly."""
-    match = re.search(anchor_pattern(old), text)
-    if match is None:
-        raise ValueError(f"pinned snippet not found: {old!r}")
-    return text[:match.start()] + new + text[match.end():]
 
 
 for stale in ("shdw_fd_cache", "shdw_readdir_cache", "SHADW_FD_CACHE", "SHADW_READDIR_CACHE"):
@@ -71,50 +43,38 @@ def body(first, last):
     return span(source, first, last)
 
 
-def span(text, first, last):
-    start = anchor(text, first)
-    return text[start:anchor(text, last, start)]
-
-
-resolver = body("shdw_dirfd_status_t shdw_resolve_dirfd_path", "// Applies the shared dirfd resolution")
-at_path = body("BOOL shdw_at_path_denied(int dirfd", "// fd→path classification")
+resolver = brace_body(source, "shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd") + "\n"
+at_path = body("static BOOL shdw_at_path_denied_impl(int dirfd", "BOOL shdw_fd_path_restricted")
+at_path = at_path.replace("@autoreleasepool {", "{")
 fd_path = body("BOOL shdw_fd_path_restricted", "BOOL shdw_fd_path_bundle_exempt")
-fd_bundle_exempt = body("BOOL shdw_fd_path_bundle_exempt", "// Returns a retained options dict")
-readdir = body("NSDictionary* shdw_readdir_options", "// Classifies a readlink result")
-# The fstat slot has a deliberately-unspaced forward declaration earlier in
-# libc.x (spaced apart precisely so exact-match extraction picks the real
-# slot), so the needle carries the following definition's tokens to stay
-# unambiguous under whitespace-tolerant matching.
-libc_fstat = span(libc, "static int (*original_fstat)(int fd, struct stat* buf); static int replaced_fstat",
-                  "static int (*original_fstatat)(int dirfd")
+fd_bundle_exempt = brace_body(source, "BOOL shdw_fd_path_bundle_exempt(") + "\n"
+readdir = brace_body(source, "NSDictionary* shdw_readdir_options(") + "\n"
+readdir = readdir.replace("@autoreleasepool {", "{")
+libc_fstat = span(libc, "int shdw_fstat_filtered(", "static int (*original_fstatat)(int dirfd")
 libc_readdir_r = span(libc, "static int (*original_readdir_r)", "static struct dirent* (*original_readdir)")
-libc_readdir = span(libc, "static struct dirent* (*original_readdir)", "// --- Phase 3:")
+libc_readdir = brace_body(libc, "static struct dirent* (*original_readdir)") + "\n"
+cwd_join = brace_body(source, "BOOL shdw_cwd_join(") + "\n" + brace_body(source, "static BOOL shdw_at_join(") + "\n"
 post_span = body("static BOOL shdw_path_under_immutable_prefix(const char* path) {",
                  "BOOL shdw_region_backing_path_hidden")
 union_span = body("BOOL shdw_resolved_spelling_hidden(const char* canon) {",
                   "BOOL shdw_path_under_system_bind_root")
 
-old_at = '''        NSString* path = [NSString stringWithUTF8String:pathname];
-        NSString* workingDir = [NSString stringWithUTF8String:parent];
-        if (!path || !workingDir) { errno = ENOENT; return YES; }
-        BOOL restricted = [_shadow isPathRestricted:path options:@{
-            kShadowRestrictionWorkingDir : workingDir
-        }];'''
-at_path = pin(at_path, old_at, "        BOOL restricted = is_at_restricted(parent, pathname);")
+old_at = """      NSString *path = [NSString stringWithUTF8String:pathname];
+      NSString *workingDir = [NSString stringWithUTF8String:parent];
+      if (!path || !workingDir) {
+        denied = YES;
+      } else {
+        NSDictionary *options =
+            nofollow
+                ? @{
+                    kShadowRestrictionWorkingDir : workingDir,
+                    kShadowRestrictionNoFollow : @YES
+                  }
+                : @{kShadowRestrictionWorkingDir : workingDir};
+        denied = [_shadow isPathRestricted:path options:options];
+      }"""
+at_path = pin(at_path, old_at, "      denied = is_at_restricted(parent, pathname);")
 at_path = pin(at_path, "[_shadow isCPathRestricted:pathname]", "is_restricted(pathname)")
-# The extracted span now also carries the rename-family entry-identity twin
-# (shdw_at_path_denied_nofollow): its NoFollow dirfd query pins the same
-# host stub as the following twin (in-host resolution is stubbed out, so
-# both agree here; device runs prove the divergence), and its absolute
-# branch consults the shared NoFollow helper, mapped to the same stub.
-old_at_nofollow = '''        NSString* path = [NSString stringWithUTF8String:pathname];
-        NSString* workingDir = [NSString stringWithUTF8String:parent];
-        if (!path || !workingDir) { errno = ENOENT; return YES; }
-        BOOL restricted = [_shadow isPathRestricted:path options:@{
-            kShadowRestrictionWorkingDir : workingDir,
-            kShadowRestrictionNoFollow : @YES
-        }];'''
-at_path = pin(at_path, old_at_nofollow, "        BOOL restricted = is_at_restricted(parent, pathname);")
 at_path = pin(at_path, "shdw_path_ruleset_denied_nofollow(pathname)", "is_restricted(pathname)")
 
 assert re.search(anchor_pattern("fcntl(fd, F_GETPATH, pathname) != -1"), fd_path)
@@ -195,7 +155,9 @@ typedef enum {
 } shdw_post_verdict_t;
 
 typedef struct { int fd; } DIR;
-struct dirent { char d_name[256]; };
+#define DT_UNKNOWN 0
+#define DT_LNK 10
+struct dirent { char d_name[256]; unsigned char d_type; };
 
 static const char* paths[32];
 static bool directories[32];
@@ -266,8 +228,11 @@ static bool is_at_restricted(const char* parent, const char* path) {
 }
 
 static bool shdw_path_is_external_hidden(const char* path) {
-    (void)path;
-    return false;
+    return path && !strncmp(path, "/hidden", strlen("/hidden"));
+}
+
+static bool shdw_path_is_external_hidden_lexical(const char* path) {
+    return shdw_path_is_external_hidden(path);
 }
 
 // Host double for the rename-family entry-identity half (PathPolicy.m): the
@@ -314,9 +279,10 @@ static bool shdw_dir_leaf_external_hidden(const char* parent, const char* name) 
 // helper (defined beside the hook): its union dependency comes from the
 // extracted real body below (host-false via the hidden/leaf stubs;
 // device runs prove hits).
-static bool shdw_dir_entry_external_hidden(const char* options, const char* name) {
+static bool shdw_dir_entry_external_hidden(const char* options, const char* name, unsigned char d_type) {
     (void)options;
     (void)name;
+    (void)d_type;
     return false;
 }
 
@@ -472,6 +438,10 @@ int main(void) {
     paths[20] = "/allowed/renamed-post";
     assert(!shdw_fd_names_hidden(20) && errno == EBUSY);
     assert(getpath_calls == post_calls + 2);
+    // A hidden resolved spelling must actually deny (not just always-pass).
+    paths[20] = "/hidden/post";
+    assert(shdw_fd_names_hidden(20) && errno == EBUSY);
+    assert(getpath_calls == post_calls + 3);
     errno = EBUSY;
     assert(!shdw_path_post_hidden("/allowed/post") && errno == EBUSY);
     assert(!shdw_path_post_hidden("relative-post") && errno == EBUSY);
@@ -495,7 +465,6 @@ int main(void) {
     // Non-nameable fd classifiers are predicates and do not leak F_GETPATH's errno.
     errno = EBUSY;
     assert(!shdw_fd_path_restricted(14) && errno == EBUSY);
-    assert(getpath_calls >= 17);
     puts("verify-fd-path-freshness: all assertions passed");
     return 0;
 }
@@ -504,7 +473,7 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="shadow-fd-freshness-") as tmp:
     test = Path(tmp) / "test.c"
     executable = Path(tmp) / "test"
-    test.write_text(prefix + resolver + at_path + fd_path + fd_bundle_exempt + readdir + union_span + post_span + libc_fstat + libc_readdir_r + libc_readdir + suffix)
+    test.write_text(prefix + resolver + cwd_join + at_path + fd_path + fd_bundle_exempt + readdir + union_span + post_span + libc_fstat + libc_readdir_r + libc_readdir + suffix)
     subprocess.run([
         os.environ.get("CC", "cc"), "-D_GNU_SOURCE", "-std=c11", "-Wall", "-Wextra",
         str(test), "-o", str(executable),

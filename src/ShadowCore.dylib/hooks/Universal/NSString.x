@@ -189,7 +189,7 @@ static NSError* _shdw_urlReadError(NSURL* url) {
 
 - (BOOL)writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError * _Nullable *)error __attribute__((annotate("hookkit:allow_inherited"))) {
     if(isCallerExternal() && (shdw_detector_write_path_denied(path) ||
-       [_shadow isPathRestricted:path options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}])) {
+       [_shadow isPathRestricted:path options:shdw_restriction_write_options()])) {
         if(error) {
             *error = [Shadow fileErrorWithCode:NSFileWriteUnknownError path:path url:nil];
         }
@@ -201,7 +201,7 @@ static NSError* _shdw_urlReadError(NSURL* url) {
 }
 
 - (BOOL)writeToURL:(NSURL *)url atomically:(BOOL)useAuxiliaryFile encoding:(NSStringEncoding)enc error:(NSError * _Nullable *)error __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isURLRestricted:url options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isURLRestricted:url options:shdw_restriction_write_options()]) {
         if(error) {
             *error = [Shadow fileErrorWithCode:NSFileWriteUnknownError path:[url path] url:url];
         }

@@ -27,8 +27,7 @@
 static const void* shdw_adapter_devicesecuritykit_remap_dladdr(const void* address,
                                                                 const void* caller) {
     const char* callerPath = caller ? dyld_image_path_containing_address(caller) : NULL;
-    if(!callerPath || (!strstr(callerPath, "DeviceSecurityKitRunner") &&
-                       !strstr(callerPath, "DeviceSecurityKit"))) {
+    if(!callerPath || !strstr(callerPath, "DeviceSecurityKit")) {
         return NULL;
     }
 

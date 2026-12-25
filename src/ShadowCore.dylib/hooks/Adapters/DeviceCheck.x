@@ -1,7 +1,6 @@
 #import "AdapterHooks.h"
 #import "DeviceCheckHooks.h"
 
-// Opt-in adapter.
 static DCHTarget s_enabledTargets = DCHTargetDTT | DCHTargetSafeDevice | DCHTargetJailMonkey;
 void shdw_adapter_devicecheck_configure(NSDictionary* prefs) {
     s_enabledTargets = DCHTargetNone;

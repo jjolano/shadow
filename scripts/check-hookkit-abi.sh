@@ -3,7 +3,7 @@
 #
 # Shadow does NOT vendor HookKit; it compiles against, and links, the
 # Theos-installed HookKit.framework (build-support/hookkit.mk). Shadow's binding
-# layer (src/ShadowCore.dylib/SHDWHookSession.m + SHDWHookFallback.h) is pinned
+# layer (src/ShadowCore.dylib/SHDWHookSession.m) is pinned
 # to a specific slice of HookKit's HK3 C ABI: a fixed ABI version, a set of
 # exported functions, header inlines, opaque types, and enum/flag constants.
 #
@@ -17,7 +17,7 @@
 # not "the build is broken". Wire it into the verify pass; treat a failure as a
 # prompt to adapt Shadow to the new HookKit, then refresh the baseline below.
 #
-# Usage: scripts/check-hookkit-abi.sh [SCHEME]   (SCHEME default: rootless)
+# Usage: scripts/check-hookkit-abi.sh [--headers-only] [LANE]   (LANE default: rootless)
 set -euo pipefail
 
 # --headers-only: skip the exported-symbol check (needs the framework binary).
@@ -32,11 +32,8 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 
 # HookKit framework dir is owned by build-support/hookkit.mk; consume its
 # SHADOW_HOOKKIT_DIR mapping rather than re-deriving the lane->path table here.
-FW_DIR=$(printf 'include %s\nshdw_print:\n\t@echo $(SHADOW_HOOKKIT_DIR)\n' \
-    "$ROOT/build-support/hookkit.mk" \
-    | make -f - THEOS="$THEOS" SHADOW_LANE="$LANE" shdw_print)
-FW="$FW_DIR/HookKit.framework"
-[ -d "$FW" ] || FW="$THEOS/lib/HookKit.framework"   # fallback
+. "$ROOT/build-support/hookkit.sh"
+FW="$(shadow_hookkit_dir "$ROOT" "$LANE")/HookKit.framework"
 BIN="$FW/HookKit"
 HDR="$FW/Headers"
 [ -d "$HDR" ] || { echo "FAIL: HookKit headers not found at $HDR" >&2; exit 2; }
@@ -44,6 +41,9 @@ if [ "$HEADERS_ONLY" = 0 ] && [ ! -f "$BIN" ]; then
     echo "FAIL: HookKit binary not found at $BIN (use --headers-only to skip the export check)" >&2
     exit 2
 fi
+# Only this lane's own control template may supply the packaged floor.
+control="$ROOT/packaging/controls/control.$LANE.in"
+[ -f "$control" ] || { echo "FAIL: no control template for lane '$LANE' at $control" >&2; exit 2; }
 
 # ---------------------------------------------------------------------------
 # BASELINE — the exact HookKit ABI surface Shadow's binding layer depends on.
@@ -78,7 +78,6 @@ hk_runtime_create
 hk_runtime_create_with_backend_override
 hk_runtime_find_symbol
 hk_runtime_release
-hk_swift_hook
 "
 
 # Header static-inline / macro helpers Shadow calls (must exist in headers, not
@@ -88,7 +87,6 @@ hk_artifact_is_import_slot
 hk_hook_result_refused_cleanly
 hk_objc_instance_method
 hk_objc_target_allow_inherited
-hk_swift_target_init
 "
 
 # Opaque types / typedefs Shadow names (must appear in headers).
@@ -105,7 +103,6 @@ hk_report_t
 hk_runtime_config_t
 hk_runtime_t
 hk_status_t
-hk_swift_target_t
 hk_target_kind_t
 "
 
@@ -117,6 +114,7 @@ HK_CONTINUATION_ANY
 HK_IMAGE_ANY_LOADED
 HK_IMAGE_EXACT_HEADER
 HK_INSTALL_CONTEXT_EARLY_PROCESS
+HK_MUTATION_NONE
 HK_OPERATION_MANDATORY
 HK_ORIGINAL_CALLABLE_CONTINUATION
 HK_ORIGINAL_DIRECT_PREDECESSOR
@@ -128,7 +126,6 @@ HK_REACH_ENTRYPOINT
 HK_REACH_EXISTING_IMPORTS
 HK_REACH_OBJC_DISPATCH
 HK_STATUS_OK
-HK_SWIFT_NAME_DEMANGLED_SUBSTRING
 HK_SYMBOL_ALIAS_EXACT_ONLY
 HK_SYMBOL_NAME_C
 HK_SYMBOL_NAME_SWIFT_MANGLED
@@ -209,8 +206,6 @@ except Exception:
 PY
 )
 fi
-control="$ROOT/packaging/controls/control.$LANE.in"
-[ -f "$control" ] || control="$ROOT/packaging/controls/control.rootless.in"
 floor=$(grep -hoE 'hookkit[^,]*\(>= *[0-9][0-9.]*\)' "$control" 2>/dev/null \
     | grep -oE '>= *[0-9][0-9.]*' | grep -oE '[0-9][0-9.]*' | head -1 || true)
 echo "  installed HookKit version: ${inst_ver:-unknown}; packaged floor ($LANE): ${floor:-unknown}"

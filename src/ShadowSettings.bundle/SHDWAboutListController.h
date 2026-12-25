@@ -9,5 +9,6 @@
 
 - (void)openGitHub:(id)sender;
 - (void)openKofi:(id)sender;
+- (void)openSponsors:(id)sender;
 - (void)resetSettings:(id)sender;
 @end

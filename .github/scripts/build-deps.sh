@@ -37,30 +37,6 @@ fi
 rm -rf "$PB/packages/$FLAVOR"
 mkdir -p "$PB/packages/$FLAVOR"
 
-clone_pin() { # repo sha directory
-    local local_source=${DEPS_SOURCE_ROOT:-}/${1##*/}
-    if [ -d "$local_source/.git" ]; then
-        git clone --quiet "$local_source" "$RUN/$3"
-    else
-        git clone --quiet "https://github.com/$1" "$RUN/$3"
-    fi
-    # A pinned SHA may be unreachable from any ref (rewritten history);
-    # clone only fetches refs, so fall back to fetching the commit itself.
-    git -C "$RUN/$3" checkout --quiet --detach "$2" 2>/dev/null || {
-        git -C "$RUN/$3" fetch --quiet origin "$2" &&
-        git -C "$RUN/$3" checkout --quiet --detach FETCH_HEAD
-    }
-}
-
-package_path() { # source directory
-    local package
-    package=$(<"$1/.theos/last_package")
-    case "$package" in
-        /*) printf '%s\n' "$package" ;;
-        *) printf '%s/%s\n' "$1" "$package" ;;
-    esac
-}
-
 stage_package() { # altlist|sandy deb
     local dep=$1 deb=$2 extract source destination
     extract=$(mktemp -d "$RUN/extract.XXXXXX")
@@ -139,8 +115,8 @@ legacy_make_args() {
 }
 
 build_altlist() {
-    clone_pin opa334/AltList "$ALTLIST" altlist
     local source=$RUN/altlist control deb
+    shadow_clone_pin opa334/AltList "$ALTLIST" "$source"
     git -C "$source" apply "$ROOT/.github/patches/altlist-stage.patch"
     if [ "$FLAVOR" = rootful-legacy ]; then
         git -C "$source" apply "$ROOT/.github/patches/altlist-legacy.patch"
@@ -151,13 +127,13 @@ build_altlist() {
     fi
     (cd "$source" && make clean && make package FINALPACKAGE=1 "${MAKE_ARGS[@]}" \
         "_THEOS_DEB_PACKAGE_CONTROL_PATH=$control")
-    deb=$(package_path "$source")
+    deb=$(shadow_last_package "$source")
     stage_package altlist "$deb"
 }
 
 build_sandy() {
-    clone_pin opa334/libSandy "$LIBSANDY" libsandy
     local source=$RUN/libsandy control deb
+    shadow_clone_pin opa334/libSandy "$LIBSANDY" "$source"
     if [ "$FLAVOR" = roothide ]; then
         git -C "$source" apply "$ROOT/.github/patches/libsandy-roothide.patch"
     fi
@@ -169,7 +145,7 @@ build_sandy() {
     fi
     (cd "$source" && make clean && make package FINALPACKAGE=1 ONLY_LIBRARY=1 \
         "${MAKE_ARGS[@]}" "_THEOS_DEB_PACKAGE_CONTROL_PATH=$control")
-    deb=$(package_path "$source")
+    deb=$(shadow_last_package "$source")
     stage_package sandy "$deb"
     cp "$source/libSandy.h" "$PB/sandy/$FLAVOR/libSandy.h"
 }

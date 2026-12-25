@@ -1,9 +1,6 @@
 #import "Ruleset.h"
 #import "RulesetPrivate.h"
 
-// Matching only; parse/compile/persist lives in RulesetCompiler.m.
-NSString *const kShadowRulesetCacheSuffix = @".shadowcache";
-
 @implementation RulesetEngine
 @synthesize payloadDictionary;
 

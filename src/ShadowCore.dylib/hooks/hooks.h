@@ -135,12 +135,6 @@ static inline void *shdw_resolve_libsystem(const char *mach_symbol) {
 // Universal_PathRewrite is configured from the constructor's resolved prefs
 // before any hooks install. Reading NSUserDefaults lazily from a live
 // Foundation hook re-enters the hook stack and can deadlock.
-extern _Atomic BOOL shdw_path_rewrite_active;
-void shdw_path_rewrite_configure(BOOL enabled);
-
-static inline BOOL shdw_path_rewrite_enabled(void) {
-  return atomic_load_explicit(&shdw_path_rewrite_active, memory_order_acquire);
-}
 
 // Natural-ENOENT rewrite for libc path hooks: hand the caller a munged COPY
 // and let the real function fail with the kernel's own ENOENT. Returns the
@@ -160,8 +154,6 @@ static inline const char *shdw_libc_try_rewrite(const char *pathname) {
   return shdw_path_rewrite_copy(pathname, rewritten, sizeof rewritten);
 }
 
-// Theos' Logos preprocessor emits MSHookMessageEx for %hook blocks. Route
-// that single spelling through the native HK3 session active for this unit.
 // Entry bound for the EVFILT_PROC changelist scans (kevent/kevent64 on the
 // libc, syscall(2) and inline-svc lanes). Those scans walk the caller's
 // changelist BEFORE the kernel validates it, so an oversized nchanges faults
@@ -171,7 +163,8 @@ static inline const char *shdw_libc_try_rewrite(const char *pathname) {
 // caller's bad argument into a crash in the hook.
 #define SHDW_KEVENT_SCAN_MAX 256
 
-#define MSHookMessageEx SHDWHookMessage
+// Rebind symbol name owned by ImportSlotProtection.x and prioritized by repair.
+#define SHDW_IMPORT_GUARD_SYMBOL "vm_protect"
 
 // private symbols
 #import "../../../vendor/apple/codesign.h"
@@ -185,10 +178,7 @@ static inline const char *shdw_libc_try_rewrite(const char *pathname) {
 // bundle is a tweak → truth") let every system frame and embedded detector
 // bypass filtering; the new model grants truth ONLY to a return address in an
 // exact installed Shadow package image, or a thread inside an internal read
-// scope
-// (SHADOW_INTERNAL_SCOPE, which sets the +[Shadow shdwIsInternalRead] flag —
-// see Core.h; the flag lives in the framework because a C TLS symbol cannot
-// cross the framework's -exported_symbols_list).
+// scope (SHADOW_INTERNAL_SCOPE; see shdwInternalBusy in Core.h).
 // This is the predicate -[Shadow isAddrExternal:] applied per call. The
 // Shadow-owned images are few and each span is fixed once its image is
 // loaded, so dyld.x keeps a snapshot of their spans instead of answering
@@ -212,6 +202,56 @@ static inline const char *shdw_libc_try_rewrite(const char *pathname) {
 extern shdw_own_ranges_t _shdw_own_ranges_a;
 extern shdw_own_ranges_t _shdw_own_ranges_b;
 extern shdw_own_ranges_t *_shdw_own_ranges_published; // atomic
+extern _Atomic(uint32_t) _shdw_own_ranges_readers_a;
+extern _Atomic(uint32_t) _shdw_own_ranges_readers_b;
+extern _Atomic(uint64_t) _shdw_own_ranges_epoch;
+
+static inline shdw_own_ranges_t *shdw_own_ranges_acquire(void) {
+  for (;;) {
+    uint64_t epoch =
+        atomic_load_explicit(&_shdw_own_ranges_epoch, memory_order_seq_cst);
+    shdw_own_ranges_t *r =
+        __atomic_load_n(&_shdw_own_ranges_published, __ATOMIC_ACQUIRE);
+    _Atomic(uint32_t) *readers = (r == &_shdw_own_ranges_a)
+                                     ? &_shdw_own_ranges_readers_a
+                                     : &_shdw_own_ranges_readers_b;
+    atomic_fetch_add_explicit(readers, 1, memory_order_seq_cst);
+    if (__atomic_load_n(&_shdw_own_ranges_published, __ATOMIC_ACQUIRE) == r &&
+        atomic_load_explicit(&_shdw_own_ranges_epoch, memory_order_seq_cst) ==
+            epoch) {
+      return r;
+    }
+    atomic_fetch_sub_explicit(readers, 1, memory_order_release);
+  }
+}
+
+static inline void shdw_own_ranges_release(shdw_own_ranges_t *r) {
+  _Atomic(uint32_t) *readers = (r == &_shdw_own_ranges_a)
+                                   ? &_shdw_own_ranges_readers_a
+                                   : &_shdw_own_ranges_readers_b;
+  atomic_fetch_sub_explicit(readers, 1, memory_order_release);
+}
+
+static inline BOOL shdw_addr_in_own_ranges(const void *addr) {
+  if (!addr) {
+    return NO;
+  }
+
+  uintptr_t a = (uintptr_t)addr;
+  shdw_own_ranges_t *ranges = shdw_own_ranges_acquire();
+  BOOL found = NO;
+  for (uint32_t i = 0; i < ranges->count; i++) {
+    if (a >= ranges->range[i].base && a < ranges->range[i].end) {
+      found = YES;
+      break;
+    }
+  }
+  shdw_own_ranges_release(ranges);
+  return found;
+}
+
+// Writers wait for readers holding the buffer they are about to overwrite.
+void shdw_own_ranges_wait_quiescent(shdw_own_ranges_t *buffer);
 
 // Restricted image spans for shdw_addr_is_restricted() — the address-keyed
 // half of the same idea as the own-ranges snapshot above, built in the same
@@ -234,6 +274,45 @@ extern shdw_own_ranges_t *_shdw_own_ranges_published; // atomic
 extern shdw_restricted_ranges_t _shdw_restricted_ranges_a;
 extern shdw_restricted_ranges_t _shdw_restricted_ranges_b;
 extern shdw_restricted_ranges_t *_shdw_restricted_ranges_published; // atomic
+extern _Atomic(uint32_t) _shdw_restricted_ranges_readers_a;
+extern _Atomic(uint32_t) _shdw_restricted_ranges_readers_b;
+extern _Atomic(uint64_t) _shdw_restricted_ranges_epoch;
+
+static inline shdw_restricted_ranges_t *shdw_restricted_ranges_acquire(void) {
+  for (;;) {
+    uint64_t epoch = atomic_load_explicit(&_shdw_restricted_ranges_epoch,
+                                          memory_order_seq_cst);
+    shdw_restricted_ranges_t *r =
+        __atomic_load_n(&_shdw_restricted_ranges_published, __ATOMIC_ACQUIRE);
+    _Atomic(uint32_t) *readers = (r == &_shdw_restricted_ranges_a)
+                                     ? &_shdw_restricted_ranges_readers_a
+                                     : &_shdw_restricted_ranges_readers_b;
+    atomic_fetch_add_explicit(readers, 1, memory_order_seq_cst);
+    if (__atomic_load_n(&_shdw_restricted_ranges_published, __ATOMIC_ACQUIRE) ==
+            r &&
+        atomic_load_explicit(&_shdw_restricted_ranges_epoch,
+                             memory_order_seq_cst) == epoch) {
+      return r;
+    }
+    atomic_fetch_sub_explicit(readers, 1, memory_order_release);
+  }
+}
+
+static inline void shdw_restricted_ranges_release(shdw_restricted_ranges_t *r) {
+  _Atomic(uint32_t) *readers = (r == &_shdw_restricted_ranges_a)
+                                   ? &_shdw_restricted_ranges_readers_a
+                                   : &_shdw_restricted_ranges_readers_b;
+  atomic_fetch_sub_explicit(readers, 1, memory_order_release);
+}
+
+static inline uint64_t shdw_restricted_ranges_generation(void) {
+  shdw_restricted_ranges_t *r = shdw_restricted_ranges_acquire();
+  uint64_t generation = r->generation;
+  shdw_restricted_ranges_release(r);
+  return generation;
+}
+
+void shdw_restricted_ranges_wait_quiescent(shdw_restricted_ranges_t *buffer);
 
 // C0-2 internal-scope primitives for dylib code that needs truth (jailbreakd
 // probes, own reads). SHADOW_INTERNAL_SCOPE itself is defined in Core.h and
@@ -254,16 +333,17 @@ static inline BOOL shdw_caller_is_external(const void *ra) {
   static __thread BOOL cached_valid = NO;
   if (cached_valid && cached_ra == a)
     return cached_res;
-  shdw_own_ranges_t *ranges =
-      __atomic_load_n(&_shdw_own_ranges_published, __ATOMIC_ACQUIRE);
+  shdw_own_ranges_t *ranges = shdw_own_ranges_acquire();
   for (uint32_t i = 0; i < ranges->count; i++) {
     if (a >= ranges->range[i].base && a < ranges->range[i].end) {
+      shdw_own_ranges_release(ranges);
       cached_ra = a;
       cached_res = NO;
       cached_valid = YES;
       return NO;
     }
   }
+  shdw_own_ranges_release(ranges);
   cached_ra = a;
   cached_res = YES;
   cached_valid = YES;
@@ -279,10 +359,12 @@ static inline BOOL shdw_caller_is_external(const void *ra) {
 // was classified. Both fall-backs are correctness-preserving and rare; the
 // next refresh republishes a table that answers directly again.
 static inline BOOL shdw_addr_is_restricted(const void *addr) {
+  shdw_restricted_ranges_t *ranges = shdw_restricted_ranges_acquire();
   shdw_range_verdict_t verdict = shdw_ranges_lookup(
-      __atomic_load_n(&_shdw_restricted_ranges_published, __ATOMIC_ACQUIRE),
+      ranges,
       atomic_load_explicit(&shdw_ruleset_generation, memory_order_acquire),
       (uintptr_t)addr);
+  shdw_restricted_ranges_release(ranges);
 
   if (verdict == SHDW_RANGE_UNKNOWN) {
     return [_shadow isAddrRestricted:addr];
@@ -308,6 +390,9 @@ BOOL shdw_fd_visible_path_restricted(int fd);
 BOOL shdw_image_span(const struct mach_header *mh, intptr_t slide,
                      uintptr_t *outBase, uintptr_t *outEnd);
 
+// LC_UUID of a 64-bit image, bounds-checked against its load commands.
+BOOL shdw_image_copy_uuid(const struct mach_header *header, uint8_t out[16]);
+
 // Exact canonical package-path matcher for Shadow's runtime images. Defined
 // in dyld.x and shared with objc.x; it is intentionally not the broader
 // protected-image hiding predicate.
@@ -321,33 +406,6 @@ const char *shdw_main_executable_name(void);
 #define isCallerExternal()                                                     \
   shdw_caller_is_external(                                                     \
       __builtin_extract_return_addr(__builtin_return_address(0)))
-
-// ponytail: fast allowed-path check for tight loops (perfprobe). User-library
-// paths still need policy because jailbreak tools leave evidence there.
-static inline BOOL shdw_is_fast_allowed_cpath(const char *path) {
-  if (!path || !path[0])
-    return NO;
-  if (path[0] == '/' && path[1] == 'v' && path[2] == 'a' && path[3] == 'r' &&
-      path[4] == '/') {
-    if (strncmp(path, "/var/tmp", 8) == 0 &&
-        (path[8] == '/' || path[8] == 0 || path[8] == '.'))
-      return YES;
-  }
-  if (strncmp(path, "/tmp", 4) == 0 && (path[4] == '/' || path[4] == 0))
-    return YES;
-  if (strncmp(path, "/private/var/tmp", 15) == 0 &&
-      (path[15] == '/' || path[15] == 0))
-    return YES;
-  return NO;
-}
-static inline BOOL shdw_is_fast_allowed_nspath(NSString *path) {
-  if (!path)
-    return NO;
-  if ([path hasPrefix:@"/var/tmp"] || [path hasPrefix:@"/tmp"] ||
-      [path hasPrefix:@"/private/var/tmp"])
-    return YES;
-  return NO;
-}
 
 #define SHADOW_RETURN_NIL_IF_PATH_RESTRICTED(path)                             \
   do {                                                                         \
@@ -366,10 +424,6 @@ static inline BOOL shdw_is_fast_allowed_nspath(NSString *path) {
 static inline NSDictionary *shdw_restriction_write_options(void) {
   return @{kShadowRestrictionOperation : kShadowRestrictionOpWrite};
 }
-
-// Set by exact detector-adapter matches or behavioral tripwires; read by the
-// hook layer to escalate detector-gated coverage.
-extern BOOL shdw_detector_present;
 
 // User opt-in for aggressive detector neutralization (global or per-app). When
 // YES, adapters may run disable-style paths that force a detector's verdict;
@@ -470,13 +524,6 @@ void shdw_svc_patch_install(void);
 // blinded. Implemented in hooks/Universal/security.x.
 BOOL shdw_addr_in_security_framework(const void *return_address);
 
-// KERN_PROCARGS2 self-query payload filter (libc.x): rebuilds the kernel's
-// [argc][argv][envp][strings] payload so its argv/envp agree with the
-// filtered NSProcessInfo/getenv views. Called by the libc sysctl hook, the
-// raw syscall dispatch and the sysctlbyname hooks after a successful self
-// query. Defined in libc.x (static elsewhere), extern here for syscall.x.
-void shdw_procargs2_filter(void *oldp, size_t *oldlenp);
-
 // --- libc split shared surface ---------------------------------------------
 // libc.x owns the single shdw_libc_hooks descriptor table and the
 // installation machinery; the envvar / lowlevel / antidebugging bodies live
@@ -503,35 +550,22 @@ typedef enum {
 
 void shdw_libc_install_group(SHDWHookSession *hooks, uint32_t group);
 
-// struct stat64 is not visible in this build configuration: the SDK guards it
-// behind feature macros and omits it entirely on LP64 platforms where struct
-// stat already IS the 64-bit layout. Define the 32-bit layout ourselves
-// (mirrors xnu's __DARWIN_STRUCT_STAT64) and alias struct stat on LP64.
-#if defined(__LP64__)
+// The iOS SDK declares no struct stat64: struct stat already has the 64-bit
+// inode layout on every iOS architecture, armv7 included.
 #define shdw_stat64_t struct stat
-#else
-struct shdw_stat64 {
-  __int32_t st_dev;
-  __uint16_t st_mode;
-  __uint16_t st_nlink;
-  __uint64_t st_ino;
-  __uint32_t st_uid;
-  __uint32_t st_gid;
-  __int32_t st_rdev;
-  struct timespec st_atimespec;
-  struct timespec st_mtimespec;
-  struct timespec st_ctimespec;
-  struct timespec st_birthtimespec;
-  __int64_t st_size;
-  __int64_t st_blocks;
-  __int32_t st_blksize;
-  __uint32_t st_flags;
-  __uint32_t st_gen;
-  __int32_t st_lspare;
-  __int64_t st_qspare[2];
-};
-#define shdw_stat64_t struct shdw_stat64
-#endif
+
+// Filtered bodies of the stat family (libc.x), shared by the plain and the
+// *64 exports; `original` is the export being filtered.
+int shdw_stat_filtered(int (*original)(const char *, struct stat *),
+                       const char *pathname, struct stat *buf, BOOL ext);
+int shdw_lstat_filtered(int (*original)(const char *, struct stat *),
+                        const char *pathname, struct stat *buf);
+int shdw_fstat_filtered(int (*original)(int, struct stat *), int fd,
+                        struct stat *buf);
+int shdw_fstatat_filtered(int (*original)(int, const char *, struct stat *,
+                                          int),
+                          int dirfd, const char *pathname, struct stat *buf,
+                          int flags);
 
 struct ad_open_auth; // <sys/open.h> is not in the theos SDK
 
@@ -695,10 +729,6 @@ void *shdw_sym_original_for_replacement_libc(const void *addr);
 // Same reverse map for the sandbox group (defined in sandbox.x): hooked
 // sandbox replacement address -> original function address.
 void *shdw_sym_original_for_replacement_sandbox(const void *addr);
-// Invalidates the sandbox hook's cached process cwd (defined in sandbox.x;
-// called by the libc chdir/fchdir hooks after a successful directory change,
-// so a relative-path sandbox query never resolves against a stale cwd).
-extern void shdw_sandbox_invalidate_cwd(void);
 // Shared NSUserDefaults/CFPreferences suite gate (AppEnvironment.x defines;
 // libc.x CFPreferences hooks consume). Same TU-linkage discipline as the
 // objc predicates below: one definition, extern declaration here.

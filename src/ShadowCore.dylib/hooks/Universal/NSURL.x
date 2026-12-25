@@ -268,12 +268,11 @@ static BOOL _shdw_resultURLRestricted(NSURL* result) {
     NSDictionary* result = %orig;
 
     if(isCallerExternal() && result) {
-        // No URL output to classify; resolve the bookmark through our own
-        // (hooked) resolver — nil means the target is unresolvable or
-        // restricted, so the values are hidden too.
+        // No URL output to classify, so classify the bookmark's target. The
+        // hooked resolver above answers this internal call unfiltered.
         NSURL* resolved = [NSURL URLByResolvingBookmarkData:bookmarkData options:0 relativeToURL:nil bookmarkDataIsStale:NULL error:NULL];
 
-        if(!resolved) {
+        if(!resolved || _shdw_resultURLRestricted(resolved)) {
             return nil;
         }
     }
@@ -301,9 +300,14 @@ static BOOL _shdw_requestRestricted(NSURLRequest* request) {
     return request && [_shadow isURLRestricted:[request URL]];
 }
 
-static void _shdw_deliverBlockedCompletion(void (^completionHandler)(void)) {
+static void _shdw_deliverBlockedCompletion(NSURLSession* session, void (^completionHandler)(void)) {
     if(completionHandler) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), completionHandler);
+        NSOperationQueue* queue = session.delegateQueue;
+        if(queue) {
+            [queue addOperationWithBlock:completionHandler];
+        } else {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), completionHandler);
+        }
     }
 }
 
@@ -328,7 +332,7 @@ static void _shdw_deliverBlockedCompletion(void (^completionHandler)(void)) {
 
         [task cancel];
 
-        _shdw_deliverBlockedCompletion(^{
+        _shdw_deliverBlockedCompletion(self, ^{
             completionHandler(nil, nil, _shdw_sessionBlockedError());
         });
 
@@ -359,7 +363,7 @@ static void _shdw_deliverBlockedCompletion(void (^completionHandler)(void)) {
 
         [task cancel];
 
-        _shdw_deliverBlockedCompletion(^{
+        _shdw_deliverBlockedCompletion(self, ^{
             completionHandler(nil, nil, _shdw_sessionBlockedError());
         });
 
@@ -390,7 +394,7 @@ static void _shdw_deliverBlockedCompletion(void (^completionHandler)(void)) {
 
         [task cancel];
 
-        _shdw_deliverBlockedCompletion(^{
+        _shdw_deliverBlockedCompletion(self, ^{
             completionHandler(nil, nil, _shdw_sessionBlockedError());
         });
 
@@ -421,7 +425,7 @@ static void _shdw_deliverBlockedCompletion(void (^completionHandler)(void)) {
 
         [task cancel];
 
-        _shdw_deliverBlockedCompletion(^{
+        _shdw_deliverBlockedCompletion(self, ^{
             completionHandler(nil, nil, _shdw_sessionBlockedError());
         });
 
@@ -452,7 +456,7 @@ static void _shdw_deliverBlockedCompletion(void (^completionHandler)(void)) {
 
         [task cancel];
 
-        _shdw_deliverBlockedCompletion(^{
+        _shdw_deliverBlockedCompletion(self, ^{
             completionHandler(nil, nil, _shdw_sessionBlockedError());
         });
 
@@ -469,7 +473,6 @@ static void _shdw_deliverBlockedCompletion(void (^completionHandler)(void)) {
 static const char* const kShadowURLSessionSelectors[] = {
     "dataTaskWithURL:completionHandler:",
     "dataTaskWithRequest:completionHandler:",
-    "uploadTaskWithRequest:fromData:completionHandler:",
 };
 
 void shdw_universal_nsurl(SHDWHookSession* hooks) {

@@ -123,6 +123,8 @@ typedef struct {
 static SHDWOriginalIMP gSHDWOriginalIMPs[256];
 static uint32_t gSHDWOriginalIMPCount;
 
+static void SHDWRememberOriginalImplementation(Method method, IMP original);
+
 // Hooked-method IMP remap registry. A detector reads the current IMP of a
 // system method (class_getMethodImplementation) and dladdr()s it to see which
 // image owns it; a hook moves that IMP into ShadowCore, betraying the hook
@@ -171,6 +173,7 @@ void SHDWRegisterHookedInstanceMethod(Class cls, SEL sel, void *originalIMP) {
   Method m = class_getInstanceMethod(cls, sel);
   if (!m)
     return;
+  SHDWRememberOriginalImplementation(m, originalIMP);
   IMP hooked = method_getImplementation(m);
   if ((void *)hooked != originalIMP) {
     SHDWRememberHookedIMPRemap((const void *)hooked, originalIMP);
@@ -338,18 +341,6 @@ SHDWHookSession *SHDWHookSessionSetCurrent(SHDWHookSession *session) {
   return previous;
 }
 
-void SHDWHookMessage(Class objcClass, SEL selector, IMP replacement,
-                     IMP *original) {
-  SHDWHookSession *session =
-      (__bridge SHDWHookSession *)gSHDWCurrentHookSession;
-  if (session) {
-    [session hookMessageInClass:objcClass
-                   withSelector:selector
-                withReplacement:(void *)replacement
-                      outOldPtr:(void **)original];
-  }
-}
-
 static BOOL shdw_apply_hook_spec_once(
     const hk_hook_spec_t *spec, void **oldPtr, const char *backendOverride,
     SHDWHKRuntimeCreateWithBackendOverride createWithOverride,
@@ -457,12 +448,22 @@ done:
   return installed;
 }
 
+static SHDWHKRuntimeCreateWithBackendOverride
+shdw_optional_override_creator(void) {
+  static SHDWHKRuntimeCreateWithBackendOverride creator;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    creator = (SHDWHKRuntimeCreateWithBackendOverride)dlsym(
+        RTLD_DEFAULT, "hk_runtime_create_with_backend_override");
+  });
+  return creator;
+}
+
 static BOOL shdw_apply_hook_spec(const hk_hook_spec_t *spec, void **oldPtr) {
   // An override is strict for its first attempt. A clean refusal proves that
   // no target changed, so Shadow may retry normal automatic routing once.
   SHDWHKRuntimeCreateWithBackendOverride createWithOverride =
-      (SHDWHKRuntimeCreateWithBackendOverride)dlsym(
-          RTLD_DEFAULT, "hk_runtime_create_with_backend_override");
+      shdw_optional_override_creator();
   const char *backendOverride = gSHDWBackendOverride[0] && createWithOverride
                                     ? gSHDWBackendOverride
                                     : NULL;
@@ -722,16 +723,7 @@ static void shdw_init_spec(hk_hook_spec_t *spec, const char *stableID,
   return shdw_apply_hook_spec(&spec, oldPtr);
 }
 
-- (SHDWImageRef)openImage:(NSString *)path {
-  return path.length ? [path copy] : nil;
-}
-
-- (void)closeImage:(SHDWImageRef)image {
-  (void)image;
-}
-
-- (void *)findSymbolInImage:(SHDWImageRef)image
-                 symbolName:(NSString *)symbolName {
+- (void *)findSymbolInImage:(NSString *)path symbolName:(NSString *)symbolName {
   if (!symbolName.length) {
     return NULL;
   }
@@ -739,7 +731,7 @@ static void shdw_init_spec(hk_hook_spec_t *spec, const char *stableID,
   hk_runtime_t *runtime = NULL;
   void *address = NULL;
   if (hk_runtime_create(NULL, &runtime) == HK_STATUS_OK && runtime) {
-    (void)hk_runtime_find_symbol(runtime, image.fileSystemRepresentation,
+    (void)hk_runtime_find_symbol(runtime, path.fileSystemRepresentation,
                                  symbolName.UTF8String, &address);
   }
   hk_runtime_release(runtime);

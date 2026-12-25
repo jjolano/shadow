@@ -2,6 +2,13 @@
 
 #include <string.h>
 
+_Atomic int shdw_path_rewrite_active = 0;
+
+void shdw_path_rewrite_configure(int enabled) {
+  atomic_store_explicit(&shdw_path_rewrite_active, enabled ? 1 : 0,
+                        memory_order_release);
+}
+
 int shdw_path_is_absolute(const char *path) {
   return path != NULL && path[0] == '/';
 }

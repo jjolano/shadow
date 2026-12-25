@@ -60,10 +60,10 @@ static void shdw_dch_imp3_forge_unsupported(id self, SEL _cmd, id a0, id a1,
   });
 }
 
-// Descriptor table install.
+#ifdef DEBUG
 static char s_loggedUnknown[256] = {0};
+#endif
 
-// Descriptor table.
 const DCHDescriptor shdw_devicecheck_descriptors[] = {
     {"UBReportMetadataDevice", "is_rooted", DCHMethodInstance, 'B', 0,
      DCHPolicyFalse},
@@ -207,27 +207,12 @@ const DCHDescriptor shdw_devicecheck_descriptors[] = {
      DCHPolicyFalse},
     {NULL, NULL, 0, 0, 0, 0}};
 
+#ifdef DEBUG
 static BOOL shdw_dch_encoding_is_unknown(char encoding) {
   return encoding != 'B' && encoding != 'c' && encoding != '@' &&
          encoding != '^' && encoding != 'v';
 }
-
-static DCHTarget shdw_dch_target(const DCHDescriptor *desc) {
-  if (strcmp(desc->className, "DTTJailbreakDetection") == 0) {
-    return DCHTargetDTT;
-  }
-
-  if (strcmp(desc->className, "SafeDeviceJailbreakDetection") == 0 ||
-      strcmp(desc->className, "SafeDevicePlugin") == 0) {
-    return DCHTargetSafeDevice;
-  }
-
-  if (strcmp(desc->className, "JailMonkey") == 0) {
-    return DCHTargetJailMonkey;
-  }
-
-  return DCHTargetNone;
-}
+#endif
 
 static IMP shdw_dch_replacement_imp(const DCHDescriptor *desc) {
   if (desc->encoding == '@') {
@@ -269,7 +254,7 @@ NSUInteger shdw_devicecheck_install_hooks(SHDWHookSession *hooks,
 
   for (const DCHDescriptor *desc = shdw_devicecheck_descriptors;
        desc->className; desc++) {
-    DCHTarget target = shdw_dch_target(desc);
+    DCHTarget target = shdw_devicecheck_target_for_class(desc->className);
 
     if (target != DCHTargetNone && !(enabledTargets & target)) {
       continue;
@@ -321,6 +306,7 @@ NSUInteger shdw_devicecheck_install_hooks(SHDWHookSession *hooks,
 
       if (!rowMatches ||
           method_getNumberOfArguments(method) != desc->argCount + 2) {
+#ifdef DEBUG
         if (shdw_dch_encoding_is_unknown(e0)) {
           char key[256];
           snprintf(key, sizeof(key), "%s%s%s",
@@ -332,6 +318,7 @@ NSUInteger shdw_devicecheck_install_hooks(SHDWHookSession *hooks,
             snprintf(s_loggedUnknown, sizeof(s_loggedUnknown), "%s", key);
           }
         }
+#endif
 
         return YES;
       }

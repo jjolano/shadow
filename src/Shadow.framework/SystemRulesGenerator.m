@@ -1,6 +1,5 @@
 #import "Ruleset.h"
 #import "RulesetCompiler.h"
-#import "RulesetPrivate.h"
 #import <Shadow/Core+Utilities.h>
 #import <Shadow/SHDWPlugin.h>
 #import <Shadow/SystemRulesGenerator.h>
@@ -26,14 +25,6 @@ extern int fs_snapshot_mount(int fd, const char *dir, const char *name,
 
 @implementation SystemRulesGenerator (SystemRules)
 
-// Curated-ruleset engine cache for generateInstalledAppsRuleset, keyed by
-// file path -> @[mtime, engine]. The harvest re-runs on every app
-// install/uninstall event; an unchanged ruleset file reuses its compiled
-// engine instead of re-reading and re-compiling every curated ruleset each
-// time. The generator is a class-method utility,
-// so a static is the instance.
-static NSMutableDictionary *shdwCuratedRulesetEngines = nil;
-
 typedef struct {
   const char *path;
   int depth; // -1 = unlimited, 1 = direct children only
@@ -57,7 +48,7 @@ static const SystemZone kSystemZones[] = {
 static const NSUInteger kSystemZoneCount =
     sizeof(kSystemZones) / sizeof(kSystemZones[0]);
 
-// Finding 2 (rootless live-walk poisoning): stock depth-1 children for the
+// Stock depth-1 children for the
 // zones that are depth-1. On rootless there is no snapshot, so a live walk
 // would bake JB-created direct children into FileSystemStructure as stock.
 // Intersect live children with this curated set; unknown children are dropped
@@ -644,7 +635,7 @@ static BOOL IsCryptexZone(NSString *zonePath) {
     liveWalkOK = [self _walkStructureZonesWithPrefix:nil into:structure];
   }
 
-  // Finding 2: intersect live-walk depth-1 children with the stock set.
+  // Intersect live-walk depth-1 children with the stock set.
   // Snapshot builds skip this (structure is already stock). Unknown direct
   // children are dropped here and stay non-compliant (deny) via the
   // compliance veto — no separate blacklist entry needed for enforcement.
@@ -677,7 +668,7 @@ static BOOL IsCryptexZone(NSString *zonePath) {
   NSMutableDictionary *ruleset_info =
       [NSMutableDictionary dictionaryWithDictionary:@{
         @"Name" : @"System Rules (generated)",
-        @"Author" : @"Shadow Service",
+        @"Author" : SHDWRulesetAuthor,
         @"GeneratedAt" : [formatter stringFromDate:[NSDate date]],
         @"iOSVersion" : [self _currentiOSVersion]
       }];
@@ -751,13 +742,13 @@ static BOOL IsCryptexZone(NSString *zonePath) {
       (!currentSnapshot ||
        [previousSnapshot isEqualToString:currentSnapshot])) {
     printf("system ruleset is current, skipping regeneration\n");
-    return 0;
+    return SHDWRulesetWriteUnchanged;
   }
 
   NSDictionary *ruleset = [self generateSystemRuleset];
 
   if (!ruleset) {
-    return -1;
+    return SHDWRulesetWriteFailed;
   }
 
   // Warn if the system snapshot rotated since the last generation (e.g. an
@@ -778,14 +769,8 @@ static BOOL IsCryptexZone(NSString *zonePath) {
         [previousSnapshot UTF8String], [currentSnapshotUsed UTF8String]);
   }
 
-  NSFileManager *fm = [NSFileManager defaultManager];
-
-  [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
-      withIntermediateDirectories:YES
-                       attributes:nil
-                            error:NULL];
-
-  return [ruleset writeToFile:path atomically:YES] ? 1 : -1;
+  // GeneratedAt differs on every run, so there is nothing to compare against.
+  return SHDWWriteRulesetIfChanged(ruleset, nil, path);
 }
 
 // Installed-apps ruleset (generated): harvests the URL schemes and bundle IDs
@@ -797,12 +782,9 @@ static BOOL IsCryptexZone(NSString *zonePath) {
 // applicationsAvailableForHandlingURLScheme: probes for them are denied.
 // Uninstall the app -> the next regeneration drops it.
 + (NSDictionary *)generateInstalledAppsRuleset {
-  NSString *dir = JBPath(@SHADOW_RULESETS);
-  NSArray *urls = [[NSFileManager defaultManager]
-        contentsOfDirectoryAtURL:[NSURL fileURLWithPath:dir isDirectory:YES]
-      includingPropertiesForKeys:@[]
-                         options:0
-                           error:nil];
+  NSArray<NSURL *> *urls =
+      [ShadowRulesetCompiler rulesetURLsInDirectory:JBPath(@SHADOW_RULESETS)
+                                             caches:NULL];
 
   // The harvest signal is only the curated rulesets. Generated rulesets
   // (SystemRules, dpkgInstalled, this file — Author "Shadow Service") are
@@ -811,37 +793,8 @@ static BOOL IsCryptexZone(NSString *zonePath) {
   // and break their real canOpenURL:/openURL: links.
   NSMutableArray<RulesetEngine *> *curated = [NSMutableArray new];
 
-  if (!shdwCuratedRulesetEngines) {
-    shdwCuratedRulesetEngines = [NSMutableDictionary new];
-  }
-
-  // Paths seen this harvest; cache entries not in here are pruned below so a
-  // deleted ruleset's compiled engine does not stay retained for the daemon's
-  // lifetime (the watcher regenerates repeatedly).
-  NSMutableSet<NSString *> *seenPaths = [NSMutableSet new];
-
   for (NSURL *url in urls) {
-    if ([[url lastPathComponent] hasSuffix:kShadowRulesetCacheSuffix]) {
-      continue;
-    }
-
-    NSString *path = [url path];
-    NSDictionary *attrs =
-        [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
-    double mtime =
-        attrs ? [[attrs fileModificationDate] timeIntervalSinceReferenceDate]
-              : 0.0;
-
-    // Reuse the compiled engine when the file is unchanged since the
-    // last harvest; only a changed file is re-read and re-compiled.
-    RulesetEngine *ruleset = nil;
-    NSArray *previous = [shdwCuratedRulesetEngines objectForKey:path];
-
-    if (previous && [[previous objectAtIndex:0] doubleValue] == mtime) {
-      ruleset = [previous objectAtIndex:1];
-    } else {
-      ruleset = [ShadowRulesetCompiler compileRulesetAtURL:url];
-    }
+    RulesetEngine *ruleset = [ShadowRulesetCompiler compileRulesetAtURL:url];
 
     if (!ruleset) {
       continue;
@@ -850,27 +803,16 @@ static BOOL IsCryptexZone(NSString *zonePath) {
     NSDictionary *info =
         [[ruleset payloadDictionary] objectForKey:@"RulesetInfo"];
 
-    if ([[[info objectForKey:@"Author"] lowercaseString]
-            isEqualToString:@"shadow service"]) {
-      // Generated ruleset (SystemRules/dpkgInstalled/this file): excluded
-      // from the harvest, so never retained in the cache — caching it
-      // would keep a broad, large engine resident for nothing.
-      [shdwCuratedRulesetEngines removeObjectForKey:path];
+    NSString *author = [info objectForKey:@"Author"];
+
+    if ([author isKindOfClass:[NSString class]] &&
+        [author caseInsensitiveCompare:SHDWRulesetAuthor] == NSOrderedSame) {
+      // Generated rulesets (SystemRules/dpkgInstalled/this file) are broad by
+      // design and must not feed the curated harvest.
       continue;
     }
 
-    // Cache only curated engines that actually contribute to the harvest.
-    [shdwCuratedRulesetEngines setObject:@[ @(mtime), ruleset ] forKey:path];
-    [seenPaths addObject:path];
-
     [curated addObject:ruleset];
-  }
-
-  // Drop cache entries whose backing file is gone this harvest.
-  for (NSString *cachedPath in [shdwCuratedRulesetEngines allKeys]) {
-    if (![seenPaths containsObject:cachedPath]) {
-      [shdwCuratedRulesetEngines removeObjectForKey:cachedPath];
-    }
   }
 
   NSMutableSet *schemes = [NSMutableSet new];
@@ -894,7 +836,7 @@ static BOOL IsCryptexZone(NSString *zonePath) {
       }
     }
 
-    // Finding 9: curated path rules miss novel JB apps. Any bundle under
+    // Curated path rules miss novel JB apps; any bundle under
     // a known JB root (/var/jb, /private/preboot, dynamic jbroot) counts
     // as restricted even when no curated rule hits it.
     if (!restricted) {
@@ -915,19 +857,10 @@ static BOOL IsCryptexZone(NSString *zonePath) {
 
     NSDictionary *info =
         [[NSBundle bundleWithPath:[[proxy bundleURL] path]] infoDictionary];
-    NSArray *urltypes = [info objectForKey:@"CFBundleURLTypes"];
 
-    for (id type in urltypes) {
-      // A malicious/malformed app can put non-dictionary entries in
-      // CFBundleURLTypes; objectForKey: on them would raise.
-      if (![type isKindOfClass:[NSDictionary class]]) {
-        continue;
-      }
-
-      for (id scheme in [type objectForKey:@"CFBundleURLSchemes"]) {
-        if ([scheme isKindOfClass:[NSString class]] && [scheme length] > 0) {
-          [schemes addObject:[scheme lowercaseString]];
-        }
+    for (NSString *scheme in SHDWInfoPlistURLSchemes(info)) {
+      if ([scheme length] > 0) {
+        [schemes addObject:[scheme lowercaseString]];
       }
     }
   }
@@ -936,7 +869,7 @@ static BOOL IsCryptexZone(NSString *zonePath) {
       [NSMutableDictionary dictionaryWithDictionary:@{
         @"RulesetInfo" : @{
           @"Name" : @"Installed Apps (generated)",
-          @"Author" : @"Shadow Service"
+          @"Author" : SHDWRulesetAuthor
         }
       }];
 
@@ -961,28 +894,21 @@ static BOOL IsCryptexZone(NSString *zonePath) {
   NSDictionary *ruleset = [self generateInstalledAppsRuleset];
 
   if (!ruleset) {
-    return -1;
+    return SHDWRulesetWriteFailed;
   }
 
   // Skip the write when the content is unchanged: the engine reloads on any
   // mtime change, so a no-op write would churn every process's decision
   // caches for nothing. (Deliberately no GeneratedAt timestamp — the
   // content IS the identity, and this equality gate depends on that.)
-  NSDictionary *previous = [NSDictionary dictionaryWithContentsOfFile:path];
+  SHDWRulesetWriteResult result = SHDWWriteRulesetIfChanged(
+      ruleset, [NSDictionary dictionaryWithContentsOfFile:path], path);
 
-  if (previous && [previous isEqual:ruleset]) {
+  if (result == SHDWRulesetWriteUnchanged) {
     printf("installed-apps ruleset is current, skipping regeneration\n");
-    return 0;
   }
 
-  NSFileManager *fm = [NSFileManager defaultManager];
-
-  [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
-      withIntermediateDirectories:YES
-                       attributes:nil
-                            error:NULL];
-
-  return [ruleset writeToFile:path atomically:YES] ? 1 : -1;
+  return result;
 }
 
 @end

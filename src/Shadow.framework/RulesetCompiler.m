@@ -1,22 +1,21 @@
 #import "RulesetCompiler.h"
+#import "../common.h"
 #import "Ruleset.h"
 #import "RulesetPrivate.h"
 
 // Parse + validate + compile + persist; matching stays in Ruleset.m.
 // Framework-internal: not exported, not in exported_symbols.txt.
 
-// Bumped to 5: v5 structure is a {dirs, paths} pair of sorted flat arrays
-// (was dict-of-dir→children; v4's single flat array broke shallow structures
-// where a path's ancestor is a non-key child).
+static NSString *const kShadowRulesetCacheSuffix = @".shadowcache";
+
+// v5 structure is a {dirs, paths} pair of sorted flat arrays.
 static const NSInteger kShadowRulesetCacheVersion = 5;
 
-// Cache stamp for one ruleset plist: NSFileModificationDate in ns, in ONE
-// convention shared by the reader, the writer and the compile call site
+// Cache stamp for one ruleset plist: NSFileModificationDate in ns, keying both
+// the in-memory engine cache and the on-disk compiled cache
 // (timeIntervalSince1970 whenever the attribute is present — always on iOS;
-// GNUstep hosts may omit it and fall back to reference-date ns). Inlining the
-// epoch choice per site is how a reader/writer mismatch goes unnoticed: the
-// writer then stamps a value the reader can never match, and the compiled
-// cache silently stops being written or read.
+// GNUstep hosts may omit it and fall back to reference-date ns). A missing
+// plist stamps as 0.
 static NSNumber *shdw_compiledCacheStamp(NSDictionary *plistAttrs) {
   NSDate *modified = [plistAttrs fileModificationDate];
 
@@ -29,51 +28,75 @@ static NSNumber *shdw_compiledCacheStamp(NSDictionary *plistAttrs) {
 
 @implementation ShadowRulesetCompiler
 
-// Full load path for one ruleset URL: compiled cache first (while the
-// plist's mtime+size are unchanged), then parse + compile, then persist.
-// Per-URL last-known-good: if a later reload fails, keep serving the
-// previously parsed ruleset instead of dropping it. Entries are keyed by path
-// and validated
-// against the plist's mtime, so a changed file's stale entry is unreachable
-// (and replaced on the next successful compile), and entries whose file no
-// longer exists are evicted on the next compile — the dict stays bounded to
-// live ruleset files instead of retaining every URL ever loaded.
++ (NSArray<NSURL *> *)rulesetURLsInDirectory:(NSString *)dir
+                                      caches:(NSArray<NSURL *> **)outCaches {
+  NSArray<NSURL *> *urls = [[NSFileManager defaultManager]
+        contentsOfDirectoryAtURL:[NSURL fileURLWithPath:dir isDirectory:YES]
+      includingPropertiesForKeys:@[]
+                         options:0
+                           error:nil];
+  NSMutableArray<NSURL *> *rulesets = [NSMutableArray new];
+  NSMutableArray<NSURL *> *caches = outCaches ? [NSMutableArray new] : nil;
+
+  for (NSURL *url in [urls
+           sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+             return [[a lastPathComponent] compare:[b lastPathComponent]];
+           }]) {
+    [([[url lastPathComponent] hasSuffix:kShadowRulesetCacheSuffix]
+          ? caches
+          : rulesets) addObject:url];
+  }
+
+  if (outCaches) {
+    *outCaches = caches;
+  }
+
+  return rulesets;
+}
+
+// Full load path for one ruleset URL: in-memory engine cache, then on-disk
+// compiled cache, then parse + compile + persist. One owner (this class) holds
+// every compiled-engine cache; the store and generator call here instead of
+// keeping their own path+mtime maps. Entries are keyed by path and validated
+// against the plist's mtime, so a changed file is recompiled (nil if it no
+// longer loads) and entries whose file no longer exists are evicted on the next
+// compile.
 + (RulesetEngine *)compileRulesetAtURL:(NSURL *)url {
   @synchronized([RulesetEngine class]) {
-    static NSMutableDictionary *lastKnownGood = nil;
+    static NSMutableDictionary *engineCache = nil;
 
-    if (!lastKnownGood) {
-      lastKnownGood = [NSMutableDictionary new];
+    if (!engineCache) {
+      engineCache = [NSMutableDictionary new];
     }
 
     NSString *plistPath = [url path];
     NSDictionary *plistAttrs =
         [[NSFileManager defaultManager] attributesOfItemAtPath:plistPath
                                                          error:nil];
-    double mtime = plistAttrs ? [[plistAttrs fileModificationDate]
-                                    timeIntervalSinceReferenceDate]
-                              : 0.0;
+    NSNumber *stamp = shdw_compiledCacheStamp(plistAttrs);
 
-    // Evict last-known-good entries whose file no longer exists; a
-    // changed file's entry is keyed out by its stale mtime and replaced
-    // below on the next successful compile.
-    for (NSString *key in [lastKnownGood allKeys]) {
+    for (NSString *key in [engineCache allKeys]) {
       if (![[NSFileManager defaultManager] fileExistsAtPath:key]) {
-        [lastKnownGood removeObjectForKey:key];
+        [engineCache removeObjectForKey:key];
       }
     }
 
-    NSDictionary *ruleset_dict = nil;
+    NSArray *cached = [engineCache objectForKey:plistPath];
 
-    // Try the compiled cache first: while the plist's mtime+size are
-    // unchanged, the archived lookup tables are exactly what _compile
-    // would build, so skip the plist parse and recompile entirely.
-    RulesetEngine *fromCache = [self _rulesetFromCompiledCacheForURL:url];
+    if (cached && [[cached objectAtIndex:0] isEqualToNumber:stamp]) {
+      return [cached objectAtIndex:1];
+    }
+
+    RulesetEngine *fromCache =
+        plistAttrs ? [self _rulesetFromCompiledCacheForURL:url stamp:stamp]
+                   : nil;
 
     if (fromCache) {
-      [lastKnownGood setObject:@[ @(mtime), fromCache ] forKey:plistPath];
+      [engineCache setObject:@[ stamp, fromCache ] forKey:plistPath];
       return fromCache;
     }
+
+    NSDictionary *ruleset_dict = nil;
 
     @try {
       ruleset_dict = [NSDictionary dictionaryWithContentsOfURL:url];
@@ -93,23 +116,11 @@ static NSNumber *shdw_compiledCacheStamp(NSDictionary *plistAttrs) {
       }
 
       if (ruleset) {
-        // The cache is keyed on the plist mtime the PARSE saw (not a re-stat),
-        // in the one convention shdw_compiledCacheStamp defines.
-        [self
-            _writeCompiledCacheForRuleset:ruleset
-                                      url:url
-                                  nsMtime:shdw_compiledCacheStamp(plistAttrs)];
-        [lastKnownGood setObject:@[ @(mtime), ruleset ] forKey:plistPath];
+        // The cache is keyed on the plist mtime the PARSE saw (not a re-stat).
+        [self _writeCompiledCacheForRuleset:ruleset url:url nsMtime:stamp];
+        [engineCache setObject:@[ stamp, ruleset ] forKey:plistPath];
         return ruleset;
       }
-    }
-
-    NSArray *entry = [lastKnownGood objectForKey:plistPath];
-
-    if (entry && [[entry objectAtIndex:0] doubleValue] == mtime) {
-      NSLog(@"[Ruleset] failed to load %@; serving last-known-good ruleset",
-            url);
-      return [entry objectAtIndex:1];
     }
   }
 
@@ -122,19 +133,11 @@ static id shdwCacheUnwrapNil(id value) {
   return [value isKindOfClass:[NSNull class]] ? nil : value;
 }
 
-// Loads and validates the compiled cache for a ruleset URL. Returns nil on a
-// miss, an mtime/size mismatch, an unreadable/corrupt archive, or a
-// type-invalid payload — callers then fall back to parse + compile.
-+ (RulesetEngine *)_rulesetFromCompiledCacheForURL:(NSURL *)url {
+// Returns nil on cache miss, mtime mismatch, corrupt archive or invalid
+// payload so callers fall back to parse + compile.
++ (RulesetEngine *)_rulesetFromCompiledCacheForURL:(NSURL *)url
+                                             stamp:(NSNumber *)nsMtime {
   NSString *plistPath = [url path];
-  NSDictionary *plistAttrs =
-      [[NSFileManager defaultManager] attributesOfItemAtPath:plistPath
-                                                       error:nil];
-
-  if (!plistAttrs) {
-    return nil;
-  }
-
   NSDictionary *cached = nil;
 
   // The modern NSKeyedUnarchiver entry points (initForReadingFromData:…,
@@ -154,21 +157,15 @@ static id shdwCacheUnwrapNil(id value) {
   }
 #pragma clang diagnostic pop
 
-  // v3: ns mtime only (no size); NSFileModificationDate resolution is ns on
-  // iOS. Older caches lack ns key → miss (rebuilt on next compile).
-  NSNumber *nsMtime = shdw_compiledCacheStamp(plistAttrs);
+  // The stamp carries ns mtime; older cache versions miss and rebuild.
   if (![cached isKindOfClass:[NSDictionary class]] ||
       ![[cached objectForKey:@"version"]
           isEqualToNumber:@(kShadowRulesetCacheVersion)] ||
       ![[cached objectForKey:@"nsMtime"] isEqualToNumber:nsMtime]) {
-    // prune stale cache file
-    @try {
-      [[NSFileManager defaultManager]
-          removeItemAtPath:
-              [plistPath stringByAppendingString:kShadowRulesetCacheSuffix]
-                     error:nil];
-    } @catch (NSException *e) {
-    }
+    [[NSFileManager defaultManager]
+        removeItemAtPath:[plistPath
+                             stringByAppendingString:kShadowRulesetCacheSuffix]
+                   error:nil];
     return nil;
   }
 
@@ -311,9 +308,8 @@ static id shdwCacheUnwrapNil(id value) {
   return YES;
 }
 
-// Best-effort archive of the compiled state next to the plist, keyed by the
-// plist's mtime and size. Never fails the compile path: unreadable or
-// read-only rulesets dirs just skip caching.
+// Best-effort archive of the compiled state next to the plist; unreadable or
+// read-only ruleset dirs simply skip caching.
 + (void)_writeCompiledCacheForRuleset:(RulesetEngine *)ruleset
                                   url:(NSURL *)url
                               nsMtime:(NSNumber *)nsMtime {
@@ -395,8 +391,7 @@ static id shdwCacheUnwrapNil(id value) {
 #pragma clang diagnostic pop
 }
 
-// Filters a payload value to an NSArray of NSStrings; non-array values and
-// non-string entries are logged and skipped (malformed rulesets never crash).
+// Filters a payload value to an NSArray of NSStrings.
 + (NSArray<NSString *> *)validatedStringArray:(id)value forKey:(NSString *)key {
   if (![value isKindOfClass:[NSArray class]]) {
     if (value) {
@@ -503,7 +498,6 @@ static id shdwCacheUnwrapNil(id value) {
   return result;
 }
 
-// Compiles a ruleset's payload into its lookup tables.
 + (void)_compileRuleset:(RulesetEngine *)ruleset {
   NSDictionary *payload = ruleset.payloadDictionary;
 
@@ -514,10 +508,7 @@ static id shdwCacheUnwrapNil(id value) {
                           forKey:@"BlacklistURLSchemes"];
 
   if (urlschemes) {
-    // C0-3: normalize schemes to lowercase at load (match time also
-    // lowercases the query — see isSchemeRestricted:) so a
-    // case-variant probe ("Cydia" vs "cydia") can never bypass a
-    // scheme rule.
+    // Lowercase at load (and at match) so case-variant schemes cannot bypass.
     ruleset->set_urlschemes = [self lowercaseSetFromArray:urlschemes];
   }
 
@@ -565,9 +556,7 @@ static id shdwCacheUnwrapNil(id value) {
     ruleset->array_structure_paths = [structure objectForKey:@"paths"];
   }
 
-  // C0-3: bundle-ID blacklist, normalized to lowercase at load (matches the
-  // scheme normalization above) so case-variant bundle-ID probes can never
-  // bypass a rule.
+  // Lowercase at load so case-variant bundle IDs cannot bypass.
   NSArray *bundleids =
       [self validatedStringArray:[payload objectForKey:@"BlacklistBundleIDs"]
                           forKey:@"BlacklistBundleIDs"];
@@ -593,10 +582,8 @@ static id shdwCacheUnwrapNil(id value) {
   }
 }
 
-// Normalizes prefix rules exactly like the old _normalizePaths (trim, strip
-// trailing slash) and groups them by parent directory: parent -> set of full
-// prefixes. A bare "/" entry matches every path (same as hasFilenamePrefix)
-// and is recorded in *outMatchAll instead of the dict.
+// Trims, strips trailing slashes and groups prefixes by parent directory. A
+// bare "/" matches every path and is recorded in *outMatchAll instead.
 + (NSDictionary<NSString *, NSSet<NSString *> *> *)
     compilePrefixDict:(NSArray<NSString *> *)paths
              matchAll:(BOOL *)outMatchAll {

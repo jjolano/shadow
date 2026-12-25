@@ -45,11 +45,11 @@ void shdw_universal_import_slot_protection(SHDWHookSession* hooks) {
     if(!original_vm_protect_imports) {
         original_vm_protect_imports = (kern_return_t (*)(
             vm_map_t, vm_address_t, vm_size_t, boolean_t, vm_prot_t
-        ))dlsym(RTLD_DEFAULT, "vm_protect");
+        ))dlsym(RTLD_DEFAULT, SHDW_IMPORT_GUARD_SYMBOL);
     }
     if(!original_vm_protect_imports) return;
 
-    [hooks hookRebindSymbol:@"vm_protect"
+    [hooks hookRebindSymbol:[NSString stringWithUTF8String:SHDW_IMPORT_GUARD_SYMBOL]
             withReplacement:replaced_vm_protect_imports
                    outOldPtr:NULL];
 }

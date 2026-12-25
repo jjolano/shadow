@@ -2,6 +2,7 @@
 #import "SHDWPrefs.h"
 
 #import <AltList/LSApplicationProxy+AltList.h>
+#import <Shadow/SHDWPlugin.h>
 #import <Shadow/Settings.h>
 
 @implementation SHDWAppListController {
@@ -26,8 +27,8 @@
                                          value:nil
                                          table:@"App"];
 
-    enabledSpecifier = [self specifierForID:@"App_Enabled"];
-    aggressiveSpecifier = [self specifierForID:@"Detector_Aggressive"];
+    enabledSpecifier = [self specifierForID:SHDWAppEnabledID];
+    aggressiveSpecifier = [self specifierForID:SHDWDetectorAggressiveID];
     aggressiveGroupSpecifier = [self specifierForID:@"AppAggressiveGroup"];
 
     LSApplicationProxy *proxy =
@@ -36,10 +37,6 @@
       self.title = proxy.atl_fastDisplayName;
     }
 
-    // One Follow Global toggle governs the whole app: following global =
-    // no per-app overrides, so both the activation and aggressive rows are
-    // hidden — together with the now-empty Neutralization group header —
-    // until the user opts out.
     if ([self followGlobal]) {
       [self removeSpecifier:enabledSpecifier animated:NO];
       [self removeSpecifier:aggressiveSpecifier animated:NO];
@@ -87,11 +84,11 @@
     return @([self followGlobal]);
   }
 
-  if ([key isEqualToString:@"App_Enabled"]) {
+  if ([key isEqualToString:SHDWAppEnabledID]) {
     return @(SHDWAppEnabled(prefs, [self applicationID]));
   }
 
-  if ([key isEqualToString:@"Detector_Aggressive"]) {
+  if ([key isEqualToString:SHDWDetectorAggressiveID]) {
     return @(SHDWAppAggressive(prefs, [self applicationID]));
   }
 
@@ -103,11 +100,8 @@
   NSString *key = [specifier identifier];
 
   if ([key isEqualToString:@"App_FollowGlobal"]) {
-    // A single Follow Global toggle governs the whole app. Following global
-    // clears both per-app overrides and hides both explicit rows; opting
-    // out seeds each from its current effective state and reveals both.
-    // Rows animate in/out like Settings' own conditional rows instead of a
-    // full table reload.
+    // Following global clears both overrides and hides both rows; opting out
+    // seeds each from its current effective state and reveals both.
     if ([value boolValue]) {
       SHDWClearAppOverrides(prefs, [self applicationID]);
       [self removeSpecifier:aggressiveSpecifier animated:YES];
@@ -118,8 +112,6 @@
                           SHDWAppEnabled(prefs, [self applicationID]));
       SHDWWriteAppAggressive(prefs, [self applicationID],
                              SHDWAppAggressive(prefs, [self applicationID]));
-      // App_Enabled sits under the activation group (after the toggle);
-      // Detector_Aggressive sits under its own group header.
       [self insertSpecifier:enabledSpecifier
              afterSpecifier:[self specifierForID:@"App_FollowGlobal"]
                    animated:YES];
@@ -136,12 +128,12 @@
     return;
   }
 
-  if ([key isEqualToString:@"App_Enabled"]) {
+  if ([key isEqualToString:SHDWAppEnabledID]) {
     SHDWWriteAppEnabled(prefs, [self applicationID], [value boolValue]);
     return;
   }
 
-  if ([key isEqualToString:@"Detector_Aggressive"]) {
+  if ([key isEqualToString:SHDWDetectorAggressiveID]) {
     SHDWWriteAppAggressive(prefs, [self applicationID], [value boolValue]);
   }
 }

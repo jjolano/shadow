@@ -78,9 +78,6 @@ static inline BOOL shdw_is_restricted_root(const char *_Nullable path) {
   return shdw_is_restricted_root_with_prefix(path,
                                              [root fileSystemRepresentation]);
 }
-static inline BOOL shdw_is_restricted_root_c(const char *_Nullable path) {
-  return shdw_is_restricted_root(path);
-}
 static inline BOOL
 shdw_path_contains_restricted_root_c(const char *_Nullable path) {
   if (!path || !path[0])
@@ -129,9 +126,6 @@ static inline BOOL shdw_is_restricted_root(const char *_Nullable path) {
   }
   return NO;
 }
-static inline BOOL shdw_is_restricted_root_c(const char *_Nullable path) {
-  return shdw_is_restricted_root(path);
-}
 static inline BOOL
 shdw_path_contains_restricted_root_c(const char *_Nullable path) {
   if (!path || !path[0])
@@ -179,8 +173,6 @@ __attribute__((visibility("default"))) BOOL
 shdw_is_path_in_restricted_root(NSString *_Nullable path);
 __attribute__((visibility("default")))
 NSString *_Nonnull shdw_jbroot_prefix(void);
-__attribute__((visibility("default"))) BOOL
-shdw_is_restricted_root_c(const char *_Nullable p);
 __attribute__((visibility("default"))) BOOL
 shdw_path_contains_restricted_root_c(const char *_Nullable p);
 

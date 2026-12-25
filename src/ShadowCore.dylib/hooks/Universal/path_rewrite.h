@@ -1,6 +1,7 @@
 #ifndef shadow_path_rewrite_h
 #define shadow_path_rewrite_h
 
+#include <stdatomic.h>
 #include <stddef.h>
 
 // True for a non-NULL POSIX absolute path. Natural rewrite of a relative
@@ -37,5 +38,13 @@ int shdw_realpath_buffer_commit(char *destination, const char *source,
 // back to the synthetic deny instead of crashing. Mach-only; the pure munge
 // functions above compile anywhere.
 int shdw_path_buf_writable(const char *ptr);
+
+// Path-rewrite feature flag, configured from the loaded preference profile.
+extern _Atomic int shdw_path_rewrite_active;
+void shdw_path_rewrite_configure(int enabled);
+static inline int shdw_path_rewrite_enabled(void) {
+  return atomic_load_explicit(&shdw_path_rewrite_active,
+                              memory_order_acquire) != 0;
+}
 
 #endif /* shadow_path_rewrite_h */

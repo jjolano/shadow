@@ -56,6 +56,19 @@ static BOOL shdw_svc_rewriteable(int sysno, uint64_t flags) {
     }
 }
 
+static BOOL shdw_svc_try_rewrite(const char* path, size_t moff, int sysno, uint64_t flags) {
+    if(shdw_path_rewrite_enabled()
+       && shdw_svc_rewriteable(sysno, flags)
+       && moff != (size_t)-1
+       && shdw_path_buf_writable(path + moff)
+       && (unsigned char)path[moff] != 0x01   // marked-offset eligibility check
+       && shdw_path_munge_path((char*)path)) {
+        return YES;
+    }
+
+    return NO;
+}
+
 // --- Trampoline helper ------------------------------------------------------
 // Runs with the app's registers saved on the stack (see the trampoline
 // asm). A normal C function: may clobber x0-x18/lr freely, must preserve
@@ -174,12 +187,7 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         // Natural-ENOENT rewrite: munge the buffer and let the real svc run.
         size_t moff = shdw_path_munge_offset(path);
 
-        if(shdw_path_rewrite_enabled()
-           && shdw_svc_rewriteable((int)sysno, a1)
-           && moff != (size_t)-1
-           && shdw_path_buf_writable(path + moff)
-           && (unsigned char)path[moff] != 0x01   // marked-offset eligibility check
-           && shdw_path_munge_path((char*)path)) {
+        if(shdw_svc_try_rewrite(path, moff, (int)sysno, a1)) {
             return 0;
         }
 
@@ -209,12 +217,7 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         size_t moff = shdw_path_munge_offset(path);
 
         if(shdw_path_is_absolute(path)
-           && shdw_path_rewrite_enabled()
-           && shdw_svc_rewriteable((int)sysno, a2)
-           && moff != (size_t)-1
-           && shdw_path_buf_writable(path + moff)
-           && (unsigned char)path[moff] != 0x01   // marked-offset eligibility check
-           && shdw_path_munge_path((char*)path)) {
+           && shdw_svc_try_rewrite(path, moff, (int)sysno, a2)) {
             return 0;
         }
 
@@ -249,28 +252,14 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         if(changelist && nchanges > 0) {
             pid_t self = getpid();
             long limit = nchanges > SHDW_KEVENT_SCAN_MAX ? SHDW_KEVENT_SCAN_MAX : nchanges;
+            BOOL restricted = cat == SHADW_RAW_CAT_KEVENT64
+                ? shdw_kevent64_proc_restricted((const struct kevent64_s*)changelist,
+                                                (int)limit, self)
+                : shdw_kevent_proc_restricted((const struct kevent*)changelist,
+                                              (int)limit, self);
 
-            for(long i = 0; i < limit; i++) {
-                int16_t filter;
-                uint64_t ident;
-
-                if(cat == SHADW_RAW_CAT_KEVENT64) {
-                    const struct kevent64_s* chl = (const struct kevent64_s*)changelist;
-                    filter = chl[i].filter;
-                    ident = chl[i].ident;
-                } else {
-                    const struct kevent* chl = (const struct kevent*)changelist;
-                    filter = chl[i].filter;
-                    ident = (uint64_t)chl[i].ident;
-                }
-
-                if(filter == EVFILT_PROC) {
-                    pid_t pid = (pid_t)ident;
-
-                    if(pid > 0 && pid != self && shdw_pid_is_restricted(pid)) {
-                        return ESRCH;
-                    }
-                }
+            if(restricted) {
+                return ESRCH;
             }
         }
 
@@ -286,7 +275,7 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
 // number) + lr, ask the helper, then either synthesize the errno return
 // (x0 = helper's errno, carry set — Darwin's kernel error convention) or
 // restore and execute the original svc.
-#define SHADW_SVC_TRAMPOLINE_BODY(IMM, LR_SLOT) \
+#define SHADW_SVC_TRAMPOLINE_BODY(LR_SLOT) \
     __asm__ volatile( \
         "stp x0, x1, [sp, #-16]!\n" \
         "stp x2, x3, [sp, #-16]!\n" \
@@ -369,23 +358,23 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
 "ldp x4, x5, [sp], #16\n" \
 "ldp x2, x3, [sp], #16\n" \
 "ldp x0, x1, [sp], #16\n" \
-"svc #" IMM "\n" \
-"ret\n" \
+        "svc #0x80\n" \
+        "ret\n" \
     )
 
-#define SHADW_SVC_TRAMPOLINE(NAME, IMM, LR_SLOT) \
+#define SHADW_SVC_TRAMPOLINE(NAME, LR_SLOT) \
 __attribute__((naked, used, noinline)) static void NAME(void) { \
-    SHADW_SVC_TRAMPOLINE_BODY(IMM, LR_SLOT); \
+    SHADW_SVC_TRAMPOLINE_BODY(LR_SLOT); \
 }
 
-SHADW_SVC_TRAMPOLINE(shdw_svc_trampoline_80, "0x80", "8")
+SHADW_SVC_TRAMPOLINE(shdw_svc_trampoline_80, "8")
 
 // Entry used by the per-site stubs below. Hidden rather than static because
 // the stub template is a file-scope asm block and cannot reference a local
 // symbol; -fvisibility=hidden keeps it image-local.
 __attribute__((naked, used, noinline, visibility("hidden"))) void
 shdw_svc_trampoline_stub_entry(void) {
-    SHADW_SVC_TRAMPOLINE_BODY("0x80", "24");
+    SHADW_SVC_TRAMPOLINE_BODY("24");
 }
 
 // `ret` (x30). The trampoline has no other return encoding to handle: it only
@@ -673,13 +662,11 @@ static BOOL shdw_svc_site_needs_stub(uint32_t fallthrough) {
 }
 
 static void shdw_svc_try_patch_site(uintptr_t site, uint32_t insn,
-                                    uint32_t fallthrough, const char* where) {
-    (void)where;
+                                    uint32_t fallthrough) {
     uintptr_t target = 0;
 
     if(!shdw_svc_is_instruction(insn)) return;
 
-    (void)fallthrough;
     target = (uintptr_t)shdw_svc_trampoline_80;
 
     if(shdw_svc_site_needs_stub(fallthrough)) {
@@ -875,12 +862,6 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
     // copy-on-write mapping and raises max_protection to include WRITE; only
     // the written site pages materialize, the rest stay shared. Falls back
     // to plain RW on kernels that reject COPY here; fail-soft either way.
-    // Code-signed __TEXT's max_protection is r-x, so a plain vm_protect
-    // READ|WRITE is denied (KERN_PROTECTION_FAILURE) — the same wall dyld.x's
-    // load-command rewrite hits. Request VM_PROT_COPY, which forces a private
-    // copy-on-write mapping and raises max_protection to include WRITE; only
-    // the written site pages materialize, the rest stay shared. Falls back
-    // to plain RW on kernels that reject COPY here; fail-soft either way.
     BOOL protected_for_write = vm_protect(mach_task_self(), addr, protect_size,
                                           FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS;
 
@@ -929,7 +910,7 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
                 // caused on device).
                 uint32_t fallthrough = (w + 1 < nwords) ? words[w + 1] : 0;
 
-                shdw_svc_try_patch_site(addr + w * 4, insn, fallthrough, where);
+                shdw_svc_try_patch_site(addr + w * 4, insn, fallthrough);
             }
         }
 

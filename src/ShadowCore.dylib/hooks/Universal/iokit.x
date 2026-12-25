@@ -1,4 +1,5 @@
 #import "UniversalHooks.h"
+#import "sym_policy.h"
 
 #import <IOKit/IOKitLib.h>
 
@@ -342,13 +343,7 @@ void shdw_universal_iokit(SHDWHookSession* hooks) {
 // comparison agrees. Guarded by the original pointer: runtime-resolved
 // symbols (IOServiceGetMatchingService) only resolve to their replacement
 // when actually installed.
-typedef struct {
-    const char* name;
-    void* replacement;
-    void* const* original;
-} shdw_iokit_sym_policy_entry_t;
-
-static const shdw_iokit_sym_policy_entry_t shdw_iokit_sym_policy_table[] = {
+static const shdw_sym_policy_entry_t shdw_iokit_sym_policy_table[] = {
     { "IOServiceGetMatchingServices", (void*)&replaced_IOServiceGetMatchingServices, (void* const*)&original_IOServiceGetMatchingServices },
     { "IOServiceGetMatchingService", (void*)&replaced_IOServiceGetMatchingService, (void* const*)&original_IOServiceGetMatchingService },
     { "IOServiceOpen", (void*)&replaced_IOServiceOpen, (void* const*)&original_IOServiceOpen },
@@ -361,19 +356,8 @@ static const shdw_iokit_sym_policy_entry_t shdw_iokit_sym_policy_table[] = {
 };
 
 void* shdw_sym_policy_lookup_iokit(const char* name) {
-    if(!name) {
-        return NULL;
-    }
-
-    for(size_t i = 0; i < sizeof(shdw_iokit_sym_policy_table) / sizeof(shdw_iokit_sym_policy_table[0]); i++) {
-        if(strcmp(name, shdw_iokit_sym_policy_table[i].name) == 0) {
-            if(shdw_iokit_sym_policy_table[i].original && *shdw_iokit_sym_policy_table[i].original == NULL) {
-                return NULL;  // runtime-resolved symbol not installed
-            }
-
-            return shdw_iokit_sym_policy_table[i].replacement;
-        }
-    }
-
-    return NULL;
+    return shdw_sym_policy_lookup(
+        shdw_iokit_sym_policy_table,
+        sizeof(shdw_iokit_sym_policy_table) / sizeof(shdw_iokit_sym_policy_table[0]),
+        name);
 }

@@ -11,6 +11,8 @@
 #import <sys/types.h>
 
 struct kinfo_proc;
+struct kevent;
+struct kevent64_s;
 
 // Classifies a process as restricted (jailbreak daemon) by its executable
 // path. proc_pidpath is visible for other pids on iOS; when it fails (EPERM)
@@ -46,6 +48,9 @@ BOOL shdw_pid_is_restricted(pid_t pid);
 // (sysctl(2)-compatible argument order).
 typedef int (*shdw_sysctl_proc_fn)(int *name, u_int namelen, void *oldp,
                                    size_t *oldlenp, void *newp, size_t newlen);
+// Continuation sysctl used by shdw_pid_is_restricted's kinfo fallback; set at
+// install by the libc hook layer so policy has no hook-symbol dependency.
+void shdw_process_policy_set_sysctl(shdw_sysctl_proc_fn sysctl);
 
 // Filtered KERN_PROC list enumeration (ALL/PGRP/TTY/UID/RUID): two-phase
 // size/full query with one churn retry, restricted processes removed, self
@@ -81,6 +86,12 @@ BOOL shdw_proc_list_in_progress(void);
 // processes", the same hiding the sysctl filter achieves).
 int shdw_proc_pids_filtered(pid_t *pids, int count);
 
+// EVFILT_PROC scan for kevent/kevent64 changelists: YES when any entry names
+// a restricted pid other than `self`. Bounds are the caller's.
+BOOL shdw_kevent_proc_restricted(const struct kevent *changelist, int count,
+                                 pid_t self);
+BOOL shdw_kevent64_proc_restricted(const struct kevent64_s *changelist,
+                                   int count, pid_t self);
 // Full self-record sanitization: trace flags cleared AND kp_eproc.e_ppid
 // forced to 1 — cross-API consistency: getppid() reports parent 1, so the
 // own record must say the same (a detector comparing getppid() against

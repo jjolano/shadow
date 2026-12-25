@@ -202,6 +202,14 @@ static Class* replaced_objc_copyClassList(unsigned int* outCount) {
 // iOS 16+ (resolved at install like imp_getBlock; older OSes skip it).
 static void (*original_objc_enumerateClasses)(const void* image, const char* namePrefix, Protocol* conformingTo, Class subclassing, void (^block)(Class aClass, BOOL* stop));
 static void replaced_objc_enumerateClasses(const void* image, const char* namePrefix, Protocol* conformingTo, Class subclassing, void (^block)(Class aClass, BOOL* stop)) {
+    if(!image) {
+        const void* caller = __builtin_extract_return_addr(__builtin_return_address(0));
+        image = dyld_image_header_containing_address(caller);
+        if(!image) {
+            return;
+        }
+    }
+
     if(!isCallerExternal() || !block) {
         return original_objc_enumerateClasses(image, namePrefix, conformingTo, subclassing, block);
     }
@@ -275,9 +283,9 @@ static Method* replaced_class_copyMethodList(Class cls, unsigned int* outCount) 
         result[n++] = result[i];
     }
 
-    // No NULL terminator: the array is filtered in place in the caller's
-    // buffer, which is sized localCount — writing result[n] overflows when
-    // nothing was filtered. The API is count-based (*outCount is exact).
+    // The runtime's contract is *outCount pointers followed by a NULL
+    // terminator, so the buffer always has room for result[n].
+    result[n] = NULL;
 
     if(outCount) {
         *outCount = n;

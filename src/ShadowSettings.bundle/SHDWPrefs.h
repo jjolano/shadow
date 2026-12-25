@@ -28,3 +28,6 @@ void SHDWWriteAppAggressive(NSUserDefaults *prefs, NSString *appID,
 // Light haptic on user toggle flips, matching iOS 16+ Settings' switch
 // feedback. Call from setPreferenceValue:forSpecifier:.
 void SHDWToggleHaptic(void);
+
+// Opens URL in the preferred app, with the pre-iOS 10 fallback.
+void SHDWOpenURL(NSURL *url);

@@ -53,7 +53,7 @@
 }
 
 - (BOOL)writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isPathRestricted:path options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isPathRestricted:path options:shdw_restriction_write_options()]) {
         return NO;
     }
 
@@ -61,7 +61,7 @@
 }
 
 - (BOOL)writeToURL:(NSURL *)url atomically:(BOOL)atomically __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isURLRestricted:url options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isURLRestricted:url options:shdw_restriction_write_options()]) {
         return NO;
     }
 
@@ -69,7 +69,7 @@
 }
 
 - (BOOL)writeToURL:(NSURL *)url error:(NSError * _Nullable *)error __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isURLRestricted:url options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isURLRestricted:url options:shdw_restriction_write_options()]) {
         if(error) {
             *error = [Shadow fileErrorWithCode:NSFileWriteUnknownError path:[url path] url:url];
         }
@@ -163,7 +163,7 @@ void shdw_universal_nsarray(SHDWHookSession* hooks) {
 }
 
 - (BOOL)writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isPathRestricted:path options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isPathRestricted:path options:shdw_restriction_write_options()]) {
         return NO;
     }
 
@@ -171,7 +171,7 @@ void shdw_universal_nsarray(SHDWHookSession* hooks) {
 }
 
 - (BOOL)writeToURL:(NSURL *)url atomically:(BOOL)atomically __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isURLRestricted:url options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isURLRestricted:url options:shdw_restriction_write_options()]) {
         return NO;
     }
 
@@ -179,7 +179,7 @@ void shdw_universal_nsarray(SHDWHookSession* hooks) {
 }
 
 - (BOOL)writeToURL:(NSURL *)url error:(NSError * _Nullable *)error __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isURLRestricted:url options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isURLRestricted:url options:shdw_restriction_write_options()]) {
         if(error) {
             *error = [Shadow fileErrorWithCode:NSFileWriteUnknownError path:[url path] url:url];
         }
@@ -309,7 +309,7 @@ void shdw_universal_nsdictionary(SHDWHookSession* hooks) {
 }
 
 - (BOOL)writeToFile:(NSString *)path atomically:(BOOL)useAuxiliaryFile __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isPathRestricted:path options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isPathRestricted:path options:shdw_restriction_write_options()]) {
         return NO;
     }
 
@@ -317,7 +317,7 @@ void shdw_universal_nsdictionary(SHDWHookSession* hooks) {
 }
 
 - (BOOL)writeToFile:(NSString *)path options:(NSDataWritingOptions)writeOptionsMask error:(NSError * _Nullable *)errorPtr __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isPathRestricted:path options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isPathRestricted:path options:shdw_restriction_write_options()]) {
         if(errorPtr) {
             *errorPtr = [Shadow fileErrorWithCode:NSFileWriteUnknownError path:path url:nil];
         }
@@ -329,7 +329,7 @@ void shdw_universal_nsdictionary(SHDWHookSession* hooks) {
 }
 
 - (BOOL)writeToURL:(NSURL *)url atomically:(BOOL)atomically __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isURLRestricted:url options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isURLRestricted:url options:shdw_restriction_write_options()]) {
         return NO;
     }
 
@@ -337,7 +337,7 @@ void shdw_universal_nsdictionary(SHDWHookSession* hooks) {
 }
 
 - (BOOL)writeToURL:(NSURL *)url options:(NSDataWritingOptions)writeOptionsMask error:(NSError * _Nullable *)errorPtr __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isURLRestricted:url options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isURLRestricted:url options:shdw_restriction_write_options()]) {
         if(errorPtr) {
             *errorPtr = [Shadow fileErrorWithCode:NSFileWriteUnknownError path:[url path] url:url];
         }
@@ -676,7 +676,7 @@ static NSArray* _shdw_filterVersionArray(NSArray* versions) {
 + (NSFileVersion *)addVersionOfItemAtURL:(NSURL *)url withContentsOfURL:(NSURL *)contentsURL options:(NSFileVersionAddingOptions)options error:(NSError * _Nullable *)outError __attribute__((annotate("hookkit:allow_inherited"))) {
     if(isCallerExternal()) {
         // The versioned item is written; the contents source is read.
-        NSDictionary* writeOptions = @{kShadowRestrictionOperation : kShadowRestrictionOpWrite};
+        NSDictionary* writeOptions = shdw_restriction_write_options();
 
         if([_shadow isURLRestricted:url options:writeOptions] || [_shadow isURLRestricted:contentsURL]) {
             if(outError) {
@@ -717,7 +717,7 @@ static NSArray* _shdw_filterVersionArray(NSArray* versions) {
 
 - (NSURL *)replaceItemAtURL:(NSURL *)url options:(NSFileVersionReplacingOptions)options error:(NSError * _Nullable *)error __attribute__((annotate("hookkit:allow_inherited"))) {
     if(isCallerExternal()) {
-        NSDictionary* writeOptions = @{kShadowRestrictionOperation : kShadowRestrictionOpWrite};
+        NSDictionary* writeOptions = shdw_restriction_write_options();
 
         NSURL* selfURL = [self URL];
 
@@ -747,7 +747,7 @@ static NSArray* _shdw_filterVersionArray(NSArray* versions) {
     if(isCallerExternal()) {
         NSURL* selfURL = [self URL];
 
-        if(!selfURL || [_shadow isURLRestricted:selfURL options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+        if(!selfURL || [_shadow isURLRestricted:selfURL options:shdw_restriction_write_options()]) {
             if(error) {
                 *error = [Shadow fileNoSuchFileErrorForURL:selfURL];
             }
@@ -760,7 +760,7 @@ static NSArray* _shdw_filterVersionArray(NSArray* versions) {
 }
 
 + (BOOL)removeOtherVersionsOfItemAtURL:(NSURL *)url error:(NSError * _Nullable *)outError __attribute__((annotate("hookkit:allow_inherited"))) {
-    if(isCallerExternal() && [_shadow isURLRestricted:url options:@{kShadowRestrictionOperation : kShadowRestrictionOpWrite}]) {
+    if(isCallerExternal() && [_shadow isURLRestricted:url options:shdw_restriction_write_options()]) {
         if(outError) {
             *outError = [Shadow fileNoSuchFileErrorForURL:url];
         }

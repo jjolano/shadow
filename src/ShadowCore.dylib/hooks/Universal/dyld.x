@@ -3,6 +3,7 @@
 #import "../../policy/EnvironmentPolicy.h"
 #import "../../policy/PathPolicy.h"
 #import <pthread.h>
+#import <sched.h>
 #import <mach/vm_region.h>
 #import <CoreFoundation/CoreFoundation.h>
 
@@ -270,9 +271,15 @@ const struct mach_header* shdw_main_executable_image_index(uint32_t* outIndex) {
 // counterpart to _dyld_get_image_name(0), which returns the wrong image when a
 // launch dylib sits at index 0.
 const char* shdw_main_executable_name(void) {
-    uint32_t idx = 0;
-    (void)shdw_main_executable_image_index(&idx);
-    return _dyld_get_image_name(idx);
+    static dispatch_once_t once;
+    static const char* name;
+    dispatch_once(&once, ^{
+        uint32_t idx = 0;
+        (void)shdw_main_executable_image_index(&idx);
+        const char* path = _dyld_get_image_name(idx);
+        if(path) name = strdup(path);
+    });
+    return name;
 }
 
 static const struct mach_header* shdw_main_executable_image(void) {
@@ -296,7 +303,16 @@ void shdw_hide_main_image_loadcmd_names(void) {
 shdw_own_ranges_t _shdw_own_ranges_a;
 shdw_own_ranges_t _shdw_own_ranges_b;
 shdw_own_ranges_t* _shdw_own_ranges_published = &_shdw_own_ranges_a;
+_Atomic(uint32_t) _shdw_own_ranges_readers_a = 0;
+_Atomic(uint32_t) _shdw_own_ranges_readers_b = 0;
+_Atomic(uint64_t) _shdw_own_ranges_epoch = 0;
 static pthread_mutex_t _shdw_own_ranges_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void shdw_own_ranges_wait_quiescent(shdw_own_ranges_t* buffer) {
+    _Atomic(uint32_t)* readers = buffer == &_shdw_own_ranges_a
+        ? &_shdw_own_ranges_readers_a : &_shdw_own_ranges_readers_b;
+    while(atomic_load_explicit(readers, memory_order_seq_cst) != 0) sched_yield();
+}
 
 // Restricted image spans (see shdw_addr_is_restricted in hooks.h). Both
 // buffers start stamped with a generation the store can never publish, so
@@ -306,7 +322,16 @@ static pthread_mutex_t _shdw_own_ranges_lock = PTHREAD_MUTEX_INITIALIZER;
 shdw_restricted_ranges_t _shdw_restricted_ranges_a = { .generation = UINT64_MAX };
 shdw_restricted_ranges_t _shdw_restricted_ranges_b = { .generation = UINT64_MAX };
 shdw_restricted_ranges_t* _shdw_restricted_ranges_published = &_shdw_restricted_ranges_a;
+_Atomic(uint32_t) _shdw_restricted_ranges_readers_a = 0;
+_Atomic(uint32_t) _shdw_restricted_ranges_readers_b = 0;
+_Atomic(uint64_t) _shdw_restricted_ranges_epoch = 0;
 static pthread_mutex_t _shdw_restricted_ranges_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void shdw_restricted_ranges_wait_quiescent(shdw_restricted_ranges_t* buffer) {
+    _Atomic(uint32_t)* readers = buffer == &_shdw_restricted_ranges_a
+        ? &_shdw_restricted_ranges_readers_a : &_shdw_restricted_ranges_readers_b;
+    while(atomic_load_explicit(readers, memory_order_seq_cst) != 0) sched_yield();
+}
 
 // Bumped by every publish. The full rebuild walks the image list unlocked (see
 // there for why), so it uses this to notice that an incremental add/remove
@@ -474,11 +499,38 @@ BOOL shdw_image_span(const struct mach_header* mh, intptr_t slide,
     return shdw_image_span_ex(mh, slide, outBase, outEnd, NULL);
 }
 
+BOOL shdw_image_copy_uuid(const struct mach_header* header, uint8_t out[16]) {
+    if(!header || header->magic != MH_MAGIC_64) {
+        return NO;
+    }
+
+    const struct load_command* command = (const void*)((const struct mach_header_64*)header + 1);
+    const uint8_t* end = (const uint8_t*)command + header->sizeofcmds;
+
+    for(uint32_t i = 0; i < header->ncmds; i++) {
+        if((const uint8_t*)command + sizeof(*command) > end || command->cmdsize < sizeof(*command) ||
+           (const uint8_t*)command + command->cmdsize > end) {
+            return NO;
+        }
+
+        if(command->cmd == LC_UUID && command->cmdsize >= sizeof(struct uuid_command)) {
+            memcpy(out, ((const struct uuid_command*)command)->uuid, 16);
+            return YES;
+        }
+
+        command = (const void*)((const uint8_t*)command + command->cmdsize);
+    }
+
+    return NO;
+}
+
 // Publishes `rebuilt` into the inactive buffer. Caller holds the lock.
 static void shdw_restricted_ranges_publish_locked(const shdw_restricted_ranges_t* rebuilt) {
     shdw_restricted_ranges_t* published = __atomic_load_n(&_shdw_restricted_ranges_published, __ATOMIC_ACQUIRE);
     shdw_restricted_ranges_t* other = (published == &_shdw_restricted_ranges_a) ? &_shdw_restricted_ranges_b : &_shdw_restricted_ranges_a;
 
+    atomic_fetch_add_explicit(&_shdw_restricted_ranges_epoch, 1, memory_order_seq_cst);
+    shdw_restricted_ranges_wait_quiescent(other);
     *other = *rebuilt;
     __atomic_store_n(&_shdw_restricted_ranges_published, other, __ATOMIC_RELEASE);
     atomic_fetch_add_explicit(&_shdw_restricted_ranges_seq, 1,
@@ -699,6 +751,8 @@ void shdw_own_ranges_refresh(void) {
         }
     }
 
+    atomic_fetch_add_explicit(&_shdw_own_ranges_epoch, 1, memory_order_seq_cst);
+    shdw_own_ranges_wait_quiescent(other);
     *other = rebuilt;
     __atomic_store_n(&_shdw_own_ranges_published, other, __ATOMIC_RELEASE);
 
@@ -713,7 +767,7 @@ void shdw_own_ranges_refresh(void) {
     // slow path until the next dlopen — correct, just uncached, and identical
     // to the behaviour before this table existed. If that window ever matters,
     // have RulesetStore's reload call this directly instead of waiting.
-    if(__atomic_load_n(&_shdw_restricted_ranges_published, __ATOMIC_ACQUIRE)->generation
+    if(shdw_restricted_ranges_generation()
         != atomic_load_explicit(&shdw_ruleset_generation, memory_order_acquire)) {
         shdw_restricted_ranges_full_rebuild();
     }
@@ -729,7 +783,7 @@ void shdw_own_ranges_refresh(void) {
 // two atomic loads.
 static void shdw_own_ranges_refresh_if_relevant(const char* path) {
     if(path && !shdw_is_shadow_runtime_image(path)
-        && __atomic_load_n(&_shdw_restricted_ranges_published, __ATOMIC_ACQUIRE)->generation
+        && shdw_restricted_ranges_generation()
             == atomic_load_explicit(&shdw_ruleset_generation, memory_order_acquire)) {
         return;
     }
@@ -790,6 +844,13 @@ static shdw_dyld_snapshot_t* shdw_dyld_snapshot_begin(void) {
 
 static void shdw_dyld_snapshot_end(void) {
     pthread_mutex_unlock(&_shdw_dyld_mirror_lock);
+}
+
+static NSArray* shdw_dyld_collection_copy(void) {
+    pthread_mutex_lock(&_shdw_dyld_mirror_lock);
+    NSArray* collection = [_shdw_dyld_collection copy];
+    pthread_mutex_unlock(&_shdw_dyld_mirror_lock);
+    return collection;
 }
 
 static uint32_t (*original_dyld_image_count)();
@@ -895,8 +956,28 @@ static const char* replaced_dyld_get_image_name(uint32_t image_index) {
 static _Thread_local BOOL _shdw_dyipca_in_hook = NO;
 
 static const char* (*original_dyld_image_path_containing_address)(const void* addr);
+static _Thread_local BOOL _shdw_dyld_attribution_in_hook = NO;
+
+static BOOL shdw_dyld_addr_is_protected(const void* addr) {
+    _shdw_dyld_attribution_in_hook = YES;
+    BOOL protected = shdw_addr_is_restricted(addr) || shdw_addr_in_own_ranges(addr);
+    if(!protected) {
+        const char* path = original_dyld_image_path_containing_address
+            ? original_dyld_image_path_containing_address(addr)
+            : dyld_image_path_containing_address(addr);
+        if(path) {
+            @autoreleasepool {
+                protected = shdw_is_shadow_runtime_image(path)
+                    || [_shadow isProtectedImagePath:@(path)];
+            }
+        }
+    }
+    _shdw_dyld_attribution_in_hook = NO;
+    return protected;
+}
+
 static const char* replaced_dyld_image_path_containing_address(const void* addr) {
-    if(_shdw_dyipca_in_hook || !addr) {
+    if(_shdw_dyipca_in_hook || _shdw_dyld_attribution_in_hook || !addr) {
         return original_dyld_image_path_containing_address(addr);
     }
 
@@ -919,7 +1000,7 @@ static const char* replaced_dyld_image_path_containing_address(const void* addr)
 
     // Restricted address: report "in no image" (NULL) — the executable-path
     // fake was a contradiction a detector could fingerprint (plan Wave 1c).
-    if([_shadow isProtectedImagePath:@(result)]) {
+    if(shdw_dyld_addr_is_protected(addr)) {
         return NULL;
     }
 
@@ -936,7 +1017,7 @@ static _Thread_local BOOL _shdw_dyighca_in_hook = NO;
 
 static const struct mach_header* (*original_dyld_image_header_containing_address)(const void* addr);
 static const struct mach_header* replaced_dyld_image_header_containing_address(const void* addr) {
-    if(_shdw_dyighca_in_hook || !addr) {
+    if(_shdw_dyighca_in_hook || _shdw_dyld_attribution_in_hook || !addr) {
         return original_dyld_image_header_containing_address(addr);
     }
 
@@ -954,7 +1035,7 @@ static const struct mach_header* replaced_dyld_image_header_containing_address(c
     }
 
     // External caller probing a filtered image's address: report no image.
-    if(shdw_addr_is_restricted(addr)) {
+    if(shdw_dyld_addr_is_protected(addr)) {
         return NULL;
     }
 
@@ -972,11 +1053,11 @@ static const struct mach_header* replaced_dyld_image_header_containing_address(c
 
 static intptr_t (*original_dyld_get_image_slide)(const struct mach_header* mh);
 static intptr_t replaced_dyld_get_image_slide(const struct mach_header* mh) {
-    if(!isCallerExternal()) {
+    if(_shdw_dyld_attribution_in_hook || !isCallerExternal()) {
         return original_dyld_get_image_slide(mh);
     }
 
-    if(!mh || shdw_addr_is_restricted(mh)) {
+    if(!mh || shdw_dyld_addr_is_protected(mh)) {
         return 0;
     }
 
@@ -985,11 +1066,11 @@ static intptr_t replaced_dyld_get_image_slide(const struct mach_header* mh) {
 
 static bool (*original_dyld_get_image_uuid)(const struct mach_header* mh, uuid_t uuid);
 static bool replaced_dyld_get_image_uuid(const struct mach_header* mh, uuid_t uuid) {
-    if(!isCallerExternal()) {
+    if(_shdw_dyld_attribution_in_hook || !isCallerExternal()) {
         return original_dyld_get_image_uuid(mh, uuid);
     }
 
-    if(!mh || shdw_addr_is_restricted(mh)) {
+    if(!mh || shdw_dyld_addr_is_protected(mh)) {
         if(uuid) {
             memset(uuid, 0, sizeof(uuid_t));
         }
@@ -1004,11 +1085,11 @@ static bool replaced_dyld_get_image_uuid(const struct mach_header* mh, uuid_t uu
 extern const char* dyld_image_get_installname(const struct mach_header* mh);
 static const char* (*original_dyld_image_get_installname)(const struct mach_header* mh);
 static const char* replaced_dyld_image_get_installname(const struct mach_header* mh) {
-    if(!isCallerExternal()) {
+    if(_shdw_dyld_attribution_in_hook || !isCallerExternal()) {
         return original_dyld_image_get_installname(mh);
     }
 
-    if(!mh || shdw_addr_is_restricted(mh)) {
+    if(!mh || shdw_dyld_addr_is_protected(mh)) {
         return NULL;
     }
 
@@ -1017,11 +1098,11 @@ static const char* replaced_dyld_image_get_installname(const struct mach_header*
 
 static bool (*original_dyld_find_unwind_sections)(void* addr, struct dyld_unwind_sections* info);
 static bool replaced_dyld_find_unwind_sections(void* addr, struct dyld_unwind_sections* info) {
-    if(!isCallerExternal()) {
+    if(_shdw_dyld_attribution_in_hook || !isCallerExternal()) {
         return original_dyld_find_unwind_sections(addr, info);
     }
 
-    if(!addr || shdw_addr_is_restricted(addr)) {
+    if(!addr || shdw_dyld_addr_is_protected(addr)) {
         if(info) {
             memset(info, 0, sizeof(struct dyld_unwind_sections));
         }
@@ -1205,10 +1286,10 @@ static void replaced_dyld_register_func_for_add_image(void (*func)(const struct 
         return original_dyld_register_func_for_add_image(func);
     }
 
+    pthread_mutex_lock(&_shdw_dyld_mirror_lock);
     [_shdw_dyld_add_image addObject:[NSValue valueWithPointer:func]];
-
-    // do initial call
     NSArray* _dyld_collection = [_shdw_dyld_collection copy];
+    pthread_mutex_unlock(&_shdw_dyld_mirror_lock);
 
     if(_dyld_collection) {
         for(NSDictionary* dylib in _dyld_collection) {
@@ -1223,7 +1304,9 @@ static void replaced_dyld_register_func_for_remove_image(void (*func)(const stru
         return original_dyld_register_func_for_remove_image(func);
     }
 
+    pthread_mutex_lock(&_shdw_dyld_mirror_lock);
     [_shdw_dyld_remove_image addObject:[NSValue valueWithPointer:func]];
+    pthread_mutex_unlock(&_shdw_dyld_mirror_lock);
 }
 
 // Format buffer for TLS loader-error messages carrying a symbol name
@@ -1283,6 +1366,7 @@ void shdw_universal_dyld_updatelibs(const struct mach_header* mh, intptr_t vmadd
                 NSLog(@"%@: %@: %@", @"dyld", @"adding lib", path);
             }
 
+            pthread_mutex_lock(&_shdw_dyld_mirror_lock);
             [_shdw_dyld_collection addObject:@{
                 @"name" : path,
                 @"mach_header" : [NSValue valueWithPointer:mh],
@@ -1296,6 +1380,8 @@ void shdw_universal_dyld_updatelibs(const struct mach_header* mh, intptr_t vmadd
             if([_shdw_dyld_path_pool count] < SHADOW_MAX_DYLD_PATH_POOL) {
                 [_shdw_dyld_path_pool addObject:path];
             }
+            NSArray* _dyld_add_image = [_shdw_dyld_add_image copy];
+            pthread_mutex_unlock(&_shdw_dyld_mirror_lock);
 
             // Keep dyld_all_image_infos filtered arrays in sync. Deferred
             // during the add-image replay at install — one rebuild after
@@ -1305,8 +1391,6 @@ void shdw_universal_dyld_updatelibs(const struct mach_header* mh, intptr_t vmadd
             }
 
             // Call event handlers.
-            NSArray* _dyld_add_image = [_shdw_dyld_add_image copy];
-
             if([_dyld_add_image count]) {
                 NSLog(@"dyld: add_image calling handlers");
 
@@ -1329,7 +1413,7 @@ void shdw_universal_dyld_updatelibs(const struct mach_header* mh, intptr_t vmadd
     // once a detector is engaged (normal launches pay nothing): before that
     // the adapter install-time rebinds stand alone, as before.
     SHDWRebindRepairSlots();
-    if(shdw_detector_present && !_shdw_dyld_replay_in_progress) {
+    if(shdw_detector_write_policy_is_enabled() && !_shdw_dyld_replay_in_progress) {
         SHDWRequestRebindRepairImage(mh);
     }
 }
@@ -1362,29 +1446,30 @@ void shdw_universal_dyld_updatelibs_r(const struct mach_header* mh, intptr_t vma
         SHDWRebindForgetRange(unmappedBase, unmappedEnd);
     }
 
-    NSArray* _dyld_collection = [_shdw_dyld_collection copy];
+    pthread_mutex_lock(&_shdw_dyld_mirror_lock);
     NSDictionary* dylibToRemove = nil;
-
-    for(NSDictionary* dylib in _dyld_collection) {
+    for(NSDictionary* dylib in _shdw_dyld_collection) {
         if((struct mach_header *)[dylib[@"mach_header"] pointerValue] == mh) {
-            // Don't remove while in enumeration, store for later
             dylibToRemove = dylib;
             break;
         }
     }
+    NSArray* _dyld_remove_image = nil;
+    if(dylibToRemove) {
+        [_shdw_dyld_collection removeObject:dylibToRemove];
+        _dyld_remove_image = [_shdw_dyld_remove_image copy];
+    }
+    pthread_mutex_unlock(&_shdw_dyld_mirror_lock);
 
     if(dylibToRemove) {
-        // Remove this from our collection
         if(gDyldDebug) {
             NSLog(@"%@: %@: %@", @"dyld", @"removing lib", dylibToRemove[@"name"]);
         }
-        [_shdw_dyld_collection removeObject:dylibToRemove];
 
         // Keep dyld_all_image_infos filtered arrays in sync.
         shadowhook_dyld_rebuild_dyldinfo();
 
         // Call event handlers.
-        NSArray* _dyld_remove_image = [_shdw_dyld_remove_image copy];
 
         if([_dyld_remove_image count]) {
             NSLog(@"dyld: remove_image calling handlers");
@@ -1931,7 +2016,7 @@ static BOOL shdw_dyld_image_is_hidden(const struct mach_header* mh) {
         return NO;
     }
 
-    NSArray* _dyld_collection = [_shdw_dyld_collection copy];
+    NSArray* _dyld_collection = shdw_dyld_collection_copy();
 
     for(NSDictionary* dylib in _dyld_collection) {
         if((struct mach_header *)[dylib[@"mach_header"] pointerValue] == mh) {
@@ -2055,7 +2140,7 @@ static void replaced_dyld_objc_notify_register(_dyld_objc_notify_mapped mapped, 
     // would further filter to objc images; passing every visible image is
     // harmless — the callbacks tolerate non-objc entries.
     if(mapped) {
-        NSArray* _dyld_collection = [_shdw_dyld_collection copy];
+        NSArray* _dyld_collection = shdw_dyld_collection_copy();
         NSUInteger count = MIN([_dyld_collection count], (NSUInteger) SHADOW_DYLD_MIRROR_CAPACITY);
         const char* paths[SHADOW_DYLD_MIRROR_CAPACITY];
         const struct mach_header* mhs[SHADOW_DYLD_MIRROR_CAPACITY];
@@ -2086,7 +2171,7 @@ static void replaced_objc_addLoadImageFunc(shdw_objc_func_load_image func) {
     // Replay the visible images now (libobjc itself does not replay, but the
     // other registration surfaces here do — a registrant sees the same
     // visible set through every API).
-    NSArray* _dyld_collection = [_shdw_dyld_collection copy];
+    NSArray* _dyld_collection = shdw_dyld_collection_copy();
 
     for(NSDictionary* dylib in _dyld_collection) {
         func((struct mach_header *)[dylib[@"mach_header"] pointerValue]);
@@ -2126,7 +2211,7 @@ static void replaced_dyld_register_for_image_loads(void (*func)(const struct mac
     }
 
     // Replay the visible images now, mirroring dyld's registration-time replay.
-    NSArray* _dyld_collection = [_shdw_dyld_collection copy];
+    NSArray* _dyld_collection = shdw_dyld_collection_copy();
 
     for(NSDictionary* dylib in _dyld_collection) {
         func((struct mach_header *)[dylib[@"mach_header"] pointerValue], [dylib[@"name"] fileSystemRepresentation], false);
@@ -2175,7 +2260,7 @@ static void replaced_dyld_register_for_bulk_image_loads(void (*func)(unsigned im
     }
 
     // Replay the visible images now.
-    NSArray* _dyld_collection = [_shdw_dyld_collection copy];
+    NSArray* _dyld_collection = shdw_dyld_collection_copy();
     NSUInteger count = MIN([_dyld_collection count], (NSUInteger) SHADOW_DYLD_MIRROR_CAPACITY);
     const struct mach_header* mhs[SHADOW_DYLD_MIRROR_CAPACITY];
     const char* paths[SHADOW_DYLD_MIRROR_CAPACITY];
@@ -2508,22 +2593,7 @@ static BOOL shdw_dyld_image_uuid(const struct mach_header* mh, uuid_t uuid) {
         return NO;
     }
 
-    const struct load_command* command = (const struct load_command*)(header + 1);
-
-    for(uint32_t i = 0; i < header->ncmds; i++) {
-        if(command->cmdsize < sizeof(*command)) {
-            return NO;
-        }
-
-        if(command->cmd == LC_UUID && command->cmdsize >= sizeof(struct uuid_command)) {
-            memcpy(uuid, ((const struct uuid_command*)command)->uuid, sizeof(uuid_t));
-            return YES;
-        }
-
-        command = (const struct load_command*)((const char*)command + command->cmdsize);
-    }
-
-    return NO;
+    return shdw_image_copy_uuid(mh, uuid);
 }
 
 static void shadowhook_dyld_rebuild_dyldinfo(void) {
@@ -2776,10 +2846,12 @@ void shdw_universal_rebind_image(SHDWHookSession* hooks, const void* imageHeader
 }
 
 void shdw_universal_dyld(SHDWHookSession* hooks) {
+    pthread_mutex_lock(&_shdw_dyld_mirror_lock);
     _shdw_dyld_collection = [NSMutableArray new];
     _shdw_dyld_add_image = [NSMutableArray new];
     _shdw_dyld_remove_image = [NSMutableArray new];
     _shdw_dyld_path_pool = [NSMutableArray new];
+    pthread_mutex_unlock(&_shdw_dyld_mirror_lock);
 
     // One-time-checked debug flag (FIX3): the gated add/remove NSLogs below
     // can only fire after the registrations made in this function, so the
@@ -2831,12 +2903,7 @@ void shdw_universal_dyld(SHDWHookSession* hooks) {
     }
 
     if(!_shdw_all_image_infos) {
-        SHDWImageRef libdyldImage = [hooks openImage:@"/usr/lib/system/libdyld.dylib"];
-
-        if(libdyldImage) {
-            _shdw_all_image_infos = [hooks findSymbolInImage:libdyldImage symbolName:@"dyld_all_image_infos"];
-            [hooks closeImage:libdyldImage];
-        }
+        _shdw_all_image_infos = [hooks findSymbolInImage:@"/usr/lib/system/libdyld.dylib" symbolName:@"dyld_all_image_infos"];
     }
 
     if(_shdw_all_image_infos) {
@@ -2891,7 +2958,7 @@ void shdw_universal_dyld(SHDWHookSession* hooks) {
                 shdw_memory_hiding_enabled, _shdw_all_image_infos,
                 _shdw_all_image_infos->infoArray, _shdw_all_image_infos->infoArrayCount,
                 _shdw_mirror_currently_patched, _shdw_mirror_protect_failed,
-                (unsigned long)[_shdw_dyld_collection count]);
+                (unsigned long)[shdw_dyld_collection_copy() count]);
         }
     } else {
         // dyld_all_image_infos unresolvable (pre-modern iOS): memory hiding
@@ -2919,7 +2986,7 @@ void shdw_universal_dyld(SHDWHookSession* hooks) {
     // Modern dyld SPIs (iOS 12+/13+). Resolved by name via findSymbolInImage: so the
     // legacy (iOS 9) build doesn't link against symbols it lacks; skipped
     // silently on OSes without them.
-    SHDWImageRef libdyldImage = [hooks openImage:@"/usr/lib/system/libdyld.dylib"];
+    NSString* libdyldImage = @"/usr/lib/system/libdyld.dylib";
 
     void* findUnwindSectionsPtr = [hooks findSymbolInImage:libdyldImage symbolName:@"_dyld_find_unwind_sections"];
 
@@ -3057,10 +3124,6 @@ void shdw_universal_dyld(SHDWHookSession* hooks) {
         [hooks hookFunction:process_info_release_ptr withReplacement:replaced_dyld_process_info_release outOldPtr:(void **) &original_dyld_process_info_release];
     }
 
-    if(libdyldImage) {
-        [hooks closeImage:libdyldImage];
-    }
-
     // Legacy NS* image/symbol lookup APIs (plan Wave 1c): __API_UNAVAILABLE
     // on iOS in the SDK, resolved by name — skipped silently on OSes that
     // never exported them (modern iOS).
@@ -3093,7 +3156,7 @@ void shdw_universal_dyld(SHDWHookSession* hooks) {
 
 void shdw_universal_dynamic_libraries_extra(SHDWHookSession* hooks) {
     // dlopen hook code from Choicy
-    SHDWImageRef libdyldImage = [hooks openImage:@"/usr/lib/system/libdyld.dylib"];
+    NSString* libdyldImage = @"/usr/lib/system/libdyld.dylib";
     // libdyld is always loaded (it IS the dyld library); RTLD_NOLOAD returns
     // the existing handle without a fresh load. A plain dlopen here would
     // fire the dyld add-image callback on this
@@ -3117,10 +3180,6 @@ void shdw_universal_dynamic_libraries_extra(SHDWHookSession* hooks) {
         if(dlopen_from_ptr) {
             [hooks hookFunction:dlopen_from_ptr withReplacement:replaced_dlopen_internal outOldPtr:(void **) &original_dlopen_internal];
         }
-    }
-
-    if(libdyldImage) {
-        [hooks closeImage:libdyldImage];
     }
 }
 

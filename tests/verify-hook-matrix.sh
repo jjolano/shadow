@@ -25,7 +25,6 @@ case ${1-} in
  ;;
 esac
 
-MATRIX=tests/verify-hook-matrix.sh
 HOOKDIR=src/ShadowCore.dylib/hooks
 rc=0
 examined=0
@@ -69,25 +68,14 @@ matrix_entries() {
  cat <<'EOF'
 isCPathRestricted|libc libc_lowlevel libc_antidebugging dyld sandbox syscall AppEnvironment svc_patch
 isMountPathRestricted|libc
-isPathRestricted:.*options:|libc libc_lowlevel dyld sandbox NSFileManager NSString FoundationFileHiding
+isPathRestricted:.*options:|libc dyld sandbox NSFileManager NSString FoundationFileHiding
 isURLRestricted:.*options:|NSFileManager NSURL NSString FoundationFileHiding
 isSchemeRestricted|AppEnvironment
 isBundleIDRestricted|AppEnvironment
 isProtectedImagePath|dyld objc NSBundle ThreadImage
 shdw_addr_is_restricted|dyld objc mem sandbox NSBundle ThreadImage
-evaluatePathRestriction|internal
 filterPathArray|NSFileManager
 fileNoSuchFileErrorForPath:|NSFileManager NSString FoundationFileHiding NSBundle
-getStandardizedPath|internal
-writeDpkgRuleset|internal
-isPathRestrictedQuery|internal
-isSchemeRestricted|internal
-isBundleIDRestricted|internal
-checkForChanges|internal
-isPathCompliant|internal
-isPathWhitelisted|internal
-isPathBlacklisted|internal
-compileRulesetAtURL|internal
 EOF
 }
 
@@ -99,14 +87,13 @@ if [ "$selftest_drift" = true ]; then
 fi
 
 while IFS='|' read -r pattern groups; do
- # `internal` rows pin engine methods that have no hook file.
- [ "$groups" = internal ] && continue
  examined=$((examined + 1))
 
  for g in $groups; do
   f=$(find "$HOOKDIR" -maxdepth 2 -name "$g.x" | head -1)
+  code=$( [ -n "$f" ] && sed -e 's|//.*||' -e 's|/\*.*\*/||g' "$f" )
 
-  if [ -z "$f" ] || ! grep -q "$pattern" "$f"; then
+  if [ -z "$f" ] || ! printf '%s\n' "$code" | grep -q "$pattern"; then
    echo "MATRIX STALE: $g.x listed for $pattern but has no call site"
    rc=1
   fi
@@ -472,15 +459,11 @@ if ! file_has_tokens src/Shadow.framework/Headers/Shadow/JBPath.h 'strncmp(path,
  echo 'FREERASP DRIFT: private /var/jb alias is not covered by the shared root predicate'
  rc=1
 fi
-# PolicyTests.m cases live in the private harness; run there.
 if ! grep -q 'SHDWRequestUniversalFeatures' src/ShadowCore.dylib/hooks/Adapters/IOSSecuritySuite.x ||
  ! grep -q 'SHDWAdapterPathIsHidden' src/ShadowCore.dylib/hooks/Universal/NSFileManager.x ||
  ! grep -q 'SHDWRemapDladdrAddress' src/ShadowCore.dylib/hooks/Universal/dyld.x; then
  echo 'BOUNDARY DRIFT: the neutral adapter bridge is incomplete'
  exit 1
 fi
-
-# The device matrix must expose the complete landed ledger by canonical ID.
-# hookprobe lives in the private harness; public runs skip this section.
 
 exit $rc

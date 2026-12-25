@@ -145,3 +145,16 @@ void SHDWToggleHaptic(void) {
       initWithStyle:UIImpactFeedbackStyleLight];
   [generator impactOccurred];
 }
+
+void SHDWOpenURL(NSURL *url) {
+  UIApplication *application = [UIApplication sharedApplication];
+  if ([application
+          respondsToSelector:@selector(openURL:options:completionHandler:)]) {
+    [application openURL:url options:@{} completionHandler:nil];
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [application openURL:url];
+#pragma clang diagnostic pop
+  }
+}

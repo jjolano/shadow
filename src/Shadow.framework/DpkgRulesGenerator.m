@@ -4,9 +4,80 @@
 #import <Shadow/SystemRulesGenerator.h>
 
 #import "../common.h"
-#import "RulesetPrivate.h"
+
+static NSArray<NSString *> *shdw_dpkg_info_directories(void) {
+  return @[ @"/Library/dpkg/info", @"/var/lib/dpkg/info" ];
+}
+
+NSArray<NSString *> *SHDWInfoPlistURLSchemes(NSDictionary *info) {
+  NSMutableArray<NSString *> *schemes = [NSMutableArray new];
+  id types = [info objectForKey:@"CFBundleURLTypes"];
+
+  // A malicious/malformed app can put any class at any level; messaging the
+  // wrong one would raise.
+  if (![types isKindOfClass:[NSArray class]]) {
+    return schemes;
+  }
+
+  for (id type in types) {
+    if (![type isKindOfClass:[NSDictionary class]]) {
+      continue;
+    }
+
+    id names = [type objectForKey:@"CFBundleURLSchemes"];
+
+    if (![names isKindOfClass:[NSArray class]]) {
+      continue;
+    }
+
+    for (id scheme in names) {
+      if ([scheme isKindOfClass:[NSString class]]) {
+        [schemes addObject:scheme];
+      }
+    }
+  }
+
+  return schemes;
+}
+
+SHDWRulesetWriteResult SHDWWriteRulesetIfChanged(NSDictionary *ruleset,
+                                                 NSDictionary *previous,
+                                                 NSString *path) {
+  // Skip the write when content is unchanged: the store reloads on any
+  // ruleset-file mtime change, so a no-op rewrite churns every process's
+  // decision caches for nothing. The generators sort their set-derived arrays
+  // so this comparison is stable.
+  if ([previous isEqual:ruleset]) {
+    return SHDWRulesetWriteUnchanged;
+  }
+
+  [[NSFileManager defaultManager]
+            createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+      withIntermediateDirectories:YES
+                       attributes:nil
+                            error:nil];
+  return [ruleset writeToFile:path atomically:YES] ? SHDWRulesetWriteWritten
+                                                   : SHDWRulesetWriteFailed;
+}
 
 @implementation SystemRulesGenerator
+
++ (double)dpkgInfoModificationTime {
+  double latest = 0;
+  for (NSString *path in shdw_dpkg_info_directories()) {
+    NSString *rooted = JBPath(path);
+    NSDictionary *attrs =
+        [[NSFileManager defaultManager] attributesOfItemAtPath:rooted
+                                                         error:nil];
+    double mtime =
+        attrs ? [[attrs fileModificationDate] timeIntervalSinceReferenceDate]
+              : 0;
+    if (mtime > latest) {
+      latest = mtime;
+    }
+  }
+  return latest;
+}
 
 + (NSDictionary *)_generateDpkgRuleset {
   NSDictionary *database = nil;
@@ -14,7 +85,7 @@
   SHADOW_INTERNAL_SCOPE {
     NSString *dpkgInfoPath = nil;
 
-    for (NSString *path in @[ @"/Library/dpkg/info", @"/var/lib/dpkg/info" ]) {
+    for (NSString *path in shdw_dpkg_info_directories()) {
       NSString *rootedPath = JBPath(path);
 
       if ([[NSFileManager defaultManager] fileExistsAtPath:rootedPath]) {
@@ -66,17 +137,11 @@
           if ([[path pathExtension] isEqualToString:@"app"]) {
             NSDictionary *plist =
                 [[NSBundle bundleWithPath:JBPath(path)] infoDictionary];
+            id bundleID = [plist objectForKey:@"CFBundleIdentifier"];
 
-            if (!SHDWIsVerificationBundleID(
-                    [plist objectForKey:@"CFBundleIdentifier"])) {
-              for (NSDictionary *type in
-                   [plist objectForKey:@"CFBundleURLTypes"]) {
-                NSArray *appSchemes = [type objectForKey:@"CFBundleURLSchemes"];
-
-                if (appSchemes) {
-                  [schemes addObjectsFromArray:appSchemes];
-                }
-              }
+            if (![bundleID isKindOfClass:[NSString class]] ||
+                !SHDWIsVerificationBundleID(bundleID)) {
+              [schemes addObjectsFromArray:SHDWInfoPlistURLSchemes(plist)];
             }
           }
 
@@ -107,7 +172,7 @@
     // defeat the unchanged-content write gate below.
     database = @{
       @"RulesetInfo" :
-          @{@"Name" : @"dpkg installed files", @"Author" : @"Shadow Service"},
+          @{@"Name" : @"dpkg installed files", @"Author" : SHDWRulesetAuthor},
       @"BlacklistExactPaths" :
           [[installed allObjects] sortedArrayUsingSelector:@selector(compare:)],
       @"BlacklistURLSchemes" :
@@ -122,29 +187,19 @@
   NSDictionary *ruleset = [self _generateDpkgRuleset];
 
   if (!ruleset) {
-    return -1;
+    return SHDWRulesetWriteFailed;
   }
 
-  NSInteger result = -1;
+  NSInteger result = SHDWRulesetWriteFailed;
 
   SHADOW_INTERNAL_SCOPE {
     NSString *path = JBPath(@(SHADOW_DB_PLIST));
 
-    // Skip the write when content is unchanged: the store reloads on any
-    // ruleset-file mtime change, so a no-op rewrite churns every process's
-    // decision caches for nothing. Sorted arrays above make the dict
-    // comparison stable. (Mirrors writeInstalledAppsRuleset's gate.)
-    NSDictionary *previous = [NSDictionary dictionaryWithContentsOfFile:path];
+    result = SHDWWriteRulesetIfChanged(
+        ruleset, [NSDictionary dictionaryWithContentsOfFile:path], path);
 
-    if (previous && [previous isEqual:ruleset]) {
-      result = 1;
-    } else {
-      [[NSFileManager defaultManager]
-                createDirectoryAtPath:[path stringByDeletingLastPathComponent]
-          withIntermediateDirectories:YES
-                           attributes:nil
-                                error:nil];
-      result = [ruleset writeToFile:path atomically:YES] ? 1 : -1;
+    if (result == SHDWRulesetWriteUnchanged) {
+      printf("dpkg ruleset is current, skipping regeneration\n");
     }
   }
 

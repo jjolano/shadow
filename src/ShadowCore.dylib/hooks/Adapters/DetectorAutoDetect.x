@@ -49,7 +49,7 @@ static BOOL shdw_detect_iossecuritysuite(void) {
 }
 
 static BOOL shdw_detect_freerasp(void) {
-    return shdw_has_image_suffix("/TalsecRuntime.framework/TalsecRuntime");
+    return shdw_has_image_suffix(SHDW_FREERASP_IMAGE_SUFFIX);
 }
 
 static BOOL shdw_detect_devicesecuritykit(void) {
@@ -57,8 +57,7 @@ static BOOL shdw_detect_devicesecuritykit(void) {
     // embeds the same probe in DeviceSecurityKitRunner. SPM static embeds
     // have no separate image, so check classes first, image second.
     if(objc_getClass("DeviceSecurityKit.SwizzlingDetector") || objc_getClass("DSKBridge")) return YES;
-    return shdw_has_image_suffix("/DeviceSecurityKit.framework/DeviceSecurityKit") ||
-        shdw_has_image_substring("DeviceSecurityKit");
+    return shdw_has_image_substring("DeviceSecurityKit");
 }
 
 static BOOL shdw_detect_bat(void) {
@@ -102,6 +101,16 @@ static BOOL shdw_detect_safedevice(void) {
 
 static BOOL shdw_detect_jailmonkey(void) {
     return shdw_has_bool_method(objc_getClass("JailMonkey"), "isJailBroken", NO);
+}
+
+DCHTarget shdw_devicecheck_target_for_class(const char *className) {
+    if(!className) return DCHTargetNone;
+    for(NSUInteger i = 0; i < kSHDWDeviceCheckTargetCount; i++) {
+        for(const char* const* name = kSHDWDeviceCheckTargets[i].classNames; *name; name++) {
+            if(strcmp(className, *name) == 0) return kSHDWDeviceCheckTargets[i].target;
+        }
+    }
+    return DCHTargetNone;
 }
 
 BOOL shdw_devicecheck_target_available(DCHTarget target) {

@@ -26,13 +26,11 @@ __attribute__((
 
 // C0-2: internal-read scope depth (Core.m). Read directly by the dylib's
 // isCallerExternal() — non-zero means this thread is inside
-// SHADOW_INTERNAL_SCOPE and must be shown truth. The +shdwIsInternalRead
-// class method below is the same value; it stays for the harness and for any
-// caller that would rather not link the symbol, but the ~400 hook entry
-// points call the exported C accessor instead, because an objc_msgSend there
-// costs more than everything else those hooks do. (Exported as a FUNCTION,
-// not the TLS variable: theos links the dylib against Shadow.tbd, whose
-// format cannot carry thread-local exports.)
+// SHADOW_INTERNAL_SCOPE and must be shown truth. The ~400 hook entry points
+// call this C accessor because an objc_msgSend there would cost more than
+// everything else those hooks do. (Exported as a FUNCTION, not the TLS
+// variable: theos links the dylib against Shadow.tbd, whose format cannot
+// carry thread-local exports.)
 __attribute__((visibility("default"))) NSUInteger shdwInternalBusy(void);
 
 // Harness-only deferred adapter pass. Returns NO for processes without the
@@ -44,18 +42,15 @@ __attribute__((visibility("default")))
 
 @property(strong, nonatomic, readonly) NSString *bundlePath;
 @property(strong, nonatomic, readonly) NSString *homePath;
-@property(strong, nonatomic, readonly) NSString *realHomePath;
 @property(assign, nonatomic, readonly) BOOL hasAppSandbox;
-@property(assign, nonatomic, readonly) BOOL rootless;
 
 + (instancetype)sharedInstance;
 
 // C0-2: Shadow-internal read scope flag (see SHADOW_INTERNAL_SCOPE below).
-// +[Shadow shdwIsInternalRead] is what the dylib hook layer consults before
-// filtering a call; Shadow-owned code sets the flag via the scope macro.
+// The dylib hook layer consults shdwInternalBusy() before filtering a call;
+// Shadow-owned code sets the flag via the scope macro.
 + (void)shdwEnterInternalRead;
 + (void)shdwExitInternalRead;
-+ (BOOL)shdwIsInternalRead;
 
 + (NSString *)shdwMCMContainerPathForBundleID:(NSString *)bid
                                      dataRoot:(NSString *)dataRoot;

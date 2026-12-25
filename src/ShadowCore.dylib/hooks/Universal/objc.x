@@ -111,13 +111,8 @@ BOOL shdw_objc_addr_is_hidden(const void* addr) {
         return NO;
     }
 
-    uintptr_t a = (uintptr_t)addr;
-    shdw_own_ranges_t* own = __atomic_load_n(&_shdw_own_ranges_published, __ATOMIC_ACQUIRE);
-
-    for(uint32_t i = 0; i < own->count; i++) {
-        if(a >= own->range[i].base && a < own->range[i].end) {
-            return YES;
-        }
+    if(shdw_addr_in_own_ranges(addr)) {
+        return YES;
     }
 
     if(!shdw_addr_is_restricted(addr)) {
@@ -150,7 +145,17 @@ static BOOL shdw_path_is_main_image(const char* path) {
 
     // Not _dyld_get_image_name(0): a load-inserted dylib can hold index 0, so
     // that returns the wrong image. Resolve the real MH_EXECUTE image's name.
-    const char* mainPath = shdw_main_executable_name();
+    static const char* mainPath = NULL;
+    static struct stat mainStat;
+    static BOOL hasMainStat = NO;
+    static dispatch_once_t once = 0;
+
+    dispatch_once(&once, ^{
+        mainPath = shdw_main_executable_name();
+        if(mainPath && mainPath[0]) {
+            hasMainStat = stat(mainPath, &mainStat) == 0;
+        }
+    });
 
     if(!mainPath || !mainPath[0]) {
         return NO;
@@ -160,11 +165,10 @@ static BOOL shdw_path_is_main_image(const char* path) {
         return YES;
     }
 
-    struct stat a;
-    struct stat b;
+    struct stat pathStat;
 
-    if(stat(path, &a) == 0 && stat(mainPath, &b) == 0) {
-        return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    if(hasMainStat && stat(path, &pathStat) == 0) {
+        return pathStat.st_dev == mainStat.st_dev && pathStat.st_ino == mainStat.st_ino;
     }
 
     return NO;
@@ -209,13 +213,8 @@ BOOL shdw_objc_class_is_hidden(Class cls) {
         return NO;
     }
 
-    uintptr_t a = (uintptr_t)addr;
-    shdw_own_ranges_t* own = __atomic_load_n(&_shdw_own_ranges_published, __ATOMIC_ACQUIRE);
-
-    for(uint32_t i = 0; i < own->count; i++) {
-        if(a >= own->range[i].base && a < own->range[i].end) {
-            return YES;
-        }
+    if(shdw_addr_in_own_ranges(addr)) {
+        return YES;
     }
 
     if(!original_class_getImageName) {
@@ -360,17 +359,9 @@ static IMP replaced_class_getMethodImplementation(Class cls, SEL name) {
         if(original) {
             return original;
         }
-        if(name == sel_registerName("fileExistsAtPath:")) {
-            void* hookOrig = shdw_universal_file_exists_original();
-            if(hookOrig) return (IMP)hookOrig;
-        }
-        if(name == sel_registerName("isReadableFileAtPath:")) {
-            void* hookOrig = shdw_universal_readable_file_original();
-            if(hookOrig) return (IMP)hookOrig;
-        }
-        if(name == sel_registerName("canOpenURL:")) {
-            void* hookOrig = SHDWCanOpenURLOriginal();
-            if(hookOrig) return (IMP)hookOrig;
+        original = shdw_captured_original_for_selector(name);
+        if(original) {
+            return original;
         }
         // Last resort: our replacement-IMP remap table (covers HookKit-owned
         // originals the SHDW method table never recorded).

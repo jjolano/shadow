@@ -36,7 +36,7 @@
         shdw_detector_detected("urlscheme");
 
         if(completion) {
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
                 completion(NO);
             });
         }
@@ -569,10 +569,7 @@ void shdw_universal_feature_launchservices_url_filtering(SHDWHookSession* hooks)
 
 // CFBundleIdentifier key present in every MobileInstallation item dict.
 static CFStringRef shdw_mi_bundle_id_key(void) {
-    static CFStringRef key = NULL;
-    static dispatch_once_t once = 0;
-    dispatch_once(&once, ^{ key = CFSTR("CFBundleIdentifier"); });
-    return key;
+    return CFSTR("CFBundleIdentifier");
 }
 
 static BOOL shdw_mi_item_is_restricted(CFDictionaryRef item) {

@@ -89,7 +89,7 @@
 			<array>
 				<dict>
 					<key>sectionPredicate</key>
-					<string>NOT (atl_bundleIdentifier BEGINSWITH 'com.apple') AND atl_isHidden == NO AND NOT (atl_bundleIdentifier IN {'com.saurik.cydia', 'org.coolstar.sileo', 'xyz.willy.zebra', 'com.opa334.jailbreak', 'com.opa334.trollstore', 'science.xnu.underscore', 'com.llsc12.palera1nloader', 'com.samiiau.loader', 'jp.r333d.taurine', 'com.undecimus.unc0ver', 'eu.taurine.taurine', 'com.apt.theos'})</string>
+					<string>NOT (atl_bundleIdentifier BEGINSWITH 'com.apple') AND atl_isHidden == NO AND NOT (atl_bundleIdentifier BEGINSWITH 'com.opa334') AND NOT (atl_bundleIdentifier BEGINSWITH 'org.coolstar') AND NOT (atl_bundleIdentifier BEGINSWITH 'science.xnu') AND NOT (atl_bundleIdentifier BEGINSWITH 'com.samiiau.loader') AND NOT (atl_bundleIdentifier BEGINSWITH 'com.llsc12.palera1nLoader') AND NOT (atl_bundleIdentifier IN {'com.saurik.cydia', 'xyz.willy.zebra', 'jp.r333d.taurine', 'com.undecimus.unc0ver', 'eu.taurine.taurine', 'com.apt.theos'})</string>
 					<key>sectionType</key>
 					<string>Custom</string>
 				</dict>

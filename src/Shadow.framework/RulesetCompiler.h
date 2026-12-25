@@ -7,14 +7,19 @@
 @class NSURL;
 
 // Framework-internal: parse + validate + compile + persist pipeline for
-// rulesets. RulesetEngine exposes matching only; +load delegates here.
-// Hidden visibility, not exported.
+// rulesets. RulesetEngine exposes matching only. Hidden visibility, not
+// exported.
 __attribute__((visibility("hidden")))
 @interface ShadowRulesetCompiler : NSObject
 
-// Full load path for one ruleset URL: v2 compiled cache (if the plist's
-// mtime+size match), else parse + compile + persist; per-URL last-known-good
-// on failure. Returns nil only when a ruleset never loaded successfully.
+// Ruleset files in dir (compiled caches excluded), sorted by name. The caches
+// found alongside them go to outCaches when it is non-NULL.
++ (NSArray<NSURL *> *)rulesetURLsInDirectory:(NSString *)dir
+                                      caches:(NSArray<NSURL *> **)outCaches;
+
+// Full load path for one ruleset URL: compiled cache (while the plist's mtime
+// stamp matches), else parse + compile + persist. Returns nil when the current
+// file cannot be loaded.
 + (RulesetEngine *)compileRulesetAtURL:(NSURL *)url;
 @end
 #endif

@@ -7,7 +7,6 @@
 void shdw_universal_dyld(SHDWHookSession *hooks);
 void shdw_universal_filesystem_c(SHDWHookSession *hooks);
 void shdw_universal_envvars_c(SHDWHookSession *hooks);
-void shdw_universal_envpolicy(SHDWHookSession *hooks);
 void shdw_universal_nsprocessinfo(SHDWHookSession *hooks);
 void shdw_universal_passcode_status(SHDWHookSession *hooks);
 void shdw_universal_mach_bootstrap(SHDWHookSession *hooks);
@@ -31,7 +30,6 @@ void shdw_universal_symaddrlookup(SHDWHookSession *hooks);
 void shdw_universal_dynamic_libraries_extra(SHDWHookSession *hooks);
 void shdw_universal_import_slot_protection(SHDWHookSession *hooks);
 void shdw_universal_filesystem_objc(SHDWHookSession *hooks);
-void shdw_universal_foundation_objc(SHDWHookSession *hooks);
 void shdw_universal_hide_apps(SHDWHookSession *hooks);
 void shdw_universal_url_scheme(SHDWHookSession *hooks);
 void shdw_universal_foundation_uikit(SHDWHookSession *hooks);
@@ -61,8 +59,9 @@ void shdw_universal_feature_filesystem_metadata(SHDWHookSession *hooks);
 void shdw_universal_feature_symbolic_links(SHDWHookSession *hooks);
 void shdw_universal_feature_launchservices_url_filtering(
     SHDWHookSession *hooks);
+// Original IMP for the %hook selectors a swizzle-origin check reads, or NULL.
+IMP shdw_captured_original_for_selector(SEL sel);
 void *shdw_universal_file_exists_original(void);
-void *shdw_universal_file_exists_replacement(void);
 void *shdw_universal_readable_file_original(void);
 
 #endif

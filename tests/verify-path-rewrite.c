@@ -1,10 +1,6 @@
 // Host-runnable check for the path-munging logic in
 // src/ShadowCore.dylib/hooks/Universal/path_rewrite.c (pure C, no mach or
 // Foundation, so it compiles and runs on the build host).
-//
-// Build and run:
-//   cc -std=c99 -Wall -Wextra -o /tmp/shadow-rewrite-test tests/verify-path-rewrite.c src/ShadowCore.dylib/hooks/Universal/path_rewrite.c
-//   /tmp/shadow-rewrite-test
 
 #include <assert.h>
 #include <stdio.h>
@@ -32,7 +28,7 @@ static void expect_copy_leaves_input(const char *orig, const char *expected) {
 
     assert(out != NULL);
     assert(strcmp(out, expected) == 0);
-    assert(strcmp(input, orig) == 0);   // caller's bytes untouched
+    assert(strcmp(input, orig) == 0);
     assert(out == scratch);
 }
 
@@ -47,13 +43,9 @@ int main(void) {
 
     // Absolute path: middle of the final component flips to 0x01.
     expect_munge("/var/jb/usr/bin/ssh", "/var/jb/usr/bin/s\x01h");
-    // Two-char final component.
     expect_munge("/var/jb/usr/bin/sh", "/var/jb/usr/bin/s\x01");
-    // Single-char final component.
     expect_munge("/var/jb/x", "/var/jb/\x01");
-    // Relative path.
     expect_munge("var/jb/ssh", "var/jb/s\x01h");
-    // No '/' at all.
     expect_munge("ssh", "s\x01h");
 
     expect_copy_leaves_input("/var/jb/usr/bin/ssh",
@@ -69,8 +61,6 @@ int main(void) {
       strcpy(input, "/var/mobile/tmp/eff_race\x01wap_a_9");
       assert(shdw_path_rewrite_copy(input, scratch, sizeof scratch) == NULL);
       assert(strcmp(input, "/var/mobile/tmp/eff_race\x01wap_a_9") == 0);
-      // Test contract: the copy helper refuses already-marked input; the in-place
-      // primitive still rewrites.
       assert(shdw_path_munge_path(input) == 1);
     }
 

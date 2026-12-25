@@ -19,9 +19,6 @@
 #import "HookCoordinator.h"
 #import "../../vendor/apple/dyld_priv.h"
 
-// Set by an exact detector-adapter match or behavioral tripwires.
-BOOL shdw_detector_present = NO;
-
 // Emergency kill-switch for the dyld_all_image_infos memory-hiding patch.
 BOOL shdw_memory_hiding_enabled = YES;
 
@@ -69,15 +66,27 @@ void shdw_detector_detected(const char* reason) {
         return;
     }
 
-    shdw_detector_present = YES;
     shdw_detector_write_policy_set_enabled(YES);
     [shdw_coordinator_instance escalate];
+}
+
+// Any preference-enabled UIKit-phase registry row needs the image watcher;
+// pref-less UIKit rows (passcode status) self-gate on aggressive mode.
+static BOOL shdw_plan_has_uikit_row(NSDictionary<NSString*, id>* prefs) {
+    NSUInteger count = 0;
+    const SHDWPlugin* plugins = SHDWPluginRegistry(&count);
+    for(NSUInteger i = 0; i < count; i++) {
+        const SHDWPlugin* plugin = &plugins[i];
+        if(plugin->phase == SHDWPhaseUIKit && plugin->prefKey && [prefs[plugin->prefKey] boolValue]) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static void shdw_coord_envvars_c(SHDWHookSession* hooks) {
     setenv("SHELL", "/bin/sh", 1);
     shdw_universal_envvars_c(hooks);
-    shdw_universal_envpolicy(hooks);
 }
 
 static void shdw_coord_symlookup(SHDWHookSession* hooks) {
@@ -156,8 +165,7 @@ static void shdw_coordinator_ctor(NSDictionary<NSString*, id>* prefs) {
     // read the real device state with no log.
     BOOL watcherEnabled = shdw_coordinator_instance
         && (shdw_coordinator_instance.backends.capabilities & SHDWCapMessage)
-        && ([prefs[SHDWUniversalURLSchemeID] boolValue] || [prefs[SHDWUniversalFoundationID] boolValue]
-            || shdw_detector_aggressive);
+        && (shdw_plan_has_uikit_row(prefs) || shdw_detector_aggressive);
     __atomic_store_n(&_shdw_watcher_enabled, watcherEnabled, __ATOMIC_RELEASE);
 
     if(watcherEnabled) {
@@ -195,7 +203,7 @@ static void shdw_coordinator_ctor(NSDictionary<NSString*, id>* prefs) {
 
         NSLog(@"%@", prefs);
 
-        if(![prefs[@"App_Enabled"] boolValue]) {
+        if(![prefs[SHDWAppEnabledID] boolValue]) {
             return;
         }
 
@@ -251,7 +259,6 @@ static void shdw_coordinator_ctor(NSDictionary<NSString*, id>* prefs) {
             BOOL forcedPrearm = SHDWIsDetectorTestBundleID(bundleIdentifier) ||
                 bundleIdentifier.length == 0;
             if(hasActiveDetectorAdapter || embeddedDetectors || forcedPrearm) {
-                shdw_detector_present = YES;
                 shdw_detector_write_policy_set_enabled(YES);
                 [shdw_coordinator_instance prearmDetector];
             }

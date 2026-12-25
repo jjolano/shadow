@@ -1,4 +1,5 @@
 #import "UniversalHooks.h"
+#import "sym_policy.h"
 
 #ifndef VM_MAP_READ_NULL
 typedef vm_map_t vm_map_read_t;
@@ -166,48 +167,34 @@ static void shdw_install_memory_hook(SHDWHookSession* hooks, void* target,
                    outOldPtr:entrypointInstalled ? NULL : original];
 }
 
+#define SHDW_MEM_HOOKS(X) \
+    X(vm_region_64) \
+    X(vm_region_recurse_64) \
+    X(mach_vm_region) \
+    X(mach_vm_region_recurse)
+
 void shdw_universal_memory(SHDWHookSession* hooks) {
-    shdw_install_memory_hook(hooks, vm_region_64, replaced_vm_region_64,
-                             (void **) &original_vm_region_64, @"vm_region_64");
-    shdw_install_memory_hook(hooks, vm_region_recurse_64, replaced_vm_region_recurse_64,
-                             (void **) &original_vm_region_recurse_64, @"vm_region_recurse_64");
-    shdw_install_memory_hook(hooks, mach_vm_region, replaced_mach_vm_region,
-                             (void **) &original_mach_vm_region, @"mach_vm_region");
-    shdw_install_memory_hook(hooks, mach_vm_region_recurse, replaced_mach_vm_region_recurse,
-                             (void **) &original_mach_vm_region_recurse, @"mach_vm_region_recurse");
+#define SHDW_MEM_INSTALL(name) \
+    shdw_install_memory_hook(hooks, (void*)name, (void*)replaced_##name, \
+                             (void**) &original_##name, @#name);
+    SHDW_MEM_HOOKS(SHDW_MEM_INSTALL)
+#undef SHDW_MEM_INSTALL
 }
 
 // Symbol policy for the mem C-function group (see dyld.x's
 // shdw_sym_policy_table): dlsym must resolve every fishhook-rebound mem
 // export to its replacement for external callers, so the GOT-vs-dlsym
 // comparison agrees.
-typedef struct {
-    const char* name;
-    void* replacement;
-    void* const* original;
-} shdw_mem_sym_policy_entry_t;
-
-static const shdw_mem_sym_policy_entry_t shdw_mem_sym_policy_table[] = {
-    { "mach_vm_region", (void*)&replaced_mach_vm_region, (void* const*)&original_mach_vm_region },
-    { "mach_vm_region_recurse", (void*)&replaced_mach_vm_region_recurse, (void* const*)&original_mach_vm_region_recurse },
-    { "vm_region_64", (void*)&replaced_vm_region_64, (void* const*)&original_vm_region_64 },
-    { "vm_region_recurse_64", (void*)&replaced_vm_region_recurse_64, (void* const*)&original_vm_region_recurse_64 },
+static const shdw_sym_policy_entry_t shdw_mem_sym_policy_table[] = {
+#define SHDW_MEM_POLICY_ROW(name) \
+    { #name, (void*)&replaced_##name, (void* const*)&original_##name },
+    SHDW_MEM_HOOKS(SHDW_MEM_POLICY_ROW)
+#undef SHDW_MEM_POLICY_ROW
 };
 
 void* shdw_sym_policy_lookup_mem(const char* name) {
-    if(!name) {
-        return NULL;
-    }
-
-    for(size_t i = 0; i < sizeof(shdw_mem_sym_policy_table) / sizeof(shdw_mem_sym_policy_table[0]); i++) {
-        if(strcmp(name, shdw_mem_sym_policy_table[i].name) == 0) {
-            if(shdw_mem_sym_policy_table[i].original && *shdw_mem_sym_policy_table[i].original == NULL) {
-                return NULL;  // symbol not installed
-            }
-
-            return shdw_mem_sym_policy_table[i].replacement;
-        }
-    }
-
-    return NULL;
+    return shdw_sym_policy_lookup(
+        shdw_mem_sym_policy_table,
+        sizeof(shdw_mem_sym_policy_table) / sizeof(shdw_mem_sym_policy_table[0]),
+        name);
 }

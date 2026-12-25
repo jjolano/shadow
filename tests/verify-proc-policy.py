@@ -14,6 +14,9 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, anchor_pattern, brace_body, pin, pin_all
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,52 +27,9 @@ source = POLICY.read_text()
 header = HEADER.read_text()
 
 
-def anchor_pattern(needle):
-    """Regex for `needle`, tolerant of reformat spacing.
-
-    These gates extract real bodies out of the hook sources and pin them. A
-    clang-format pass must not be able to break that, so the pattern matches
-    identifier/punctuation tokens separated by any whitespace, while the
-    token sequence itself stays exact.
-    """
-    return r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-
-
-def anchor(text, needle, start=0):
-    """Index of `needle` in `text`, tolerant of reformat spacing."""
-    match = re.search(anchor_pattern(needle), text[start:])
-    if match is None:
-        raise ValueError(f"anchor not found: {needle!r}")
-    return start + match.start()
-
-
-def pin(text, old, new):
-    """Replace a pinned source snippet, tolerant of reformat spacing.
-
-    Raises when the pin is gone, so a real rewrite still fails loudly."""
-    match = re.search(anchor_pattern(old), text)
-    if match is None:
-        raise ValueError(f"pinned snippet not found: {old!r}")
-    return text[:match.start()] + new + text[match.end():]
-
-
-def pin_all(text, old, new):
-    """Replace every occurrence of a pinned source snippet."""
-    pattern = anchor_pattern(old)
-    assert re.search(pattern, text), f"pinned snippet not found: {old!r}"
-    return re.sub(pattern, lambda _: new, text)
-
-
 def body(first, last):
     start = anchor(source, first)
     return source[start:anchor(source, last, start)]
-
-
-def tail(first):
-    start = anchor(source, first)
-    return source[start:]
 
 
 # The MIB kind enum and the original-call shape come from the header, so a
@@ -81,18 +41,18 @@ fn_end = anchor(header, "size_t newlen);", fn_start) + len("size_t newlen);")
 sysctl_fn_typedef = header[fn_start:fn_end]
 
 
-comm_table = body("static const char *const kRestrictedComm[]", "// Executable-path substring check")
-path_token = body("static BOOL shdw_path_has_restricted_token", "// --- kinfo_proc classification cache")
+comm_table = body("static const char *const kRestrictedComm[]", "static BOOL shdw_path_has_restricted_token")
+path_token = brace_body(source, "static BOOL shdw_path_has_restricted_token(") + "\n\n" + brace_body(source, "static BOOL shdw_classify_pid_path(") + "\n\n"
 proc_cache = body("#define SHADW_PROC_CACHE_SIZE 32", "BOOL shdw_proc_is_restricted(const struct kinfo_proc *p)")
 proc_is_restricted = body("BOOL shdw_proc_is_restricted(const struct kinfo_proc *p)", "BOOL shdw_pid_restricted_uncached")
-pid_uncached = body("BOOL shdw_pid_restricted_uncached", "// --- libproc pid classification cache")
+pid_uncached = brace_body(source, "BOOL shdw_pid_restricted_uncached(") + "\n\n"
 pid_cache = body("#define SHADW_PID_CACHE_SIZE 32", "BOOL shdw_pid_is_restricted(pid_t pid)")
 pid_is_restricted = body("BOOL shdw_pid_is_restricted(pid_t pid)", "int shdw_proc_pids_filtered")
-pids_filtered = body("int shdw_proc_pids_filtered", "// --- filtered KERN_PROC list enumeration")
-sanitize = body("void shdw_proc_sanitize_self_record", "// --- sysctl MIB classification")
+pids_filtered = brace_body(source, "int shdw_proc_pids_filtered(") + "\n\n"
+sanitize = brace_body(source, "void shdw_proc_sanitize_self_record(") + "\n\n"
 bootargs_mib = body("static int shdw_bootargs_mib[2]", "shdw_proc_mib_kind_t shdw_proc_mib_kind")
-mib_kind = body("shdw_proc_mib_kind_t shdw_proc_mib_kind", "// --- kern.bootargs answer")
-bootargs = tail("int shdw_bootargs_filtered")
+mib_kind = body("shdw_proc_mib_kind_t shdw_proc_mib_kind", "int shdw_bootargs_filtered(") + "\n\n"
+bootargs = brace_body(source, "int shdw_bootargs_filtered(") + "\n"
 
 # One TTL for both classification caches is a contract (the two channels must
 # not expose different staleness windows); the assertions below pin the
@@ -116,15 +76,11 @@ now_stmt = "time_t now = time(NULL);"
 path_token = pin(path_token, length_check, "if (!lower || !lower[0])")
 path_token = pin(path_token, contains_token, "if (test_contains(lower, kRestrictedComm[i]))")
 
-proc_is_restricted = pin(proc_is_restricted, lower_stmt, "NSString *lower = test_lowercase(path);")
-proc_is_restricted = pin_all(proc_is_restricted, cpath_call, "test_is_cpath_restricted(path)")
+# The path classifier is shared by all three pid paths; rewrite it once in
+# the extracted helper span.
+path_token = pin(path_token, lower_stmt, "NSString *lower = test_lowercase(path);")
+path_token = pin_all(path_token, cpath_call, "test_is_cpath_restricted(path)")
 proc_is_restricted = pin(proc_is_restricted, now_stmt, "time_t now = test_time(NULL);")
-
-pid_uncached = pin(pid_uncached, lower_stmt, "NSString *lower = test_lowercase(path);")
-pid_uncached = pin_all(pid_uncached, cpath_call, "test_is_cpath_restricted(path)")
-
-pid_is_restricted = pin(pid_is_restricted, lower_stmt, "NSString *lower = test_lowercase(path);")
-pid_is_restricted = pin_all(pid_is_restricted, cpath_call, "test_is_cpath_restricted(path)")
 pid_is_restricted = pin(pid_is_restricted, now_stmt, "time_t now = test_time(NULL);")
 
 
@@ -318,6 +274,7 @@ static int test_original_sysctl(int* name, u_int namelen, void* oldp, size_t* ol
 }
 
 static shdw_sysctl_proc_fn original_sysctl;
+#define shdw_policy_original_sysctl original_sysctl
 '''
 
 
@@ -613,7 +570,8 @@ int main(void) {
     assert(shdw_proc_mib_kind(args_zero, 3) == SHADW_PROC_MIB_NONE);
     int args4[4] = {CTL_KERN, 49, (int)getpid(), 0};
     assert(shdw_proc_mib_kind(args4, 4) == SHADW_PROC_MIB_NONE);
-    // An unresolvable boot-args MIB classifies NONE: pass-through untouched.
+    // An unresolvable boot-args MIB classifies NONE and stays latched:
+    // pass-through untouched without repeated lookup work.
     shdw_bootargs_mib_resolved = NO;
     shdw_bootargs_mib[0] = 0;
     shdw_bootargs_mib[1] = 0;

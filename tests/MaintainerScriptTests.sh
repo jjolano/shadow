@@ -40,11 +40,18 @@ assert grep -F -q 'bootout system/me.jjolano.shadow' "$tmp/log"
 run_prerm iphoneos-arm64e live /usr/libexec/shadowd
 assert grep -F -q 'kill SIGTERM system/me.jjolano.shadow' "$tmp/log"
 
-run_prerm iphoneos-arm64 absent /var/jb/usr/libexec/shadowd '' '' '42 shadowd|43 /var/jb/usr/libexec/shadowd.old'
+# Real processes stand in for the decoys, so a broken filter signals only them.
+sleep 30 &
+basename_decoy=$!
+sleep 30 &
+prefix_decoy=$!
+run_prerm iphoneos-arm64 absent /var/jb/usr/libexec/shadowd '' '' \
+    "$basename_decoy shadowd|$prefix_decoy /var/jb/usr/libexec/shadowd.old" ||
+    fail 'basename/prefix decoy was targeted'
+assert kill -0 "$basename_decoy"
+assert kill -0 "$prefix_decoy"
+kill "$basename_decoy" "$prefix_decoy"
 assert grep -F -q 'bootout system/me.jjolano.shadow.watcher' "$tmp/log"
-if grep -F -q 'kill SIGTERM system/me.jjolano.shadow' "$tmp/log"; then fail 'basename/prefix decoy was targeted'; fi
-
-run_prerm iphoneos-arm64 absent /var/jb/usr/libexec/shadowd
 
 sleep 30 &
 orphan=$!
@@ -93,6 +100,7 @@ if [ -e "$clean_pkg/var/mobile/Library/Preferences/me.jjolano.shadowd/shadowd.le
    [ -e "$clean_pkg/var/log/shadowd.log" ]; then
     fail 'backend-free postinst retained legacy daemon state'
 fi
+assert grep -F -q "bootstrap system $clean_pkg/Library/LaunchDaemons/me.jjolano.shadow.watcher.plist" "$tmp/log"
 
 # Leftover backend files with launchd reporting the job absent (restored
 # backup, unpack without configure, another package owning the daemon):

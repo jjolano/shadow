@@ -12,7 +12,7 @@ static NSArray* shdw_filter_return_addresses(NSArray* result) {
         NSMutableArray* result_filtered = [NSMutableArray arrayWithCapacity:result.count];
 
         for(NSNumber* ret_addr in result) {
-            if(!shdw_addr_is_restricted([ret_addr pointerValue])) {
+            if(!shdw_addr_is_restricted((void *)(uintptr_t)[ret_addr unsignedIntegerValue])) {
                 [result_filtered addObject:ret_addr];
             }
         }
@@ -139,18 +139,7 @@ static BOOL shdw_imageNameProtected(NSString* name) {
     static dispatch_once_t onceToken = 0;
 
     dispatch_once(&onceToken, ^{
-        protectedNames = [NSSet setWithArray:@[
-            @"shadow.dylib",
-            @"shadow.framework",
-            @"libsandy.dylib",
-            @"hookkit.framework",
-            @"substrate",
-            @"libsubstrate",
-            @"substitute",
-            @"libsubstitute",
-            @"ellekit",
-            @"libellekit"
-        ]];
+        protectedNames = [NSSet setWithArray:SHDWProtectedImageNameList()];
     });
 
     // No-allocation matching (the old code built lowercaseString /

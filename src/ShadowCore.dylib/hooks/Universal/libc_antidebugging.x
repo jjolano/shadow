@@ -667,15 +667,9 @@ int replaced_kevent(int kq, const struct kevent* changelist, int nchanges, struc
         pid_t self = getpid();
         int limit = nchanges > SHDW_KEVENT_SCAN_MAX ? SHDW_KEVENT_SCAN_MAX : nchanges;
 
-        for(int i = 0; i < limit; i++) {
-            if(changelist[i].filter == EVFILT_PROC) {
-                pid_t pid = (pid_t) changelist[i].ident;
-
-                if(pid > 0 && pid != self && shdw_pid_is_restricted(pid)) {
-                    errno = ESRCH;
-                    return -1;
-                }
-            }
+        if(shdw_kevent_proc_restricted(changelist, limit, self)) {
+            errno = ESRCH;
+            return -1;
         }
     }
 
@@ -693,15 +687,9 @@ int replaced_kevent64(int kq, const struct kevent64_s* changelist, int nchanges,
         pid_t self = getpid();
         int limit = nchanges > SHDW_KEVENT_SCAN_MAX ? SHDW_KEVENT_SCAN_MAX : nchanges;
 
-        for(int i = 0; i < limit; i++) {
-            if(changelist[i].filter == EVFILT_PROC) {
-                pid_t pid = (pid_t) changelist[i].ident;
-
-                if(pid > 0 && pid != self && shdw_pid_is_restricted(pid)) {
-                    errno = ESRCH;
-                    return -1;
-                }
-            }
+        if(shdw_kevent64_proc_restricted(changelist, limit, self)) {
+            errno = ESRCH;
+            return -1;
         }
     }
 

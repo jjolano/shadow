@@ -1,6 +1,7 @@
 #import "SHDWRootListController.h"
 #import "SHDWPrefs.h"
 
+#import <Shadow/SHDWPlugin.h>
 #import <Shadow/Settings.h>
 
 @implementation SHDWRootListController {
@@ -28,12 +29,7 @@
   NSString *key = [specifier identifier];
 
   if ([key isEqualToString:@"ApplicationsSummary"]) {
-    // Count apps not following the global settings: an app "follows
-    // global" until it writes an explicit activation override (App_Enabled)
-    // or a per-app aggressive override (Detector_Aggressive). Legacy
-    // App_Disabled counts too, since it also overrides the global toggle.
-    // The subtext is a bare number; with no overrides there is nothing to
-    // display, so omit the label entirely.
+    // Count apps with any per-app override; omit the badge when zero.
     NSInteger customized = 0;
     for (id value in [prefs dictionaryRepresentation].allValues) {
       if (SHDWAppIsCustomized(value)) {
@@ -67,8 +63,8 @@
   // About pane. Without this, popping back shows stale switch/summary state
   // even though the stored values changed.
   for (NSString *specID in @[
-         @"Global_Enabled", @"Universal_PseudoSandboxMode",
-         @"Detector_Aggressive", @"ApplicationsSummary"
+         SHDWGlobalEnabledID, SHDWUniversalPseudoSandboxModeID,
+         SHDWDetectorAggressiveID, @"ApplicationsSummary"
        ]) {
     PSSpecifier *specifier = [self specifierForID:specID];
     if (specifier) {

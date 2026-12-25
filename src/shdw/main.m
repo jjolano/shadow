@@ -5,7 +5,6 @@
 #import <unistd.h>
 
 #import <Shadow.h>
-#import <Shadow/JBPath.h>
 #import <Shadow/SystemRulesGenerator.h>
 
 // Watcher daemon (-d): regenerates the installed-apps ruleset when apps are
@@ -15,26 +14,6 @@
 // a detector racing a fresh JB-app install still sees it, long enough to
 // coalesce restore bursts.
 static const int64_t kWatcherDebounceNs = 2 * NSEC_PER_SEC;
-
-// dpkg installs (tweaks, CLI tools) do not always post an app notification,
-// so the debounced fire also checks /Library/dpkg/info mtime and regenerates
-// the dpkg ruleset when it moved. Cheap stat-only gate; postinst -g remains
-// the authoritative full regen.
-static double shdw_dpkg_info_mtime(void) {
-  double latest = 0;
-  for (NSString *p in
-       @[ JBPath(@"/Library/dpkg/info"), JBPath(@"/var/lib/dpkg/info") ]) {
-    NSDictionary *attrs =
-        [[NSFileManager defaultManager] attributesOfItemAtPath:p error:nil];
-    double m =
-        attrs ? [[attrs fileModificationDate] timeIntervalSinceReferenceDate]
-              : 0;
-    if (m > latest) {
-      latest = m;
-    }
-  }
-  return latest;
-}
 
 static double gLastDpkgMtime = 0;
 
@@ -55,29 +34,36 @@ static void setup_watcher(void) {
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, kWatcherDebounceNs), queue, ^{
           if (atomic_load_explicit(&generation, memory_order_relaxed) == seen) {
-            NSInteger result = [SystemRulesGenerator writeInstalledAppsRuleset];
+            // Regenerate dpkg first: the installed-apps harvest compiles each
+            // ruleset, so running it after this write also refreshes the new
+            // dpkg ruleset's compiled cache.
+            double cur = [SystemRulesGenerator dpkgInfoModificationTime];
+            if (cur != gLastDpkgMtime) {
+              NSInteger dpkgResult = [SystemRulesGenerator writeDpkgRuleset];
+              if (dpkgResult == SHDWRulesetWriteWritten) {
+                fprintf(stderr, "dpkg ruleset regenerated (info changed)\n");
+              } else if (dpkgResult == SHDWRulesetWriteFailed) {
+                fprintf(stderr, "error: failed to regenerate dpkg ruleset\n");
+              }
+              if (dpkgResult != SHDWRulesetWriteFailed) {
+                gLastDpkgMtime = cur;
+              }
+            }
 
-            if (result == 1) {
+            NSInteger result = [SystemRulesGenerator writeInstalledAppsRuleset];
+            if (result == SHDWRulesetWriteWritten) {
               fprintf(stderr, "installed-apps ruleset regenerated\n");
-            } else if (result == -1) {
+            } else if (result == SHDWRulesetWriteFailed) {
               fprintf(stderr,
                       "error: failed to regenerate installed-apps ruleset\n");
             }
-
-            double cur = shdw_dpkg_info_mtime();
-            if (gLastDpkgMtime != 0 && cur != gLastDpkgMtime) {
-              if ([SystemRulesGenerator writeDpkgRuleset] == 1) {
-                fprintf(stderr, "dpkg ruleset regenerated (info changed)\n");
-              }
-            }
-            gLastDpkgMtime = cur;
           }
         });
   };
 
   // Run once at startup: covers installs that happened while stopped and
   // the first-ever boot where postinst's -g already ran (harmless no-op).
-  gLastDpkgMtime = shdw_dpkg_info_mtime();
+  gLastDpkgMtime = [SystemRulesGenerator dpkgInfoModificationTime];
   onChange();
 
   notify_register_dispatch("com.apple.mobile.application_installed",
@@ -133,31 +119,31 @@ int main(int argc, char *argv[]) {
     if (regenerateDb) {
       NSInteger dpkg_result = [SystemRulesGenerator writeDpkgRuleset];
 
-      if (dpkg_result == 1) {
+      if (dpkg_result == SHDWRulesetWriteWritten) {
         printf("successfully regenerated dpkg ruleset\n");
-      } else {
+      } else if (dpkg_result == SHDWRulesetWriteFailed) {
         fprintf(stderr, "error: could not generate ruleset\n");
       }
 
       NSInteger system_result = [SystemRulesGenerator writeSystemRuleset];
 
-      if (system_result == 1) {
+      if (system_result == SHDWRulesetWriteWritten) {
         printf("successfully regenerated system ruleset\n");
-      } else if (system_result == -1) {
+      } else if (system_result == SHDWRulesetWriteFailed) {
         fprintf(stderr, "error: failed to generate system ruleset\n");
       }
 
       NSInteger apps_result = [SystemRulesGenerator writeInstalledAppsRuleset];
 
-      if (apps_result == 1) {
+      if (apps_result == SHDWRulesetWriteWritten) {
         printf("successfully regenerated installed-apps ruleset\n");
-      } else if (apps_result == -1) {
+      } else if (apps_result == SHDWRulesetWriteFailed) {
         fprintf(stderr, "error: failed to generate installed-apps ruleset\n");
       }
 
       // Fail-soft: exit status reflects the dpkg ruleset only; postinst
       // depends on -g succeeding even if SystemRules generation fails.
-      return dpkg_result == 1 ? 0 : -1;
+      return dpkg_result == SHDWRulesetWriteFailed ? -1 : 0;
     }
 
     Shadow *shadow = [Shadow sharedInstance];

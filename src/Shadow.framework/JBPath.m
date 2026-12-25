@@ -4,9 +4,11 @@
 #import <dirent.h>
 #import <limits.h>
 #import <pthread.h>
+#import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <sys/time.h>
 #import <unistd.h>
 
 #if !defined(SHADOW_ROOTHIDE) && !defined(SHADOW_TEST_HARNESS)
@@ -20,14 +22,21 @@
 // /var/mobile, containers, or app paths. Once a real prefix resolves, env is
 // ignored on re-probes. 1s TTL retained (re-probe cost), now poison-proof.
 
-static NSString *sJBRoot = nil;
-static NSTimeInterval sJBRootExpiry = 0;
+static _Atomic(uintptr_t) sJBRoot = 0;
+static _Atomic(int64_t) sJBRootExpiry = 0;
 static BOOL sJBRootEverResolved = NO; // set once a non-empty prefix resolves
-// Guards the three statics above (os_unfair_lock is forbidden on the legacy
-// lane). Recursive: the probe runs an internal-scope NSFileManager/stat walk
-// while holding the lock, and an internal hook that resolves a JBPath() on
-// this same thread must re-enter rather than self-deadlock.
+// Guards re-probes (os_unfair_lock is forbidden on the legacy lane).
+// Recursive: the probe runs an internal-scope NSFileManager/stat walk while
+// holding the lock, and an internal hook that resolves a JBPath() on this same
+// thread must re-enter rather than self-deadlock.
 static pthread_mutex_t sJBRootLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+
+static int64_t shdw_monotonic_ns(void) {
+  struct timeval tv;
+  if (gettimeofday(&tv, NULL) != 0)
+    return 0;
+  return (int64_t)tv.tv_sec * 1000000000LL + (int64_t)tv.tv_usec * 1000LL;
+}
 
 // Allowlist for the env bootstrap hint, tested on the realpath()-resolved
 // string so ".." and symlinks cannot escape it: real jbroots live under
@@ -49,7 +58,9 @@ static BOOL shdw_env_jbroot_allowed(const char *env) {
 
 static NSString *shdw_probe_jbroot(void) {
   // 1. env JBROOT / SHADOW_JBROOT — bootstrap hint only, allowlisted
-  if (!(sJBRootEverResolved && sJBRoot && [sJBRoot length] > 0)) {
+  NSString *current = (__bridge NSString *)(void *)atomic_load_explicit(
+      &sJBRoot, memory_order_acquire);
+  if (!(sJBRootEverResolved && current && [current length] > 0)) {
     const char *env = getenv("JBROOT");
     if (!env || !env[0])
       env = getenv("SHADOW_JBROOT");
@@ -109,20 +120,41 @@ static NSString *shdw_probe_jbroot(void) {
 }
 
 NSString *shdw_jbroot_prefix(void) {
-  // The probe reassigns the strong cache; serialize it so a re-probe on one
-  // thread cannot release the string another thread is returning.
+  int64_t now = shdw_monotonic_ns();
+  int64_t expiry = atomic_load_explicit(&sJBRootExpiry, memory_order_acquire);
+  if (expiry > now) {
+    uintptr_t cached = atomic_load_explicit(&sJBRoot, memory_order_acquire);
+    if (cached)
+      return (__bridge NSString *)(void *)cached;
+  }
+
   pthread_mutex_lock(&sJBRootLock);
-  NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-  if (!(sJBRoot && now < sJBRootExpiry)) {
-    sJBRoot = [shdw_probe_jbroot() copy];
-    sJBRootExpiry =
-        now + 1.0; // 1s TTL retained; env no longer re-poisons (see above)
-    if ([sJBRoot length] > 0)
+  now = shdw_monotonic_ns();
+  expiry = atomic_load_explicit(&sJBRootExpiry, memory_order_acquire);
+  if (expiry <= now ||
+      atomic_load_explicit(&sJBRoot, memory_order_acquire) == 0) {
+    NSString *probed;
+    @autoreleasepool {
+      probed = [shdw_probe_jbroot() copy];
+    }
+    if (!probed)
+      probed = @"";
+    uintptr_t current = atomic_load_explicit(&sJBRoot, memory_order_acquire);
+    if (!current ||
+        ![(__bridge NSString *)(void *)current isEqualToString:probed]) {
+      // Retain once and keep old roots alive: lock-free readers may still be
+      // using a previous pointer across a refresh.
+      uintptr_t retained = (uintptr_t)(__bridge_retained void *)probed;
+      atomic_store_explicit(&sJBRoot, retained, memory_order_release);
+    }
+    atomic_store_explicit(&sJBRootExpiry, now + 1000000000LL,
+                          memory_order_release);
+    if ([probed length] > 0)
       sJBRootEverResolved = YES;
   }
-  NSString *root = sJBRoot;
+  uintptr_t root = atomic_load_explicit(&sJBRoot, memory_order_acquire);
   pthread_mutex_unlock(&sJBRootLock);
-  return root;
+  return (__bridge NSString *)(void *)root;
 }
 
 NSString *JBPath(NSString *path) {
@@ -153,16 +185,7 @@ BOOL shdw_is_restricted_root(const char *path) {
   if (strcmp(path, "/private/preboot") == 0 || strcmp(path, "/preboot") == 0)
     return NO;
 
-  if (shdw_is_restricted_root_with_prefix(path, NULL))
-    return YES;
-
-  NSString *root = shdw_jbroot_prefix();
-  return shdw_is_restricted_root_with_prefix(
-      path, root.length ? [root fileSystemRepresentation] : NULL);
-}
-
-BOOL shdw_is_restricted_root_c(const char *path) {
-  return shdw_is_restricted_root(path);
+  return shdw_is_restricted_root_with_prefix(path, NULL);
 }
 
 BOOL shdw_path_contains_restricted_root_c(const char *path) {
@@ -177,13 +200,6 @@ BOOL shdw_path_contains_restricted_root_c(const char *path) {
     return YES;
   if (strstr(path, "/cores/") != NULL)
     return YES;
-
-  NSString *root = shdw_jbroot_prefix();
-  if (root && [root length] > 0) {
-    const char *r = [root fileSystemRepresentation];
-    if (r && r[0] && strstr(path, r) != NULL)
-      return YES;
-  }
 
   return NO;
 }

@@ -5,8 +5,6 @@
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
 
-typedef NSString *SHDWImageRef;
-
 // Shadow's only HookKit boundary. Each request uses the native HK3 lifecycle;
 // keeping it here avoids leaking HK3 request structs through every hook file.
 @interface SHDWHookSession : NSObject
@@ -43,10 +41,7 @@ typedef NSString *SHDWImageRef;
            inCallerImage:(const void *)imageHeader
                  journal:(BOOL)journal;
 
-- (SHDWImageRef)openImage:(NSString *)path;
-- (void)closeImage:(SHDWImageRef)image;
-- (void *)findSymbolInImage:(SHDWImageRef)image
-                 symbolName:(NSString *)symbolName;
+- (void *)findSymbolInImage:(NSString *)path symbolName:(NSString *)symbolName;
 
 @end
 
@@ -80,8 +75,6 @@ FOUNDATION_EXPORT void SHDWRegisterHookedInstanceMethod(Class cls, SEL sel,
 
 FOUNDATION_EXPORT SHDWHookSession *
 SHDWHookSessionSetCurrent(SHDWHookSession *session);
-FOUNDATION_EXPORT void SHDWHookMessage(Class objcClass, SEL selector,
-                                       IMP replacement, IMP *original);
 FOUNDATION_EXPORT IMP SHDWOriginalImplementationForMethod(Method method);
 FOUNDATION_EXPORT BOOL SHDWRangeOverlapsProtectedImportSlots(uintptr_t address,
                                                              size_t size);

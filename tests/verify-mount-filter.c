@@ -1,4 +1,3 @@
-// Mount-record filtering behavior.
 #include <assert.h>
 #include <stdio.h>
 #include "../src/ShadowCore.dylib/hooks/Universal/filters.h"

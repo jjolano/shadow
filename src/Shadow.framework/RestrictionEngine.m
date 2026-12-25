@@ -4,7 +4,6 @@
 #import <Shadow/Core+Utilities.h>
 #import <Shadow/Core.h>
 #import <Shadow/JBPath.h>
-#import <Shadow/SHDWPlugin.h>
 #import <Shadow/WritePolicy.h>
 
 #import "../common.h"
@@ -26,20 +25,10 @@ static BOOL shdwDetectorWritePolicyEnabled(void) {
   return fn ? fn() : NO;
 }
 
-// How long a cached decision is honored (see the cache notes below).
-// Trimmed from 2.0s (plan C0-1): a "not restricted" verdict for a
-// nonexistent path is cached, and if the jailbreak file appears within the
-// window a probe gets a stale "allowed". Ruleset reloads already invalidate
-// via the generation tag; this shrinks the filesystem-appearance window.
-// Finding 10 residual: the 0.5s window is also a timing side-channel (hit vs
-// miss latency can reveal a recent identical probe), but verdicts stay
-// identical so only timing leaks. Count limits (1024/1024) unchanged.
+// Cached decision TTL. Ruleset reloads invalidate via the generation tag; this
+// bounds the window in which a newly appearing jailbreak file can be served
+// as allowed. Hit/miss latency is a timing side-channel, never a verdict leak.
 static const NSTimeInterval kShadowDecisionCacheTTL = 0.5;
-
-// Restricted roots single source via JBPath (shdw_is_restricted_root).
-static BOOL shdwIsPathInRestrictedRoot(NSString *path) {
-  return path ? shdw_is_path_in_restricted_root(path) : NO;
-}
 
 // realpath is hooked and can re-enter this engine on the same thread.
 static _Thread_local BOOL shdw_resolving = NO;
@@ -78,6 +67,19 @@ static BOOL shdwIsSandboxExempt(ShadowRestrictionContext context,
       SHDWPathIsWithin(path, context.homePath))
     return YES;
   return shdwIsGroupContainerPath(context, path);
+}
+
+// Stock present-but-sandbox-denied paths: hidden under an app sandbox only
+// (a rootful/unsandboxed process legitimately reaches them).
+static BOOL shdwIsSandboxHiddenExactPath(NSString *path) {
+  return [path isEqualToString:@"/private/preboot"] ||
+         [path isEqualToString:@"/Library/LaunchDaemons"];
+}
+
+// An App Store binary is signed by Apple and ships no provisioning profile;
+// its presence marks a dev/adhoc/sideloaded install.
+static BOOL shdwIsProvisioningProfilePath(NSString *path) {
+  return [path hasSuffix:@"/embedded.mobileprovision"];
 }
 
 static NSString *const kPseudoStockRoots[] = {
@@ -122,28 +124,22 @@ static NSString *shdwResolveTarget(NSString *path) {
   return ok ? [NSString stringWithUTF8String:resolved] : nil;
 }
 
-// Ruleset passes against one immutable snapshot: pass 1 compliance (hard
-// veto), then whitelist (wins over blacklist), then blacklist. Shared by both
-// backend evaluators — identical matching on the same snapshot, so the two
-// engines can only ever differ in the layers above (resolution, gates,
-// caches). Verdict-equivalent to the legacy three-loop shape.
+// Ruleset precedence against one immutable snapshot: compliance (hard veto),
+// then whitelist (wins over blacklist), then blacklist.
 static BOOL shdwSnapshotDeniesPath(ShadowRulesetSnapshot *snapshot,
                                    NSString *path) {
-  // pass 1: compliance (hard veto)
   for (RulesetEngine *ruleset in snapshot.rulesets) {
     if (![ruleset isPathCompliant:path]) {
       return YES;
     }
   }
 
-  // pass 2: whitelist (any ruleset whitelisting the path vetoes a blacklist)
   for (RulesetEngine *ruleset in snapshot.rulesets) {
     if ([ruleset isPathWhitelisted:path]) {
       return NO;
     }
   }
 
-  // pass 3: blacklist
   for (RulesetEngine *ruleset in snapshot.rulesets) {
     if ([ruleset isPathBlacklisted:path]) {
       return YES;
@@ -153,11 +149,8 @@ static BOOL shdwSnapshotDeniesPath(ShadowRulesetSnapshot *snapshot,
   return NO;
 }
 
-// Audit sink bound: fixed ring, newest first, small enough that a hot
-// evaluate loop cannot grow memory. The bound also truncates: measured on
-// device (iOS 15.6, rootless), all 13 detector processes filled a 32-entry
-// ring and 9 of 13 still filled a 256-entry one, so treat any captured set as
-// a sample of the heaviest detectors' probes rather than the complete set.
+// Fixed-ring audit sink: newest first, bounded so a hot evaluate loop cannot
+// grow memory.
 static const NSUInteger kShadowAuditRingCapacity = 256;
 
 @implementation ShadowRestrictionEngine {
@@ -170,19 +163,9 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
   NSMutableArray<NSString *> *auditPaths;
   NSString *mountRoot;
 
-  // One generation-aware decision cache split by responsibility:
-  //   - sharedCache (tier 1, top-level verdicts): key = raw query path, or
-  //     a length-prefixed joined workingDir+entry string for the
-  //     working-dir composite (same key shapes as the old decisionCache;
-  //     the resolved abs path is also probed under the tier-2 entries).
-  //   - rulesetCache (tier 2, ruleset evaluation incl. parent recursion):
-  //     key = plain normalized absolute path, gen-checked like the old
-  //     cache_restricted but with the same TTL as tier 1 — a strictly
-  //     smaller staleness window than the old generation-only backend
-  //     cache.
-  // Entries are @[computedTime, packed(generation << 1 | verdict)] (one
-  // NSNumber instead of two) and are honored only within
-  // kShadowDecisionCacheTTL and while the generation matches.
+  // Generation-aware decision caches, one entry shape for both tiers:
+  // sharedCache keys top-level queries (raw path or length-prefixed wd+path);
+  // rulesetCache keys normalized absolute paths for ruleset evaluation.
   NSCache *sharedCache;
   NSCache *rulesetCache;
 }
@@ -252,9 +235,6 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
 }
 
 // ---------------------------------------------------------------------------
-// Public entry points
-// ---------------------------------------------------------------------------
-
 - (BOOL)isPathRestrictedQuery:(ShadowRestrictionQuery *)query {
   @autoreleasepool {
     return [self _pathRestrictedQuery:query];
@@ -290,10 +270,8 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
                                           NULL) ||
       SHDWPathIsWithin(path, mountRoot))
     return YES;
-  if (_context.hasAppSandbox &&
-      ([path isEqualToString:@"/private/preboot"] ||
-       [path isEqualToString:@"/Library/LaunchDaemons"] ||
-       [path hasSuffix:@"/embedded.mobileprovision"]))
+  if (_context.hasAppSandbox && (shdwIsSandboxHiddenExactPath(path) ||
+                                 shdwIsProvisioningProfilePath(path)))
     return YES;
   if (pseudoSandboxMode != ShadowPseudoSandboxModeOff &&
       shdwPseudoWouldDeny(_context, path)) {
@@ -320,7 +298,7 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
 
   [store checkForChanges];
 
-  // C0-3: compare case-insensitively — detectors probe case variants
+  // Compare case-insensitively — detectors probe case variants
   // ("Cydia", "SILEO") to dodge exact matches. The exceptions must stay
   // case-insensitive here (a "File" probe must never be denied); the
   // ruleset pass needs no lowercase at this level — Ruleset.m normalizes
@@ -343,7 +321,7 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
   return NO;
 }
 
-// C0-3: ruleset-driven bundle-ID check (the static well-known list lives in
+// Ruleset-driven bundle-ID check (the static well-known list lives in
 // -[Shadow isBundleIDRestricted:], which consults this for the user-extensible
 // half). No lowercase here: Ruleset.m normalizes the query itself
 // (isBundleIDRestricted:) against entries lowercased at load.
@@ -393,7 +371,6 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
                forKey:(id)key
            generation:(NSUInteger)gen
                 cache:(NSCache *)cache {
-  // Packed as (generation << 1) | restricted — one NSNumber per entry.
   [cache setObject:@[
     @([NSDate timeIntervalSinceReferenceDate]),
     @(((unsigned long long)gen << 1) | (verdict ? 1 : 0))
@@ -401,11 +378,8 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
             forKey:key];
 }
 
-// Top-level pipeline: resolution stages (tilde, working-dir join,
-// standardization, sandbox exemption, resolve-before-exempt alias, no-follow)
-// feeding the new evaluation; structurally identical to the legacy flow so
-// the differential's only degrees of freedom are the resolution helpers and
-// the cache.
+// Top-level evaluation pipeline: resolution stages, sandbox exemption,
+// alias resolution, write/existence gates and ruleset evaluation.
 - (BOOL)_pathRestrictedQuery:(ShadowRestrictionQuery *)query {
   @autoreleasepool {
     if (!query) {
@@ -414,12 +388,8 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
 
     NSString *path = query.path;
     ShadowPseudoSandboxMode pseudoMode = pseudoSandboxMode;
-    // ponytail: per-thread last-path cache for tight loops. Most probes hit
-    // same 2-3 paths. Isolated per-engine: TestNonSandboxed creates two engines
-    // with different contexts (sandboxed vs not) that must not share the same
-    // cached verdict. Finding 10: single-entry, gen/engine/mode-tagged; stale
-    // only until the next distinct path or ruleset bump. Same timing-only
-    // residual as the 0.5s tier caches (hit is faster, verdict identical).
+    // ponytail: per-thread last-path cache for tight loops. Tagged with
+    // engine/generation/mode so distinct engine contexts never share verdicts.
     static __thread char lastPathBuf[PATH_MAX] = {0};
     static __thread BOOL lastVerdict = NO;
     static __thread BOOL lastValid = NO;
@@ -430,16 +400,10 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
         ShadowPseudoSandboxModeOff;
     NSUInteger gen = [store generation];
 
-    // Single writer for the fast path, so both publish sites cannot drift. The
-    // entry is only ever written for the shape the reader demands — an
-    // absolute path with no working directory: a wd-relative verdict belongs
-    // to one base directory, and storing it under the raw leaf is what let a
-    // later nil-wd query for that leaf take a verdict computed against a
-    // different directory. It also expires on the same TTL as the tier-1
-    // cache, so a path that APPEARS after an earlier miss cannot stay "not
-    // restricted" for the process lifetime. Tagged with the generation
-    // observed BEFORE evaluation, so a reload landing mid-evaluation cannot
-    // launder an old-snapshot verdict into the new generation.
+    // Single writer for the fast path. Only absolute, no-wd queries are
+    // published (a wd-relative verdict belongs to one base directory); the
+    // entry expires on the same TTL and is tagged with the generation observed
+    // before evaluation so a concurrent reload cannot launder an old verdict.
     void (^publishTLS)(BOOL) = ^(BOOL verdict) {
       if (query.workingDirectory != nil) {
         return;
@@ -475,12 +439,9 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
       return NO;
     }
 
-    // Cacheability is exactly the legacy rule: default-shaped (read,
-    // resolve-on, no working dir) absolute queries are cached under the
-    // raw path; working-dir-only queries under a joined (wd, path)
-    // string. The key is length-prefixed ("%lu:%@%@") so it is
-    // unambiguous between different (wd, path) pairs and can never
-    // collide with an absolute-path key (which starts with "/").
+    // Default-shaped (read, resolve-on) absolute queries cache under the raw
+    // path; working-dir-relative queries use a length-prefixed key so they
+    // cannot collide with an absolute-path key.
     BOOL defaultQuery = (query.operation == ShadowRestrictionOperationRead) &&
                         (query.flags == ShadowRestrictionFlagResolve);
     BOOL cacheable = defaultQuery && (query.workingDirectory == nil) &&
@@ -512,7 +473,7 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
     BOOL pseudoWouldDeny = NO;
     NSString *expanded = nil;
 
-    // Tilde: deny on unresolvable user; expand otherwise.
+    // An unresolvable user expansion yields nil and is not restricted.
     expanded = shdwExpandTilde(path);
 
     // An empty expansion (e.g. "~" with no home) makes Darwin's
@@ -523,44 +484,23 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
 
     path = expanded;
 
-    // Relative paths join the working directory (or process cwd).
     if (![path isAbsolutePath]) {
       path = shdwJoinWorkingDirectory(path, query.workingDirectory);
     }
 
-    // Standardize.
     path = [Shadow getStandardizedPath:path];
 
     if (pseudoMode != ShadowPseudoSandboxModeOff) {
       pseudoWouldDeny = shdwPseudoWouldDeny(_context, path);
     }
 
-    // /private/preboot and /Library/LaunchDaemons: present on the
-    // filesystem but a stock third-party app sandbox denies open()/stat()
-    // on them. Modern detectors (Talsec FreeRASP 7.1.2 privilegedAccess,
-    // DeviceSecurityKit suspiciousPath) treat *successful* access as
-    // jailbreak evidence — the opposite of the older FreeRASP that read an
-    // open *failure* on /private/preboot as evidence. Restrict them, but
-    // only under an app sandbox (a rootful/unsandboxed process legitimately
-    // reaches these). Internal JBPath resolution runs under
-    // SHADOW_INTERNAL_SCOPE and never reaches this engine, so jbroot
-    // discovery is unaffected.
-    if (_context.hasAppSandbox &&
-        ([path isEqualToString:@"/private/preboot"] ||
-         [path isEqualToString:@"/Library/LaunchDaemons"])) {
-      restricted = YES;
-      goto done;
-    }
-
-    // embedded.mobileprovision: an App Store binary is signed by Apple and
-    // ships NO provisioning profile, so its presence marks a dev/adhoc/
-    // sideloaded (hence jailbroken-context) install. Detectors read it to
-    // flag an "unofficial store" app (FreeRASP unofficialStore, others).
-    // Hide the app's own provisioning profile under a sandbox so the read
-    // fails exactly as it would for a real App Store app. Natural: presents
-    // the stock App-Store appearance rather than forcing a check result.
-    if (_context.hasAppSandbox &&
-        [path hasSuffix:@"/embedded.mobileprovision"]) {
+    // /private/preboot and /Library/LaunchDaemons are present on stock iOS
+    // but denied to a stock third-party app sandbox. Modern detectors treat
+    // *successful* access as jailbreak evidence, so hide them under a
+    // sandbox. Internal JBPath resolution runs under SHADOW_INTERNAL_SCOPE
+    // and never reaches this engine.
+    if (_context.hasAppSandbox && (shdwIsSandboxHiddenExactPath(path) ||
+                                   shdwIsProvisioningProfilePath(path))) {
       restricted = YES;
       goto done;
     }
@@ -574,7 +514,6 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
       goto done;
     }
 
-    // Run checks if path is outside the app sandbox.
     BOOL shouldCheckPath = !shdwIsSandboxExempt(_context, path);
 
     BOOL noFollow = (query.flags & ShadowRestrictionFlagNoFollow) != 0;
@@ -606,7 +545,7 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
           // Genuine escapes (a non-exempt target) still deny below.
           BOOL resolvedExempt = shdwIsSandboxExempt(_context, resolved);
           BOOL resolvedRestricted =
-              !resolvedExempt && (shdwIsPathInRestrictedRoot(resolved) ||
+              !resolvedExempt && (shdw_is_path_in_restricted_root(resolved) ||
                                   [self _evaluatePathRestriction:resolved
                                                            query:query]);
 
@@ -625,8 +564,7 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
       }
     }
 
-    // Resolve into full path and check again (resolve flag off for the
-    // sub-query, exactly like the legacy pipeline).
+    // Resolve into full path and check again without the resolve flag.
     if (query.flags & ShadowRestrictionFlagResolve) {
       NSString *resolved_path = [path stringByStandardizingPath];
 
@@ -663,9 +601,6 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
                    forKey:cacheKey
                generation:gen
                     cache:sharedCache];
-    }
-
-    if (cacheable) {
       publishTLS(restricted);
     }
 
@@ -677,57 +612,36 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
 - (BOOL)_evaluatePathRestriction:(NSString *)path
                            query:(ShadowRestrictionQuery *)query {
   BOOL isWrite = (query.operation == ShadowRestrictionOperationWrite);
+  BOOL existenceGated = [path hasPrefix:@"/usr/lib"];
 
   if (_context.rootless) {
-    if (shdwIsPathInRestrictedRoot(path)) {
+    if (shdw_is_path_in_restricted_root(path)) {
       return YES;
     }
 
-    BOOL checkable = [path hasPrefix:@"/var"] ||
-                     [path hasPrefix:@"/private/preboot"] ||
-                     [path hasPrefix:@"/usr/lib"];
-
-    if (!checkable) {
-      if (!isWrite) {
-        // Not a literal "/var/jb": that is only the legacy-rootless
-        // (Dopamine/palera1n) bootstrap. On roothide the jbroot is a
-        // random-named dir under /private/preboot with no /var/jb at
-        // all, so a hardcoded prefix would probe a nonexistent path and
-        // wrongly report "not restricted". shdw_jbroot_prefix() resolves
-        // the active jbroot for whatever jailbreak is installed.
-        NSString *jbpath = [shdw_jbroot_prefix() stringByAppendingString:path];
-        int errno_old = errno;
-        BOOL exists = (access([jbpath fileSystemRepresentation], F_OK) == 0);
-        errno = errno_old;
-
-        if (!exists) {
-          return NO;
-        }
-      }
-
-      if ([self _rulesetDeniesPath:path]) {
-        NSLog(@"[Shadow] isPathRestricted: restricted path: %@", path);
-        return YES;
-      }
-
-      return NO;
-    }
+    existenceGated =
+        !([path hasPrefix:@"/var"] || [path hasPrefix:@"/private/preboot"]);
   }
 
-  if ([path hasPrefix:@"/usr/lib"]) {
-    if (!isWrite) {
-      int errno_old = errno;
-      NSString *check_path = path;
+  if (existenceGated && !isWrite) {
+    NSString *check_path = path;
 
-      if (_context.rootless) {
-        // Active jbroot, not a hardcoded /var/jb (wrong on roothide).
-        check_path = [shdw_jbroot_prefix() stringByAppendingString:path];
-      }
+    if (_context.rootless) {
+      // Not a literal "/var/jb": that is only the legacy-rootless
+      // (Dopamine/palera1n) bootstrap. On roothide the jbroot is a
+      // random-named dir under /private/preboot with no /var/jb at
+      // all, so a hardcoded prefix would probe a nonexistent path and
+      // wrongly report "not restricted". shdw_jbroot_prefix() resolves
+      // the active jbroot for whatever jailbreak is installed.
+      check_path = [shdw_jbroot_prefix() stringByAppendingString:path];
+    }
 
-      if (access([check_path fileSystemRepresentation], F_OK) != 0) {
-        errno = errno_old;
-        return NO;
-      }
+    int errno_old = errno;
+    BOOL exists = (access([check_path fileSystemRepresentation], F_OK) == 0);
+    errno = errno_old;
+
+    if (!exists) {
+      return NO;
     }
   }
 

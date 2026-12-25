@@ -26,8 +26,7 @@ __attribute__((visibility("hidden")))
 // the 1s change gate, reloads and the generation counter, and serves one
 // immutable snapshot for path, scheme and bundle-ID queries. Last-known-good
 // at snapshot level: a reload that yields no rulesets while a previous
-// non-empty snapshot exists keeps the previous snapshot. Replaces the
-// Framework-internal.
+// non-empty snapshot exists keeps the previous snapshot.
 __attribute__((visibility("hidden")))
 @interface ShadowRulesetStore : NSObject
 

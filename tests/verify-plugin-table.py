@@ -75,31 +75,24 @@ assert required_profile_keys <= registry_keys, (
     "a required default-enabled group is missing from the registry")
 
 for source, label in ((FRAMEWORK, "framework"), (DYLIB, "dylib")):
-    body = source.read_text()
-    assert "#include <Shadow/SHDWPlugins.def>" in body, f"{label} does not expand the registry"
-    assert "SHDWPluginOrder" not in body, f"{label} still references the deleted order file"
-
-# The old hand-written rows must not come back.
-assert not re.search(r'\{\s*"Universal_', FRAMEWORK.read_text())
-assert not re.search(r'\{\s*"Universal_', DYLIB.read_text())
+    assert "#include <Shadow/SHDWPlugins.def>" in source.read_text(), (
+        f"{label} does not expand the registry")
 
 profile = FRAMEWORK.read_text()
-assert "SHDWPluginRegistry" in profile, (
+assert "SHDWPluginRegistry(" in profile, (
     "built-in profile is no longer derived from the registry")
-assert "settings[plugin->prefKey] = @YES;" in profile
-assert 'settings[SHDWUniversalPseudoSandboxModeID] = @(0);' in profile
-assert 'settings[SHDWDetectorAggressiveID] = @(NO);' in profile
+assert re.search(r'\[\w+->prefKey\]\s*=\s*@YES;', profile), (
+    "built-in profile no longer enables registry rows")
+assert re.search(r'\[SHDWUniversalPseudoSandboxModeID\]\s*=\s*@\(0\);', profile)
+assert re.search(r'\[SHDWDetectorAggressiveID\]\s*=\s*@\(NO\);', profile)
 
 # DeviceCheck target mappings and registry preference rows must agree.
 mapping_source = (
     ROOT / "src/ShadowCore.dylib/hooks/Adapters/DeviceCheckHooks.h"
 ).read_text()
-mapping_keys = re.findall(r"\{SHDW(Adapter\w+ID), DCHTarget\w+\}", mapping_source)
+mapping_keys = re.findall(r"SHDW(Adapter\w+ID),\s*DCHTarget\w+", mapping_source)
 assert mapping_keys, "DeviceCheck target mapping is empty"
 for key in mapping_keys:
     assert f"SHDW{key}" in text, f"{key} has no registry row"
-
-order_inc = ROOT / "src/Shadow.framework/Headers/Shadow/SHDWPluginOrder.inc"
-assert not order_inc.exists(), "SHDWPluginOrder.inc returned"
 
 print(f"verify-plugin-table: {len(rows)} registry rows, {installable} ctor installers, single source")

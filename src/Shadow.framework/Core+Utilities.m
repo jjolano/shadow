@@ -1,8 +1,6 @@
 #import <Shadow/Core+Utilities.h>
 #import <string.h>
 
-#import "../../vendor/apple/dyld_priv.h"
-
 extern char ***_NSGetArgv();
 
 @implementation Shadow (Utilities)

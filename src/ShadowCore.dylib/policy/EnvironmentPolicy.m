@@ -13,10 +13,6 @@
 #import "../HookRuntime.h"
 #import <Shadow/JBPath.h>
 
-#ifndef SHADOW_TEST_HARNESS
-#import "../SHDWHookSession.h"
-#endif
-
 #import <pthread.h>
 #import <stdlib.h>
 #import <string.h>
@@ -155,7 +151,7 @@ static NSString *shdw_env_filtered_path_string(NSString *value, BOOL *changed) {
     // Empty components (e.g. "::" or an empty value) mean CWD on POSIX;
     // macOS Foundation throws on [@"": fileSystemRepresentation].
     if ([part length] == 0 ||
-        !shdw_is_restricted_root_c([part fileSystemRepresentation])) {
+        !shdw_is_restricted_root([part fileSystemRepresentation])) {
       [kept addObject:part];
     }
   }
@@ -202,7 +198,6 @@ char *shdw_env_sanitized_path(const char *value) {
 
   strcpy(shdw_env_path_storage, filtered.UTF8String);
 
-  // Remember the raw input for the next call.
   size_t input_len = strlen(value) + 1;
 
   if (input_len > shdw_env_path_cache_capacity) {
@@ -352,53 +347,12 @@ void shdw_env_capture_real_environ(char ***realCell) {
 // published filtered array so a raw-environ reader stays coherent. (Only the
 // calling thread's PATH cache entry is cleared; other threads' entries fail
 // the input comparison on their next call.)
-static void shdw_env_path_cache_invalidate(void) {
+void shdw_env_path_cache_invalidate(void) {
   free(shdw_env_path_cache_input);
   shdw_env_path_cache_input = NULL;
   shdw_env_path_cache_capacity = 0;
 }
 
-static int (*original_setenv)(const char *name, const char *value,
-                              int overwrite);
-static int replaced_setenv(const char *name, const char *value, int overwrite) {
-  shdw_env_path_cache_invalidate();
-  int result = original_setenv(name, value, overwrite);
-  shdw_env_publish_filtered();
-  return result;
-}
-
-static int (*original_unsetenv)(const char *name);
-static int replaced_unsetenv(const char *name) {
-  shdw_env_path_cache_invalidate();
-  int result = original_unsetenv(name);
-  shdw_env_publish_filtered();
-  return result;
-}
-
-static int (*original_putenv)(char *string);
-static int replaced_putenv(char *string) {
-  shdw_env_path_cache_invalidate();
-  int result = original_putenv(string);
-  shdw_env_publish_filtered();
-  return result;
-}
-
-// Installed with the envvar group (dylib.x, next to shadowhook_libc_envvar):
-// keeps the PATH sanitization cache coherent with the live environment and the
-// raw-`environ` filtered copy coherent with setenv/putenv mutations. The
-// `environ` data-symbol rebind itself is driven from the syscall installer
-// (next to _NSGetEnviron), where the rebind lane lives.
-void shdw_universal_envpolicy(SHDWHookSession *hooks) {
-  [hooks hookFunction:setenv
-      withReplacement:replaced_setenv
-            outOldPtr:(void **)&original_setenv];
-  [hooks hookFunction:unsetenv
-      withReplacement:replaced_unsetenv
-            outOldPtr:(void **)&original_unsetenv];
-  [hooks hookFunction:putenv
-      withReplacement:replaced_putenv
-            outOldPtr:(void **)&original_putenv];
-}
 #endif
 
 // Sanitizes a "PATH=..." entry: jailbreak components dropped, other
@@ -456,7 +410,6 @@ NSDictionary *shdw_env_sanitized_dictionary(NSDictionary *result) {
     }
   }
 
-  // PATH: drop jailbreak components, preserving everything else.
   NSString *pathValue = filtered_result[@"PATH"];
 
   if (pathValue && pathValue.length > 0) {
@@ -471,7 +424,25 @@ NSDictionary *shdw_env_sanitized_dictionary(NSDictionary *result) {
   return filtered_result;
 }
 
+// Shared injection-flag vocabulary for the NSProcessInfo.arguments and
+// KERN_PROCARGS2 views; both compress the same flag+value pairs.
+static BOOL shdw_env_argv_is_injection_flag(const char *arg) {
+  static const char *const flags[] = {"-dylib",  "-insert", "-load",
+                                      "-bundle", "-init",   NULL};
+  if (!arg)
+    return NO;
+  for (const char *const *f = flags; *f; f++) {
+    if (strcmp(arg, *f) == 0)
+      return YES;
+  }
+  return NO;
+}
+
 NSArray<NSString *> *shdw_env_sanitized_argv(NSArray<NSString *> *result) {
+  if (!result || result.count == 0) {
+    return result;
+  }
+
   NSMutableArray<NSString *> *filtered_result =
       [NSMutableArray arrayWithCapacity:result.count];
 
@@ -482,10 +453,7 @@ NSArray<NSString *> *shdw_env_sanitized_argv(NSArray<NSString *> *result) {
   for (NSUInteger i = 1; i < result.count; i++) {
     NSString *arg = result[i];
 
-    if ([arg isEqualToString:@"-dylib"] || [arg isEqualToString:@"-insert"] ||
-        [arg isEqualToString:@"-load"] || [arg isEqualToString:@"-bundle"] ||
-        [arg isEqualToString:@"-init"]) {
-      // Injection flag: drop the flag and its following path value.
+    if (shdw_env_argv_is_injection_flag(arg.UTF8String)) {
       if (i + 1 < result.count) {
         i++;
       }
@@ -669,14 +637,12 @@ void shdw_procargs2_filter(void *oldp, size_t *oldlenp) {
 
       cur = a + a_len + 1;
 
-      if ([_shadow isCPathRestricted:a]) {
+      if (a[0] == '/' && [_shadow isCPathRestricted:a]) {
         seen++;
-        continue; // restricted path argument: drop
+        continue;
       }
 
-      if (strcmp(a, "-dylib") == 0 || strcmp(a, "-insert") == 0 ||
-          strcmp(a, "-load") == 0 || strcmp(a, "-bundle") == 0 ||
-          strcmp(a, "-init") == 0) {
+      if (shdw_env_argv_is_injection_flag(a)) {
         if (seen + 1 < argc) {
           char *value = cur;
           size_t value_len = strnlen(value, (size_t)(end - value));
@@ -703,7 +669,6 @@ void shdw_procargs2_filter(void *oldp, size_t *oldlenp) {
       return;
     }
 
-    // ---- compact argv (write cursor trails the read cursor) ----
     char *w = argv_start;
     char *r = argv_start;
     int new_argc = 0;

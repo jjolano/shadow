@@ -23,6 +23,8 @@ static SHDWHookCoordinator *gSHDWActivationCoordinator = nil;
 // exact-path predicate the hook layer uses; a second local path list would
 // make the probe capable of validating a different contract.
 extern BOOL shdw_is_shadow_runtime_image(const char *path);
+extern BOOL shdw_image_span(const struct mach_header *mh, intptr_t slide,
+                            uintptr_t *outBase, uintptr_t *outEnd);
 
 static NSString *shdw_identity_pointer_string(const void *pointer) {
   return [NSString
@@ -46,32 +48,13 @@ shdw_identity_image_for_address(const void *address) {
         continue;
       }
 
-      intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-      const struct load_command *command =
-          (const void *)((const struct mach_header_64 *)header + 1);
+      uintptr_t spanBase = 0;
+      uintptr_t spanEnd = 0;
 
-      for (uint32_t j = 0; j < header->ncmds; j++) {
-        if (command->cmdsize < sizeof(*command)) {
-          break;
-        }
-
-        if (command->cmd == LC_SEGMENT_64 &&
-            command->cmdsize >= sizeof(struct segment_command_64)) {
-          const struct segment_command_64 *segment = (const void *)command;
-          uintptr_t segmentBase = (uintptr_t)segment->vmaddr + (uintptr_t)slide;
-          uintptr_t segmentEnd = segmentBase + (uintptr_t)segment->vmsize;
-
-          if (segmentBase < base) {
-            base = segmentBase;
-          }
-
-          if (segmentEnd > end) {
-            end = segmentEnd;
-          }
-        }
-
-        command = (const struct load_command *)((const char *)command +
-                                                command->cmdsize);
+      if (shdw_image_span(header, _dyld_get_image_vmaddr_slide(i), &spanBase,
+                          &spanEnd)) {
+        base = spanBase;
+        end = spanEnd;
       }
 
       break;
@@ -116,7 +99,7 @@ shdw_identity_image_for_address(const void *address) {
 }
 @property(nonatomic, readwrite) SHDWBackendSet *backends;
 @property(nonatomic, readwrite, copy) NSDictionary<NSString *, id> *prefs;
-@property(nonatomic, readwrite) dispatch_queue_t lifecycleQueue; // serial
+@property(nonatomic, readwrite) dispatch_queue_t lifecycleQueue;
 + (NSDictionary<NSString *, id> *)shdw_activationSnapshot;
 + (NSDictionary<NSString *, id> *)
     shdw_identitySnapshotForBundleID:(NSString *)bundleID
@@ -200,6 +183,8 @@ shdw_identity_image_for_address(const void *address) {
     break;
   case SHDWEventSDKFallback:
     _postSDKFallbackInventory = inventory;
+    break;
+  default:
     break;
   }
 }

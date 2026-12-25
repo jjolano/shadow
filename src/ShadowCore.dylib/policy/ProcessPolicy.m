@@ -6,16 +6,23 @@
 
 #import "ProcessPolicy.h"
 
-#import "../hooks/hooks.h"
+#import "../HookRuntime.h"
 
 #import <ctype.h>
 #import <pthread.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sys/event.h>
 #import <sys/sysctl.h>
 #import <time.h>
 #import <unistd.h>
+
+static shdw_sysctl_proc_fn shdw_policy_original_sysctl;
+
+void shdw_process_policy_set_sysctl(shdw_sysctl_proc_fn sysctl) {
+  shdw_policy_original_sysctl = sysctl;
+}
 
 // libproc.h isn't shipped in the theos SDK; declare the symbols we need
 // (all stable libSystem exports).
@@ -72,6 +79,23 @@ static BOOL shdw_path_has_restricted_token(NSString *lower) {
   return NO;
 }
 
+// Shared executable-path classification for the sysctl and libproc channels.
+// Sets *out_available to whether proc_pidpath answered at all (callers that
+// have a kinfo fallback need to distinguish EPERM from a benign path).
+static BOOL shdw_classify_pid_path(pid_t pid, BOOL *out_available) {
+  char path[PATH_MAX];
+  BOOL available = proc_pidpath(pid, path, sizeof(path)) > 0;
+  if (out_available)
+    *out_available = available;
+  if (!available)
+    return NO;
+
+  NSString *lower = [@(path) lowercaseString];
+  if (shdw_path_has_restricted_token(lower))
+    return YES;
+  return [_shadow isCPathRestricted:path];
+}
+
 // --- kinfo_proc classification cache (pid + process start time) -----------
 
 // One TTL for both classification caches below: a stale verdict window the
@@ -115,19 +139,10 @@ BOOL shdw_proc_is_restricted(const struct kinfo_proc *p) {
 
   pthread_mutex_unlock(&shdw_proc_cache_lock);
 
-  char path[PATH_MAX];
-  BOOL restricted = NO;
   // p_comm is authoritative even when proc_pidpath EPERMs on a root daemon.
-  if (shdw_comm_is_restricted(p->kp_proc.p_comm)) {
-    restricted = YES;
-  } else if (proc_pidpath(pid, path, sizeof(path)) > 0) {
-    NSString *lower = [@(path) lowercaseString];
-    if (shdw_path_has_restricted_token(lower)) {
-      restricted = YES;
-    } else {
-      restricted = [_shadow isCPathRestricted:path];
-    }
-  }
+  BOOL restricted = shdw_comm_is_restricted(p->kp_proc.p_comm)
+                        ? YES
+                        : shdw_classify_pid_path(pid, NULL);
 
   pthread_mutex_lock(&shdw_proc_cache_lock);
 
@@ -149,16 +164,7 @@ BOOL shdw_pid_restricted_uncached(pid_t pid) {
     return NO;
   }
 
-  char path[PATH_MAX];
-
-  if (proc_pidpath(pid, path, sizeof(path)) <= 0) {
-    return NO; // unclassifiable: keep (same fail-open rule as the caches)
-  }
-
-  NSString *lower = [@(path) lowercaseString];
-  if (shdw_path_has_restricted_token(lower))
-    return YES;
-  return [_shadow isCPathRestricted:path];
+  return shdw_classify_pid_path(pid, NULL);
 }
 
 // --- libproc pid classification cache (pid only) ---------------------------
@@ -210,18 +216,10 @@ BOOL shdw_pid_is_restricted(pid_t pid) {
 
   pthread_mutex_unlock(&shdw_pid_cache_lock);
 
-  char path[PATH_MAX];
-  BOOL restricted = NO;
+  BOOL available = NO;
+  BOOL restricted = shdw_classify_pid_path(pid, &available);
 
-  if (proc_pidpath(pid, path, sizeof(path)) > 0) {
-    NSString *lower = [@(path) lowercaseString];
-    if (shdw_path_has_restricted_token(lower)) {
-      restricted = YES;
-    } else {
-      restricted = [_shadow isCPathRestricted:path];
-    }
-
-  } else if (original_sysctl) {
+  if (!available && shdw_policy_original_sysctl) {
     // Sandbox EPERM on a root daemon leaves no path to judge: fetch the
     // kinfo record through the ORIGINAL sysctl (bypasses the hook, so no
     // re-entry) and classify with the SAME kinfo predicate the sysctl
@@ -231,8 +229,8 @@ BOOL shdw_pid_is_restricted(pid_t pid) {
     struct kinfo_proc kp;
     size_t len = sizeof(kp);
     memset(&kp, 0, sizeof(kp));
-    if (original_sysctl(mib, 4, &kp, &len, NULL, 0) == 0 && len >= sizeof(kp) &&
-        kp.kp_proc.p_pid == pid) {
+    if (shdw_policy_original_sysctl(mib, 4, &kp, &len, NULL, 0) == 0 &&
+        len >= sizeof(kp) && kp.kp_proc.p_pid == pid) {
       restricted = shdw_proc_is_restricted(&kp);
     }
   }
@@ -255,7 +253,7 @@ int shdw_proc_pids_filtered(pid_t *pids, int count) {
 
   for (int i = 0; i < count; i++) {
     if (shdw_pid_is_restricted(pids[i])) {
-      continue; // jailbreak daemon: removed from the list
+      continue;
     }
 
     if (out != i) {
@@ -276,6 +274,11 @@ BOOL shdw_proc_list_in_progress(void) {
   return shdw_proc_list_in_progress_flag;
 }
 
+static void shdw_proc_list_reentrant_cleanup(BOOL *active) {
+  if (*active)
+    shdw_proc_list_in_progress_flag = NO;
+}
+
 int shdw_proc_list_filtered(shdw_sysctl_proc_fn orig, int *mib, u_int miblen,
                             void *oldp, size_t *oldlenp, BOOL reentrant) {
   // Caller-owned MIB: snapshot it once so every original call (size probe,
@@ -288,7 +291,9 @@ int shdw_proc_list_filtered(shdw_sysctl_proc_fn orig, int *mib, u_int miblen,
 
   memcpy(snapshot, mib, (size_t)n * sizeof(int));
 
-  if (reentrant) {
+  BOOL reentrant_scope
+      __attribute__((cleanup(shdw_proc_list_reentrant_cleanup))) = reentrant;
+  if (reentrant_scope) {
     shdw_proc_list_in_progress_flag = YES;
   }
 
@@ -298,9 +303,6 @@ int shdw_proc_list_filtered(shdw_sysctl_proc_fn orig, int *mib, u_int miblen,
   // itself a filtered-list fingerprint. One direct call, no full fetch.
   if (oldp == NULL) {
     int ret = orig(snapshot, n, NULL, oldlenp, NULL, 0);
-    if (reentrant) {
-      shdw_proc_list_in_progress_flag = NO;
-    }
     return ret;
   }
 
@@ -308,9 +310,6 @@ int shdw_proc_list_filtered(shdw_sysctl_proc_fn orig, int *mib, u_int miblen,
   int ret = orig(snapshot, n, NULL, &capacity, NULL, 0);
 
   if (ret != 0) {
-    if (reentrant) {
-      shdw_proc_list_in_progress_flag = NO;
-    }
     return ret; // kernel owns the error and *oldlenp
   }
 
@@ -321,9 +320,6 @@ int shdw_proc_list_filtered(shdw_sysctl_proc_fn orig, int *mib, u_int miblen,
 
   if (!procs) {
     errno = ENOMEM;
-    if (reentrant) {
-      shdw_proc_list_in_progress_flag = NO;
-    }
     return -1;
   }
 
@@ -340,9 +336,6 @@ int shdw_proc_list_filtered(shdw_sysctl_proc_fn orig, int *mib, u_int miblen,
     ret = orig(snapshot, n, NULL, &capacity, NULL, 0);
 
     if (ret != 0) {
-      if (reentrant) {
-        shdw_proc_list_in_progress_flag = NO;
-      }
       return ret; // kernel owns the error and *oldlenp
     }
 
@@ -351,9 +344,6 @@ int shdw_proc_list_filtered(shdw_sysctl_proc_fn orig, int *mib, u_int miblen,
 
     if (!procs) {
       errno = ENOMEM;
-      if (reentrant) {
-        shdw_proc_list_in_progress_flag = NO;
-      }
       return -1;
     }
 
@@ -363,9 +353,6 @@ int shdw_proc_list_filtered(shdw_sysctl_proc_fn orig, int *mib, u_int miblen,
 
   if (ret != 0) {
     free(procs);
-    if (reentrant) {
-      shdw_proc_list_in_progress_flag = NO;
-    }
     return ret;
   }
 
@@ -381,7 +368,7 @@ int shdw_proc_list_filtered(shdw_sysctl_proc_fn orig, int *mib, u_int miblen,
       // same (see the per-pid hooks).
       shdw_proc_sanitize_self_record(p);
     } else if (shdw_proc_is_restricted(p)) {
-      continue; // jailbreak daemon: removed from the list
+      continue;
     }
 
     if (out != i) {
@@ -413,17 +400,41 @@ int shdw_proc_list_filtered(shdw_sysctl_proc_fn orig, int *mib, u_int miblen,
     // copied, then ENOMEM with *oldlenp = 0.
     *oldlenp = 0;
     errno = ENOMEM;
-    if (reentrant) {
-      shdw_proc_list_in_progress_flag = NO;
-    }
     return -1;
   }
 
   *oldlenp = needed;
-  if (reentrant) {
-    shdw_proc_list_in_progress_flag = NO;
-  }
   return 0;
+}
+
+BOOL shdw_kevent_proc_restricted(const struct kevent *changelist, int count,
+                                 pid_t self) {
+  for (int i = 0; i < count; i++) {
+    if (changelist[i].filter == EVFILT_PROC) {
+      pid_t pid = (pid_t)changelist[i].ident;
+
+      if (pid > 0 && pid != self && shdw_pid_is_restricted(pid)) {
+        return YES;
+      }
+    }
+  }
+
+  return NO;
+}
+
+BOOL shdw_kevent64_proc_restricted(const struct kevent64_s *changelist,
+                                   int count, pid_t self) {
+  for (int i = 0; i < count; i++) {
+    if (changelist[i].filter == EVFILT_PROC) {
+      pid_t pid = (pid_t)changelist[i].ident;
+
+      if (pid > 0 && pid != self && shdw_pid_is_restricted(pid)) {
+        return YES;
+      }
+    }
+  }
+
+  return NO;
 }
 
 // --- self-record sanitization ----------------------------------------------
@@ -457,9 +468,16 @@ shdw_proc_mib_kind_t shdw_proc_mib_kind(const int *name, u_int namelen) {
   // the real MIB once via sysctlnametomib and classify by value. Failure
   // to resolve classifies NONE (fail-open: pass-through untouched).
   if (!shdw_bootargs_mib_resolved) {
-    size_t miblen = sizeof(shdw_bootargs_mib) / sizeof(shdw_bootargs_mib[0]);
-    shdw_bootargs_mib_resolved = YES; // resolve once; benign race (idempotent)
-    sysctlnametomib("kern.bootargs", shdw_bootargs_mib, &miblen);
+    int resolved[2] = {0, 0};
+    size_t miblen = sizeof(resolved) / sizeof(resolved[0]);
+    if (sysctlnametomib("kern.bootargs", resolved, &miblen) == 0 &&
+        miblen == 2) {
+      shdw_bootargs_mib[0] = resolved[0];
+      shdw_bootargs_mib[1] = resolved[1];
+    }
+    // One-shot: the kernel name table is static, so a failed lookup is
+    // permanent and must not add sysctl work to every later CTL_KERN query.
+    shdw_bootargs_mib_resolved = YES;
   }
 
   if (shdw_bootargs_mib[0] != 0 && namelen == 2 &&

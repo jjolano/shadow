@@ -64,6 +64,16 @@ static inline BOOL SHDWIsVerificationBundleID(NSString *bundleID) {
          SHDWIsDetectorTestBundleID(bundleID);
 }
 
+// Shadow-owned image basenames matched by the protected-image policy in both
+// the framework and the asset/thread hooks.
+static inline NSArray<NSString *> *SHDWProtectedImageNameList(void) {
+  return @[
+    @"shadow.dylib", @"shadowcore", @"shadow.framework", @"libsandy.dylib",
+    @"hookkit.framework", @"substrate", @"libsubstrate", @"substitute",
+    @"libsubstitute", @"ellekit", @"libellekit", @"libroot", @"libroothide"
+  ];
+}
+
 #define SHDWAppEnabledID @"App_Enabled"
 // Read-only migration keys. New settings write only App_Enabled.
 #define SHDWGlobalEnabledID @"Global_Enabled"

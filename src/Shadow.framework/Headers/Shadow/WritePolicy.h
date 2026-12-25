@@ -7,9 +7,13 @@
 
 // Path-scope helper shared by the restriction engine and the C hook wrappers.
 static inline BOOL SHDWPathIsWithin(NSString *path, NSString *root) {
-  return path.length && root.length &&
-         ([path isEqualToString:root] ||
-          [path hasPrefix:[root stringByAppendingString:@"/"]]);
+  NSUInteger rootLength = root.length;
+  if (!path.length || !rootLength)
+    return NO;
+  if ([path isEqualToString:root])
+    return YES;
+  return [path hasPrefix:root] && path.length > rootLength &&
+         [path characterAtIndex:rootLength] == '/';
 }
 
 // Once a detector is established, external writes reproduce a stock app

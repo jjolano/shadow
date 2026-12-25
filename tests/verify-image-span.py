@@ -24,35 +24,13 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, anchor_pattern, brace_body
 
 ROOT = Path(__file__).resolve().parents[1]
 SVC = ROOT / "src/ShadowCore.dylib/hooks/Universal/svc_patch.x"
 DYLD = ROOT / "src/ShadowCore.dylib/hooks/Universal/dyld.x"
-
-
-def anchor_pattern(needle):
-    """Regex for `needle`, tolerant of reformat spacing (see verify-svc-self-image)."""
-    return r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-
-
-def anchor(text, needle, start=0):
-    match = re.search(anchor_pattern(needle), text[start:])
-    if match is None:
-        raise ValueError(f"anchor not found: {needle!r}")
-    return start + match.start()
-
-
-def body(source, signature):
-    """Brace-matched body (signature included) of one function."""
-    head = anchor(source, signature)
-    start = anchor(source, "{", head)
-    depth, end = 1, start + 1
-    while depth:
-        depth += (source[end] == "{") - (source[end] == "}")
-        end += 1
-    return source[head:end]
 
 
 def define(source, name):
@@ -66,10 +44,10 @@ def define(source, name):
 svc_src = SVC.read_text()
 dyld_src = DYLD.read_text()
 
-stub_fn = body(svc_src, "static BOOL shdw_svc_site_needs_stub(")
-span_fn = body(dyld_src, "static BOOL shdw_image_span_ex(")
-rebuild_fn = body(dyld_src, "static void shdw_restricted_ranges_full_rebuild(")
-note_add_fn = body(dyld_src, "void shdw_restricted_ranges_note_add(")
+stub_fn = brace_body(svc_src, "static BOOL shdw_svc_site_needs_stub(")
+span_fn = brace_body(dyld_src, "static BOOL shdw_image_span_ex(")
+rebuild_fn = brace_body(dyld_src, "static void shdw_restricted_ranges_full_rebuild(")
+note_add_fn = brace_body(dyld_src, "void shdw_restricted_ranges_note_add(")
 
 
 def check_source_pins():

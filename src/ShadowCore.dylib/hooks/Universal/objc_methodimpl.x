@@ -2,6 +2,17 @@
 
 IMP (*original_method_getImplementation)(Method m);
 
+// Logos %hook bodies install through HookKit directly, so the session's
+// original-IMP registry never sees them. The files that hook these selectors
+// capture the original themselves.
+IMP shdw_captured_original_for_selector(SEL sel) {
+    if(!sel) return NULL;
+    if(sel == sel_registerName("canOpenURL:")) return (IMP)SHDWCanOpenURLOriginal();
+    if(sel == sel_registerName("fileExistsAtPath:")) return (IMP)shdw_universal_file_exists_original();
+    if(sel == sel_registerName("isReadableFileAtPath:")) return (IMP)shdw_universal_readable_file_original();
+    return NULL;
+}
+
 static IMP replaced_method_getImplementation_detector(Method method) {
     IMP current = original_method_getImplementation(method);
     if(!isCallerExternal()) return current;
@@ -9,21 +20,8 @@ static IMP replaced_method_getImplementation_detector(Method method) {
     IMP original = SHDWOriginalImplementationForMethod(method);
     if (original) return original;
 
-    // HookKit %hook for UIApplication.canOpenURL and NSFileManager.fileExists
-    // are not in SHDW table (hookkit stores original in its own slot). Use
-    // the captured originals from AppEnvironment.x for those specific selectors.
-    SEL sel = method ? method_getName(method) : NULL;
-    if (sel) {
-        if (sel == sel_registerName("canOpenURL:")) {
-            void *hookOrig = SHDWCanOpenURLOriginal();
-            if (hookOrig) return (IMP)hookOrig;
-        }
-        if (sel == sel_registerName("fileExistsAtPath:")) {
-            void *hookOrig = shdw_universal_file_exists_original();
-            if (hookOrig) return (IMP)hookOrig;
-        }
-    }
-    return current;
+    original = shdw_captured_original_for_selector(method ? method_getName(method) : NULL);
+    return original ?: current;
 }
 
 // Promoted to Always for swizzling stealth: every external caller sees the

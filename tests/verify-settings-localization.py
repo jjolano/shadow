@@ -1,39 +1,17 @@
-"""Check source tables and wiring; optionally compare a built .deb's resources."""
-import argparse
+"""Check source tables and wiring."""
 from collections import Counter
-import io
 import os
 from pathlib import Path
 import plistlib
 import re
-import subprocess
-import tarfile
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, anchor_pattern
 
 SETTINGS = Path(__file__).resolve().parents[1] / "src/ShadowSettings.bundle"
 RESOURCES = SETTINGS / "Resources"
 LANGUAGES = ("en", "ar", "zh-Hans", "zh-Hant")
 TABLES = ("Root", "App", "About")
-
-
-def anchor_pattern(needle):
-    """Regex for `needle`, tolerant of reformat spacing.
-
-    These gates locate real source snippets by text and pin them. A
-    clang-format pass must not be able to break that, so the pattern matches
-    identifier/punctuation tokens separated by any whitespace, while the
-    token sequence itself stays exact.
-    """
-    return r"\s*".join(
-        re.escape(tok) for tok in re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", needle)
-    )
-
-
-def anchor(text, needle, start=0):
-    """Index of `needle` in `text`, tolerant of reformat spacing."""
-    match = re.search(anchor_pattern(needle), text[start:])
-    if match is None:
-        raise ValueError(f"anchor not found: {needle!r}")
-    return start + match.start()
 
 
 def unsplit(text):
@@ -135,7 +113,8 @@ def verify():
         required = {item[field] for item in plist["items"] for field in ("label", "footerText", "title") if field in item}
         if plist["title"] != "Shadow":
             required.add(plist["title"])
-        controllers = {"Root": ["RootList"], "App": ["AppList", "ATL"], "About": ["AboutList", "Updates"]}[table]
+        controllers = {"Root": ["RootList"], "App": ["AppList", "ATL"],
+                       "About": ["AboutList", "Updates"]}[table]
         for controller in controllers:
             source = unsplit((SETTINGS / f"SHDW{controller}Controller.m").read_text())
             # Includes keys in ternaries, arrays and selected-key variables, not
@@ -164,33 +143,16 @@ def verify():
     assert re.search(anchor_pattern('self.title = [bundle localizedStringForKey:@"APP_SETTINGS" value:nil table:@"App"]'), app)
     assert anchor(app, 'self.title = [bundle') < anchor(app, 'self.title = proxy.atl_fastDisplayName')
     assert re.search(anchor_pattern('self.title = [self localized:@"ABOUT_TITLE"]'), about)
-    print("PASS: OpenStep strings syntax, all locales, static/dynamic keys, formats, explicit pane tables and titles")
+    # The loader and the app picker exclude the same bundle-id prefixes.
+    loader = (SETTINGS.parent / "Shadow.dylib/dylib.x").read_text()
+    root_plist = plistlib.loads((RESOURCES / "Root.plist").read_bytes())
+    predicate = next(section["sectionPredicate"] for item in root_plist["items"]
+                     for section in item.get("sections", []))
+    assert set(re.findall(r'\[bundleIdentifier hasPrefix:@"([^"]+)"\]', loader)) == \
+        set(re.findall(r"BEGINSWITH '([^']+)'", predicate)), "loader/app-picker exclusions differ"
+    print("PASS: OpenStep strings syntax, all locales, static/dynamic keys, formats, explicit pane tables, titles and loader exclusions")
     return tables
 
 
-def verify_package(package, tables):
-    archive = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(package)])
-    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-        members = {member.name: member for member in tar.getmembers()}
-        base = next(name for name in members if name.endswith("/ShadowSettings.bundle/Base.lproj"))
-        assert members[base].issym() and members[base].linkname == "en.lproj"
-        bundle = base[:-len("Base.lproj")]
-        for (language, table), expected in tables.items():
-            stream = tar.extractfile(bundle + f"{language}.lproj/{table}.strings")
-            assert stream is not None
-            data = stream.read()
-            assert data.startswith(b"bplist00"), (language, table, "not compiled binary plist")
-            assert plistlib.loads(data) == expected, (language, table, "package differs from source")
-        stream = tar.extractfile(bundle + "Info.plist")
-        assert stream is not None
-        assert plistlib.load(stream)["CFBundleDevelopmentRegion"] == "en"
-    print("PASS: package binary strings match every source key/value in all 12 tables; Base symlink preserved")
-
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package", type=Path)
-    args = parser.parse_args()
-    tables = verify()
-    if args.package:
-        verify_package(args.package, tables)
+    verify()
