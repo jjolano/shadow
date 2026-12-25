@@ -17,8 +17,14 @@
 # not "the build is broken". Wire it into the verify pass; treat a failure as a
 # prompt to adapt Shadow to the new HookKit, then refresh the baseline below.
 #
-# Usage: scripts/check-hookkit-abi.sh [LANE]   (LANE default: rootless)
+# Usage: scripts/check-hookkit-abi.sh [--headers-only] [LANE]   (LANE default: rootless)
 set -euo pipefail
+
+# --headers-only: skip the exported-symbol check (needs the framework binary).
+# For CI/hosts that provision only HookKit headers; still validates ABI version,
+# types, constants, and header inlines — the bulk of the drift surface.
+HEADERS_ONLY=0
+if [ "${1:-}" = "--headers-only" ]; then HEADERS_ONLY=1; shift; fi
 
 LANE="${1:-rootless}"
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -31,8 +37,8 @@ FW="$(shadow_hookkit_dir "$ROOT" "$LANE")/HookKit.framework"
 BIN="$FW/HookKit"
 HDR="$FW/Headers"
 [ -d "$HDR" ] || { echo "FAIL: HookKit headers not found at $HDR" >&2; exit 2; }
-if [ ! -f "$BIN" ]; then
-    echo "FAIL: HookKit binary not found at $BIN" >&2
+if [ "$HEADERS_ONLY" = 0 ] && [ ! -f "$BIN" ]; then
+    echo "FAIL: HookKit binary not found at $BIN (use --headers-only to skip the export check)" >&2
     exit 2
 fi
 # Only this lane's own control template may supply the packaged floor.
@@ -147,22 +153,27 @@ EOF
 fi
 
 # 2) Exported functions: each baseline function must be an exported symbol.
-#    Prefer LIEF; fall back to nm if LIEF is unavailable.
-EXPORTS=$(python3 - "$BIN" <<'PY' 2>/dev/null || true
+#    Skipped in --headers-only mode (no binary available). Prefer LIEF; fall
+#    back to nm if LIEF is unavailable.
+if [ "$HEADERS_ONLY" = 1 ]; then
+    echo "  (headers-only: exported-symbol check skipped)"
+else
+    EXPORTS=$(python3 - "$BIN" <<'PY' 2>/dev/null || true
 import lief,sys
 b=lief.parse(sys.argv[1])
 print("\n".join(sorted({s.name.lstrip('_') for s in b.exported_symbols})))
 PY
 )
-if [ -z "$EXPORTS" ] && command -v nm >/dev/null 2>&1; then
-    EXPORTS=$(nm -gU "$BIN" 2>/dev/null | awk '{print $3}' | sed 's/^_//' | sort -u || true)
-fi
-if [ -z "$EXPORTS" ]; then
-    note "could not read exported symbols from $BIN (no LIEF/nm); export check inconclusive"
-else
-    for f in $BASELINE_EXPORTED_FUNCS; do
-        printf '%s\n' "$EXPORTS" | grep -qx "$f" || note "exported function missing from binary: $f"
-    done
+    if [ -z "$EXPORTS" ] && command -v nm >/dev/null 2>&1; then
+        EXPORTS=$(nm -gU "$BIN" 2>/dev/null | awk '{print $3}' | sed 's/^_//' | sort -u || true)
+    fi
+    if [ -z "$EXPORTS" ]; then
+        note "could not read exported symbols from $BIN (no LIEF/nm); export check inconclusive"
+    else
+        for f in $BASELINE_EXPORTED_FUNCS; do
+            printf '%s\n' "$EXPORTS" | grep -qx "$f" || note "exported function missing from binary: $f"
+        done
+    fi
 fi
 
 # 3) Header inlines/macros and types: each must still appear in the headers.
