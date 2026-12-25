@@ -32,6 +32,9 @@ verify-proc-policy:
 verify-svc-self-image:
 	python3 verify-svc-self-image.py
 
+verify-svc-jit:
+	python3 verify-svc-jit.py
+
 verify-accessx-filter:
 	python3 verify-accessx-filter.py
 

@@ -191,3 +191,7 @@ SHADW_RAWSYSCALL(SYS_fstatfs64, FSTATFS, FSTATFS, 0, 0)
 #endif
 SHADW_RAWSYSCALL(SYS_mount, PATHPATH, MOUNT, 0, 0)
 SHADW_RAWSYSCALL(SYS_unmount, PATH, P2I, 0, 0)
+// Raw-svc / syscall(2) publication paths for direct executable mappings and
+// RW->RX transitions. These bypass the typed mprotect/vm_protect/mmap hooks.
+SHADW_RAWSYSCALL(SYS_mprotect, MPROTECT, MPROTECT, 0, 0)
+SHADW_RAWSYSCALL(SYS_mmap, MMAP, MMAP, 0, 0)

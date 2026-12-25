@@ -99,7 +99,12 @@ void SHDWRebindRepairImage(SHDWHookSession* session, const void* imageHeader) {
     // next to a HookKit commit.)
     for(uint32_t pass = 0; pass < 2; pass++) {
         for(uint32_t i = 0; i < count; i++) {
-            BOOL isGuard = strcmp(gSHDWRebindSpecs[i].name, SHDW_IMPORT_GUARD_SYMBOL) == 0;
+            BOOL isGuard =
+                strcmp(gSHDWRebindSpecs[i].name, SHDW_IMPORT_GUARD_SYMBOL) == 0 ||
+                strcmp(gSHDWRebindSpecs[i].name,
+                       SHDW_IMPORT_MACH_GUARD_SYMBOL) == 0 ||
+                strcmp(gSHDWRebindSpecs[i].name,
+                       SHDW_IMPORT_KERNELRPC_GUARD_SYMBOL) == 0;
             if((pass == 0) != isGuard) {
                 continue;
             }

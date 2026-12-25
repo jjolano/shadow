@@ -8,6 +8,7 @@ directory containing `bin/lane.sh`; a full Theos installation is not required.
 | Check | Command |
 | --- | --- |
 | svc path-rewrite (pure C) | `make -C tests verify-path-rewrite` |
+| svc pre-existing JIT snapshot | `make -C tests verify-svc-jit` |
 | fresh fd/DIR path policy (host doubles) | `make -C tests verify-fd-path-freshness` |
 | mount filtering (pure C) | `make -C tests verify-mount-filter` |
 | rebind journal/repair (pure C) | `make -C tests verify-rebind-repair` |

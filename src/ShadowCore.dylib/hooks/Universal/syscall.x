@@ -31,6 +31,88 @@ static BOOL shdw_csops_apply_after_success(unsigned int ops, void* useraddr, siz
 // only when O_CREAT is set).
 static long (*original_syscall)(int number, ...);
 
+#if defined(__arm64__)
+static int (*original_mprotect)(void *, size_t, int);
+static int replaced_mprotect(void *, size_t, int);
+static int (*original___mprotect)(void *, size_t, int);
+static int replaced___mprotect(void *, size_t, int);
+
+extern kern_return_t mach_vm_map(
+    vm_map_t target_task, mach_vm_address_t *address, mach_vm_size_t size,
+    mach_vm_offset_t mask, int flags, mem_entry_name_port_t object,
+    memory_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection,
+    vm_prot_t max_protection, vm_inherit_t inheritance);
+extern kern_return_t _kernelrpc_mach_vm_map_trap(
+    mach_port_name_t target, mach_vm_offset_t *address, mach_vm_size_t size,
+    mach_vm_offset_t mask, int flags, vm_prot_t cur_protection);
+extern kern_return_t _kernelrpc_mach_vm_allocate_trap(
+    mach_port_name_t target, mach_vm_offset_t *address, mach_vm_size_t size,
+    int flags);
+extern kern_return_t _kernelrpc_mach_vm_deallocate_trap(
+    mach_port_name_t target, mach_vm_address_t address, mach_vm_size_t size);
+
+static void *(*original_mmap)(void *, size_t, int, int, int, off_t);
+static void *replaced_mmap(void *, size_t, int, int, int, off_t);
+static void *(*original___mmap)(void *, size_t, int, int, int, off_t);
+static void *replaced___mmap(void *, size_t, int, int, int, off_t);
+static kern_return_t (*original_mach_vm_map)(
+    vm_map_t, mach_vm_address_t *, mach_vm_size_t, mach_vm_offset_t, int,
+    mem_entry_name_port_t, memory_object_offset_t, boolean_t, vm_prot_t,
+    vm_prot_t, vm_inherit_t);
+static kern_return_t replaced_mach_vm_map(
+    vm_map_t, mach_vm_address_t *, mach_vm_size_t, mach_vm_offset_t, int,
+    mem_entry_name_port_t, memory_object_offset_t, boolean_t, vm_prot_t,
+    vm_prot_t, vm_inherit_t);
+static kern_return_t (*original_kernelrpc_mach_vm_map_trap)(
+    mach_port_name_t, mach_vm_offset_t *, mach_vm_size_t, mach_vm_offset_t,
+    int, vm_prot_t);
+static kern_return_t replaced_kernelrpc_mach_vm_map_trap(
+    mach_port_name_t, mach_vm_offset_t *, mach_vm_size_t, mach_vm_offset_t,
+    int, vm_prot_t);
+static kern_return_t (*original_kernelrpc_mach_vm_allocate_trap)(
+    mach_port_name_t, mach_vm_offset_t *, mach_vm_size_t, int);
+static kern_return_t replaced_kernelrpc_mach_vm_allocate_trap(
+    mach_port_name_t, mach_vm_offset_t *, mach_vm_size_t, int);
+static kern_return_t (*original_kernelrpc_mach_vm_deallocate_trap)(
+    mach_port_name_t, mach_vm_address_t, mach_vm_size_t);
+static kern_return_t replaced_kernelrpc_mach_vm_deallocate_trap(
+    mach_port_name_t, mach_vm_address_t, mach_vm_size_t);
+static void (*original_pthread_jit_write_protect_np)(int);
+static void replaced_pthread_jit_write_protect_np(int enabled);
+typedef int (*shdw_jit_write_callback_fn)(void *);
+static int (*original_pthread_jit_write_with_callback_np)(
+    shdw_jit_write_callback_fn, void *);
+static int replaced_pthread_jit_write_with_callback_np(
+    shdw_jit_write_callback_fn, void *);
+#endif
+
+static vm_prot_t shdw_vm_prot_from_posix(int prot) {
+    vm_prot_t protection = 0;
+
+    if(prot & PROT_READ) {
+        protection |= VM_PROT_READ;
+    }
+    if(prot & PROT_WRITE) {
+        protection |= VM_PROT_WRITE;
+    }
+    if(prot & PROT_EXEC) {
+        protection |= VM_PROT_EXECUTE;
+    }
+
+    return protection;
+}
+
+static size_t shdw_jit_page_round_size(size_t size) {
+    size_t page = (size_t)vm_page_size;
+    if(page < 4096) {
+        page = 0x4000;
+    }
+    if(!size || size > SIZE_MAX - (page - 1)) {
+        return 0;
+    }
+    return (size + page - 1) & ~(page - 1);
+}
+
 static int shdw_raw_root_statfs(struct statfs* root) {
     return (int)original_syscall(SYS_statfs64, "/", root);
 }
@@ -222,6 +304,26 @@ SHDW_FWD_4(RENAMEAT, int, const char *, int, const char *)
 SHDW_FWD_4(MOUNT, const char *, const char *, int, const char *)
 
 SHDW_FWD_3(SYMLINKAT, const char *, int, const char *)
+
+static long shdw_fwd_MPROTECT(int number, va_list args) {
+    intptr_t a1 = va_arg(args, intptr_t);
+    intptr_t a2 = va_arg(args, intptr_t);
+    intptr_t a3 = va_arg(args, intptr_t);
+
+    return original_syscall(number, (void *)a1, (size_t)a2, (int)a3);
+}
+
+static long shdw_fwd_MMAP(int number, va_list args) {
+    intptr_t a1 = va_arg(args, intptr_t);
+    intptr_t a2 = va_arg(args, intptr_t);
+    intptr_t a3 = va_arg(args, intptr_t);
+    intptr_t a4 = va_arg(args, intptr_t);
+    intptr_t a5 = va_arg(args, intptr_t);
+    intptr_t a6 = va_arg(args, intptr_t);
+
+    return original_syscall(number, (void *)a1, (size_t)a2, (int)a3,
+                            (int)a4, (int)a5, (off_t)a6);
+}
 
 SHDW_FWD_4(CSOPS, pid_t, unsigned int, void *, size_t)
 
@@ -512,6 +614,15 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
     int* ax_results = NULL;
     uid_t ax_uid = 0;
     int ax_private_results[128] = {0};
+
+    // Raw mmap/mprotect publication args (hoisted; used after the forward).
+    void* mp_addr = NULL;
+    size_t mp_len = 0;
+    vm_prot_t mp_protection = 0;
+    shdw_svc_jit_transition_t mp_transition = SHDW_SVC_JIT_TRANSITION_NONE;
+    size_t mm_len = 0;
+    vm_prot_t mm_protection = 0;
+    int mm_flags = 0;
 
     // Caller classification is read at the HOOK SITE (replaced_syscall /
     // replaced___syscall) and threaded in: this dispatch is a real, non-inlined
@@ -879,6 +990,30 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 gb_flags = bulkflags;
             } break;
 
+            case SHADW_RAW_CAT_MPROTECT: {
+                mp_addr = (void *)va_arg(inspect, intptr_t);
+                mp_len = (size_t)va_arg(inspect, intptr_t);
+                int prot = (int)va_arg(inspect, intptr_t);
+                mp_protection = shdw_vm_prot_from_posix(prot);
+
+                if(prot & PROT_EXEC) {
+                    int saved_errno = errno;
+                    mp_transition = shdw_svc_jit_protect_before(
+                        mp_addr, mp_len, mp_protection);
+                    errno = saved_errno;
+                }
+            } break;
+
+            case SHADW_RAW_CAT_MMAP: {
+                (void)va_arg(inspect, intptr_t);  // address hint
+                mm_len = (size_t)va_arg(inspect, intptr_t);
+                int prot = (int)va_arg(inspect, intptr_t);
+                mm_protection = shdw_vm_prot_from_posix(prot);
+                mm_flags = (int)va_arg(inspect, intptr_t);
+                (void)va_arg(inspect, intptr_t);  // fd
+                (void)va_arg(inspect, intptr_t);  // offset
+            } break;
+
             case SHADW_RAW_CAT_GETFSSTAT:
                 // Raw getfsstat(64) bypasses the libc getfsstat/getmntinfo
                 // mount filter; the returned struct statfs array is compacted
@@ -1223,6 +1358,37 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 }
             } break;
 
+            case SHADW_RAW_CAT_MPROTECT:
+                if(result == 0 &&
+                   mp_transition == SHDW_SVC_JIT_TRANSITION_SCAN_AFTER) {
+                    int saved_errno = errno;
+                    shdw_svc_jit_protect_after(mp_addr, mp_len,
+                                               mp_protection);
+                    errno = saved_errno;
+                }
+                break;
+
+            case SHADW_RAW_CAT_MMAP:
+                if(result > 0) {
+                    size_t span = shdw_jit_page_round_size(mm_len);
+                    if(span) {
+                        int saved_errno = errno;
+#ifdef MAP_JIT
+                        if(mm_flags & MAP_JIT) {
+                            shdw_svc_jit_track_range(
+                                (void *)(uintptr_t)result, span);
+                        }
+#endif
+                        if(mm_protection & VM_PROT_EXECUTE) {
+                            shdw_svc_jit_protect_after(
+                                (void *)(uintptr_t)result, span,
+                                mm_protection);
+                        }
+                        errno = saved_errno;
+                    }
+                }
+                break;
+
             case SHADW_RAW_CAT_ACCESSX:
                 // Raw SYS_access_extended: the kernel answered every entry
                 // and copied the results out. Rewrite ONLY the hidden
@@ -1404,6 +1570,57 @@ void *shdw_sym_policy_lookup_syscall(const char *name) {
         if(shdw___syscall_alias && original_syscall) {
             return (void *)replaced_syscall;
         }
+    }
+#if defined(__arm64__)
+    if(strcmp(name, "mprotect") == 0) {
+        return original_mprotect ? (void *)replaced_mprotect : NULL;
+    }
+    if(strcmp(name, "__mprotect") == 0) {
+        return original___mprotect ? (void *)replaced___mprotect : NULL;
+    }
+    if(strcmp(name, "mmap") == 0) {
+        return original_mmap ? (void *)replaced_mmap : NULL;
+    }
+    if(strcmp(name, "__mmap") == 0) {
+        return original___mmap ? (void *)replaced___mmap : NULL;
+    }
+    if(strcmp(name, "mach_vm_map") == 0) {
+        return original_mach_vm_map ? (void *)replaced_mach_vm_map : NULL;
+    }
+    if(strcmp(name, "_kernelrpc_mach_vm_map_trap") == 0) {
+        return original_kernelrpc_mach_vm_map_trap
+            ? (void *)replaced_kernelrpc_mach_vm_map_trap
+            : NULL;
+    }
+    if(strcmp(name, "_kernelrpc_mach_vm_allocate_trap") == 0) {
+        return original_kernelrpc_mach_vm_allocate_trap
+            ? (void *)replaced_kernelrpc_mach_vm_allocate_trap
+            : NULL;
+    }
+    if(strcmp(name, "_kernelrpc_mach_vm_deallocate_trap") == 0) {
+        return original_kernelrpc_mach_vm_deallocate_trap
+            ? (void *)replaced_kernelrpc_mach_vm_deallocate_trap
+            : NULL;
+    }
+    if(strcmp(name, "pthread_jit_write_protect_np") == 0) {
+        return original_pthread_jit_write_protect_np
+            ? (void *)replaced_pthread_jit_write_protect_np
+            : NULL;
+    }
+    if(strcmp(name, "pthread_jit_write_with_callback_np") == 0) {
+        return original_pthread_jit_write_with_callback_np
+            ? (void *)replaced_pthread_jit_write_with_callback_np
+            : NULL;
+    }
+#endif
+    if(strcmp(name, "vm_protect") == 0) {
+        return shdw_vm_protect_replacement();
+    }
+    if(strcmp(name, "mach_vm_protect") == 0) {
+        return shdw_mach_vm_protect_replacement();
+    }
+    if(strcmp(name, "_kernelrpc_mach_vm_protect_trap") == 0) {
+        return shdw_kernelrpc_mach_vm_protect_trap_replacement();
     }
     return NULL;
 }
@@ -1678,6 +1895,264 @@ static char*** replaced_NSGetEnviron(void) {
     return snapshot ? snapshot : original_NSGetEnviron();
 }
 
+#if defined(__arm64__)
+static _Thread_local unsigned int shdw_jit_mmap_in_progress;
+
+typedef void *(*shdw_mmap_fn)(void *, size_t, int, int, int, off_t);
+
+static void *shdw_mmap_impl(shdw_mmap_fn original, BOOL external,
+                            void *address, size_t size, int prot, int flags,
+                            int fd, off_t offset) {
+    if(!original) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+
+    BOOL nested = shdw_jit_mmap_in_progress != 0;
+    BOOL scan = !nested && external && (prot & PROT_EXEC);
+    shdw_jit_mmap_in_progress++;
+
+    void *result = original(address, size, prot, flags, fd, offset);
+
+    if(!nested && result != MAP_FAILED) {
+        size_t span = shdw_jit_page_round_size(size);
+        if(span) {
+            int saved_errno = errno;
+#ifdef MAP_JIT
+            if(external && (flags & MAP_JIT)) {
+                shdw_svc_jit_track_range(result, span);
+            }
+#endif
+            if(scan) {
+                shdw_svc_jit_protect_after(result, span,
+                                           shdw_vm_prot_from_posix(prot));
+            }
+            errno = saved_errno;
+        }
+    }
+
+    if(shdw_jit_mmap_in_progress) {
+        shdw_jit_mmap_in_progress--;
+    }
+    return result;
+}
+
+static void *replaced_mmap(void *address, size_t size, int prot, int flags,
+                           int fd, off_t offset) {
+    if(shdw_jit_mmap_in_progress) {
+        if(!original_mmap) {
+            errno = EINVAL;
+            return MAP_FAILED;
+        }
+        return original_mmap(address, size, prot, flags, fd, offset);
+    }
+    return shdw_mmap_impl(original_mmap, isCallerExternal(), address, size,
+                          prot, flags, fd, offset);
+}
+
+static void *replaced___mmap(void *address, size_t size, int prot, int flags,
+                             int fd, off_t offset) {
+    if(shdw_jit_mmap_in_progress) {
+        if(!original___mmap) {
+            errno = EINVAL;
+            return MAP_FAILED;
+        }
+        return original___mmap(address, size, prot, flags, fd, offset);
+    }
+    return shdw_mmap_impl(original___mmap, isCallerExternal(), address, size,
+                          prot, flags, fd, offset);
+}
+
+// MAP_JIT pages publish new code through pthread_jit_write_protect_np(1) or
+// pthread_jit_write_with_callback_np; mmap/mprotect do not run again after
+// the writes. Rescan tracked JIT ranges after execution is re-enabled so
+// inline svc sites are patched before the app executes them.
+static void (*original_pthread_jit_write_protect_np)(int);
+
+static void replaced_pthread_jit_write_protect_np(int enabled) {
+    if(!original_pthread_jit_write_protect_np) {
+        return;
+    }
+
+    BOOL external = isCallerExternal();
+    original_pthread_jit_write_protect_np(enabled);
+
+    if(external && enabled) {
+        int saved_errno = errno;
+        shdw_svc_scan_map_jit_pages();
+        errno = saved_errno;
+    }
+}
+
+static int replaced_pthread_jit_write_with_callback_np(
+    shdw_jit_write_callback_fn callback, void *context) {
+    if(!original_pthread_jit_write_with_callback_np) {
+        return callback ? callback(context) : 0;
+    }
+
+    BOOL external = isCallerExternal();
+    int result = original_pthread_jit_write_with_callback_np(callback, context);
+
+    if(external) {
+        int saved_errno = errno;
+        shdw_svc_scan_map_jit_pages();
+        errno = saved_errno;
+    }
+
+    return result;
+}
+
+static kern_return_t replaced_mach_vm_map(
+    vm_map_t target_task, mach_vm_address_t *address, mach_vm_size_t size,
+    mach_vm_offset_t mask, int flags, mem_entry_name_port_t object,
+    memory_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection,
+    vm_prot_t max_protection, vm_inherit_t inheritance) {
+    BOOL nested = shdw_jit_mmap_in_progress != 0;
+    BOOL scan = !nested && isCallerExternal() &&
+                target_task == mach_task_self() &&
+                (cur_protection & VM_PROT_EXECUTE);
+    shdw_jit_mmap_in_progress++;
+    kern_return_t result = original_mach_vm_map(
+        target_task, address, size, mask, flags, object, offset, copy,
+        cur_protection, max_protection, inheritance);
+    if(shdw_jit_mmap_in_progress) {
+        shdw_jit_mmap_in_progress--;
+    }
+
+    if(result == KERN_SUCCESS && scan && address && *address) {
+        size_t span = shdw_jit_page_round_size((size_t)size);
+        if(span) {
+            int saved_errno = errno;
+            shdw_svc_jit_protect_after((void *)(uintptr_t)*address, span,
+                                       cur_protection);
+            errno = saved_errno;
+        }
+    }
+
+    return result;
+}
+
+static kern_return_t replaced_kernelrpc_mach_vm_map_trap(
+    mach_port_name_t target, mach_vm_offset_t *address, mach_vm_size_t size,
+    mach_vm_offset_t mask, int flags, vm_prot_t cur_protection) {
+    BOOL nested = shdw_jit_mmap_in_progress != 0;
+    BOOL scan = !nested && isCallerExternal() &&
+                (task_t)target == mach_task_self() &&
+                (cur_protection & VM_PROT_EXECUTE);
+    shdw_jit_mmap_in_progress++;
+    kern_return_t result = original_kernelrpc_mach_vm_map_trap
+        ? original_kernelrpc_mach_vm_map_trap(target, address, size, mask,
+                                              flags, cur_protection)
+        : KERN_FAILURE;
+    if(shdw_jit_mmap_in_progress) {
+        shdw_jit_mmap_in_progress--;
+    }
+
+    if(result == KERN_SUCCESS && scan && address && *address) {
+        size_t span = shdw_jit_page_round_size((size_t)size);
+        if(span) {
+            int saved_errno = errno;
+            shdw_svc_jit_protect_after((void *)(uintptr_t)*address, span,
+                                       cur_protection);
+            errno = saved_errno;
+        }
+    }
+
+    return result;
+}
+
+static kern_return_t replaced_kernelrpc_mach_vm_allocate_trap(
+    mach_port_name_t target, mach_vm_offset_t *address, mach_vm_size_t size,
+    int flags) {
+    shdw_jit_mmap_in_progress++;
+    kern_return_t result = original_kernelrpc_mach_vm_allocate_trap
+        ? original_kernelrpc_mach_vm_allocate_trap(target, address, size,
+                                                   flags)
+        : KERN_FAILURE;
+    if(shdw_jit_mmap_in_progress) {
+        shdw_jit_mmap_in_progress--;
+    }
+    return result;
+}
+
+static kern_return_t replaced_kernelrpc_mach_vm_deallocate_trap(
+    mach_port_name_t target, mach_vm_address_t address, mach_vm_size_t size) {
+    kern_return_t result = original_kernelrpc_mach_vm_deallocate_trap
+        ? original_kernelrpc_mach_vm_deallocate_trap(target, address, size)
+        : KERN_FAILURE;
+
+    if(result == KERN_SUCCESS &&
+       (task_t)target == mach_task_self() &&
+       address <= UINTPTR_MAX && size <= SIZE_MAX) {
+        shdw_svc_jit_untrack_range((void *)(uintptr_t)address,
+                                   (size_t)size);
+    }
+
+    return result;
+}
+
+typedef int (*shdw_mprotect_fn)(void *, size_t, int);
+
+static int shdw_mprotect_impl(shdw_mprotect_fn original, BOOL external,
+                              void *address, size_t size, int prot) {
+    if(!original) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    shdw_svc_jit_transition_t transition = SHDW_SVC_JIT_TRANSITION_NONE;
+    vm_prot_t protection = 0;
+
+    if(external && (prot & PROT_EXEC)) {
+        protection = shdw_vm_prot_from_posix(prot);
+
+        int saved_errno = errno;
+        transition = shdw_svc_jit_protect_before(address, size, protection);
+        errno = saved_errno;
+    }
+
+    int result = original(address, size, prot);
+
+    if(result == 0 && transition == SHDW_SVC_JIT_TRANSITION_SCAN_AFTER) {
+        int saved_errno = errno;
+        shdw_svc_jit_protect_after(address, size, protection);
+        errno = saved_errno;
+    }
+
+    return result;
+}
+
+static int replaced_mprotect(void *address, size_t size, int prot) {
+    BOOL outer = shdw_svc_jit_dispatch_enter();
+    if(!outer) {
+        int result = original_mprotect
+            ? original_mprotect(address, size, prot)
+            : (errno = EINVAL, -1);
+        shdw_svc_jit_dispatch_leave();
+        return result;
+    }
+    int result = shdw_mprotect_impl(original_mprotect, isCallerExternal(),
+                                    address, size, prot);
+    shdw_svc_jit_dispatch_leave();
+    return result;
+}
+
+static int replaced___mprotect(void *address, size_t size, int prot) {
+    BOOL outer = shdw_svc_jit_dispatch_enter();
+    if(!outer) {
+        int result = original___mprotect
+            ? original___mprotect(address, size, prot)
+            : (errno = EINVAL, -1);
+        shdw_svc_jit_dispatch_leave();
+        return result;
+    }
+    int result = shdw_mprotect_impl(original___mprotect, isCallerExternal(),
+                                    address, size, prot);
+    shdw_svc_jit_dispatch_leave();
+    return result;
+}
+#endif
+
 // syscall/__syscall/csops are hooked on a REBIND-ONLY lane, not `hooks`.
 void shdw_universal_syscall(SHDWHookSession* hooks) {
     void* sym_syscall = shdw_resolve_libsystem("_syscall");
@@ -1744,4 +2219,175 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
     // Raw svc #0x80 interception (svc_patch.x): loaded-image writes are
     // serialized and stop-the-world before app code can execute them.
     shdw_svc_patch_install();
+
+#if defined(__arm64__)
+    // New JIT mappings publish through mprotect/vm_protect/mach_vm_protect.
+    // vm_protect and mach_vm_protect are owned by ImportSlotProtection.x; its
+    // early installer activates the transition call while leaving the
+    // anti-fishhook guard gated on Tier-2.
+    void* sym_mprotect = shdw_resolve_libsystem("_mprotect");
+    if(sym_mprotect) {
+        [hooks hookRebindSymbol:@"mprotect"
+                withReplacement:(void *)replaced_mprotect
+                       outOldPtr:(void **)&original_mprotect];
+        if(!original_mprotect) {
+            original_mprotect = (int (*)(void *, size_t, int))sym_mprotect;
+        }
+    }
+
+    void* sym___mprotect = shdw_resolve_libsystem("___mprotect");
+    if(sym___mprotect) {
+        BOOL entrypointInstalled =
+            [hooks hookFunction:sym___mprotect
+                  withReplacement:(void *)replaced___mprotect
+                         outOldPtr:(void **)&original___mprotect];
+        [hooks hookRebindSymbol:@"__mprotect"
+                withReplacement:(void *)replaced___mprotect
+                       outOldPtr:entrypointInstalled
+                           ? NULL
+                           : (void **)&original___mprotect];
+        if(!entrypointInstalled && !original___mprotect) {
+            original___mprotect =
+                (int (*)(void *, size_t, int))sym___mprotect;
+        }
+    }
+
+    // Direct executable mappings: post-return scan covers bytes already
+    // present at return. MAP_JIT pages are rescanned when
+    // pthread_jit_write_protect_np(1) publishes writes; plain direct RWX
+    // pages written later have no publish event here. Raw
+    // SYS_mmap/SYS_mprotect via syscall(2)/inline svc and the libsystem
+    // __mmap/__mprotect raw stubs are covered. The raw stubs are
+    // entrypoint-hooked for internal direct branches plus import-rebound;
+    // nested libc->raw calls are deduped with a thread-local depth so
+    // scans/transitions run once.
+    void* sym_mmap = shdw_resolve_libsystem("_mmap");
+    if(sym_mmap) {
+        [hooks hookRebindSymbol:@"mmap"
+                withReplacement:(void *)replaced_mmap
+                       outOldPtr:(void **)&original_mmap];
+        if(!original_mmap) {
+            original_mmap =
+                (void *(*)(void *, size_t, int, int, int, off_t))sym_mmap;
+        }
+    }
+
+    void* sym___mmap = shdw_resolve_libsystem("___mmap");
+    if(sym___mmap) {
+        BOOL entrypointInstalled =
+            [hooks hookFunction:sym___mmap
+                  withReplacement:(void *)replaced___mmap
+                         outOldPtr:(void **)&original___mmap];
+        [hooks hookRebindSymbol:@"__mmap"
+                withReplacement:(void *)replaced___mmap
+                       outOldPtr:entrypointInstalled
+                           ? NULL
+                           : (void **)&original___mmap];
+        if(!entrypointInstalled && !original___mmap) {
+            original___mmap =
+                (void *(*)(void *, size_t, int, int, int, off_t))sym___mmap;
+        }
+    }
+
+    void* sym_mach_vm_map = shdw_resolve_libsystem("_mach_vm_map");
+    if(sym_mach_vm_map) {
+        [hooks hookRebindSymbol:@"mach_vm_map"
+                withReplacement:(void *)replaced_mach_vm_map
+                       outOldPtr:(void **)&original_mach_vm_map];
+        if(!original_mach_vm_map) {
+            original_mach_vm_map = (kern_return_t (*)(
+                vm_map_t, mach_vm_address_t *, mach_vm_size_t,
+                mach_vm_offset_t, int, mem_entry_name_port_t,
+                memory_object_offset_t, boolean_t, vm_prot_t, vm_prot_t,
+                vm_inherit_t))sym_mach_vm_map;
+        }
+    }
+
+    void* sym_mach_vm_map_trap =
+        shdw_resolve_libsystem("__kernelrpc_mach_vm_map_trap");
+    if(sym_mach_vm_map_trap) {
+        BOOL entrypointInstalled =
+            [hooks hookFunction:sym_mach_vm_map_trap
+                  withReplacement:(void *)replaced_kernelrpc_mach_vm_map_trap
+                         outOldPtr:(void **)&original_kernelrpc_mach_vm_map_trap];
+        [hooks hookRebindSymbol:@"_kernelrpc_mach_vm_map_trap"
+                withReplacement:(void *)replaced_kernelrpc_mach_vm_map_trap
+                       outOldPtr:entrypointInstalled
+                           ? NULL
+                           : (void **)&original_kernelrpc_mach_vm_map_trap];
+        if(!entrypointInstalled && !original_kernelrpc_mach_vm_map_trap) {
+            original_kernelrpc_mach_vm_map_trap =
+                (kern_return_t (*)(mach_port_name_t, mach_vm_offset_t *,
+                                   mach_vm_size_t, mach_vm_offset_t, int,
+                                   vm_prot_t))sym_mach_vm_map_trap;
+        }
+    }
+
+    void* sym_mach_vm_allocate_trap =
+        shdw_resolve_libsystem("__kernelrpc_mach_vm_allocate_trap");
+    if(sym_mach_vm_allocate_trap) {
+        BOOL entrypointInstalled =
+            [hooks hookFunction:sym_mach_vm_allocate_trap
+                  withReplacement:(void *)replaced_kernelrpc_mach_vm_allocate_trap
+                         outOldPtr:(void **)&original_kernelrpc_mach_vm_allocate_trap];
+        [hooks hookRebindSymbol:@"_kernelrpc_mach_vm_allocate_trap"
+                withReplacement:(void *)replaced_kernelrpc_mach_vm_allocate_trap
+                       outOldPtr:entrypointInstalled
+                           ? NULL
+                           : (void **)&original_kernelrpc_mach_vm_allocate_trap];
+        if(!entrypointInstalled &&
+           !original_kernelrpc_mach_vm_allocate_trap) {
+            original_kernelrpc_mach_vm_allocate_trap =
+                (kern_return_t (*)(mach_port_name_t, mach_vm_offset_t *,
+                                   mach_vm_size_t,
+                                   int))sym_mach_vm_allocate_trap;
+        }
+    }
+
+    void* sym_mach_vm_deallocate_trap =
+        shdw_resolve_libsystem("__kernelrpc_mach_vm_deallocate_trap");
+    if(sym_mach_vm_deallocate_trap) {
+        BOOL entrypointInstalled =
+            [hooks hookFunction:sym_mach_vm_deallocate_trap
+                  withReplacement:(void *)replaced_kernelrpc_mach_vm_deallocate_trap
+                         outOldPtr:(void **)&original_kernelrpc_mach_vm_deallocate_trap];
+        [hooks hookRebindSymbol:@"_kernelrpc_mach_vm_deallocate_trap"
+                withReplacement:(void *)replaced_kernelrpc_mach_vm_deallocate_trap
+                       outOldPtr:entrypointInstalled
+                           ? NULL
+                           : (void **)&original_kernelrpc_mach_vm_deallocate_trap];
+        if(!entrypointInstalled &&
+           !original_kernelrpc_mach_vm_deallocate_trap) {
+            original_kernelrpc_mach_vm_deallocate_trap =
+                (kern_return_t (*)(mach_port_name_t, mach_vm_address_t,
+                                   mach_vm_size_t))sym_mach_vm_deallocate_trap;
+        }
+    }
+
+    void* sym_jit_wp =
+        shdw_resolve_libsystem("_pthread_jit_write_protect_np");
+    if(sym_jit_wp) {
+        [hooks hookRebindSymbol:@"pthread_jit_write_protect_np"
+                withReplacement:(void *)replaced_pthread_jit_write_protect_np
+                       outOldPtr:(void **)&original_pthread_jit_write_protect_np];
+        if(!original_pthread_jit_write_protect_np) {
+            original_pthread_jit_write_protect_np =
+                (void (*)(int))sym_jit_wp;
+        }
+    }
+
+    void* sym_jit_cb =
+        shdw_resolve_libsystem("_pthread_jit_write_with_callback_np");
+    if(sym_jit_cb) {
+        [hooks hookRebindSymbol:@"pthread_jit_write_with_callback_np"
+                withReplacement:(void *)replaced_pthread_jit_write_with_callback_np
+                       outOldPtr:(void **)&original_pthread_jit_write_with_callback_np];
+        if(!original_pthread_jit_write_with_callback_np) {
+            original_pthread_jit_write_with_callback_np =
+                (int (*)(shdw_jit_write_callback_fn, void *))sym_jit_cb;
+        }
+    }
+
+    shdw_universal_vm_protect_transition_install(hooks);
+#endif
 }

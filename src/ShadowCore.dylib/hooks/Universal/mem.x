@@ -35,7 +35,9 @@ static kern_return_t replaced_vm_region_64(vm_map_read_t target_task, vm_address
             return result;
         }
 
-        if(!isCallerExternal() || !shdw_addr_is_restricted((void *) *address)) {
+        if(!isCallerExternal() ||
+           (!shdw_addr_is_restricted((void *) *address) &&
+            !shdw_svc_addr_in_island((void *) *address))) {
             return result;
         }
 
@@ -85,7 +87,9 @@ static kern_return_t replaced_vm_region_recurse_64(vm_map_read_t target_task, vm
             return result;
         }
 
-        if(!isCallerExternal() || !shdw_addr_is_restricted((void *) *address)) {
+        if(!isCallerExternal() ||
+           (!shdw_addr_is_restricted((void *) *address) &&
+            !shdw_svc_addr_in_island((void *) *address))) {
             return result;
         }
 
@@ -115,7 +119,9 @@ static kern_return_t replaced_mach_vm_region(vm_map_read_t target_task, mach_vm_
             return result;
         }
 
-        if(!isCallerExternal() || !shdw_addr_is_restricted((void *) *address)) {
+        if(!isCallerExternal() ||
+           (!shdw_addr_is_restricted((void *) *address) &&
+            !shdw_svc_addr_in_island((void *) *address))) {
             return result;
         }
 
@@ -142,7 +148,9 @@ static kern_return_t replaced_mach_vm_region_recurse(vm_map_read_t target_task, 
             return result;
         }
 
-        if(!isCallerExternal() || !shdw_addr_is_restricted((void *) *address)) {
+        if(!isCallerExternal() ||
+           (!shdw_addr_is_restricted((void *) *address) &&
+            !shdw_svc_addr_in_island((void *) *address))) {
             return result;
         }
 

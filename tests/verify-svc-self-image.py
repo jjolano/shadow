@@ -34,6 +34,7 @@ prefix = r'''
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -49,10 +50,11 @@ static struct mach_header self_header, app_header;
 static const struct mach_header *images[2];
 static const char *paths[2];
 static uint32_t image_count;
-static int image_count_calls, registrations, patches;
+static int image_count_calls, registrations, patches, preexisting_scans;
 static const struct mach_header *replay_header, *last_patched;
 static int dladdr_ok;
 static const struct mach_header *dladdr_header;
+static _Atomic BOOL shdw_svc_jit_transitions_enabled;
 
 static uint32_t _dyld_image_count(void) {
     image_count_calls++;
@@ -77,6 +79,10 @@ static void shdw_svc_patch_image(const struct mach_header *mh, intptr_t slide,
     (void)path;
     patches++;
     last_patched = mh;
+}
+
+static void shdw_svc_scan_preexisting(void) {
+    preexisting_scans++;
 }
 
 static int dladdr(const void *address, Dl_info *info) {
@@ -111,9 +117,11 @@ int main(void) {
     assert(registrations == 0);
     assert(image_count_calls == 0);
     assert(patches == 0);
+    assert(preexisting_scans == 0);
     assert(shdw_svc_own_image == NULL);
 
-    /* A resolved self header is excluded before image/path admission. */
+    /* A resolved self header is excluded before image/path admission.
+       Pre-existing executable regions are snapshotted after image replay. */
     dladdr_ok = 1;
     dladdr_header = &self_header;
     shdw_svc_patch_install();
@@ -121,6 +129,8 @@ int main(void) {
     assert(shdw_svc_own_image == &self_header);
     assert(image_count_calls == 0);
     assert(patches == 0);
+    assert(preexisting_scans == 1);
+    assert(shdw_svc_jit_transitions_enabled == YES);
 
     /* Defensive callback behavior is safe even if identity becomes unavailable. */
     shdw_svc_own_image = NULL;

@@ -29,6 +29,9 @@ void shdw_universal_symlookup(SHDWHookSession *hooks);
 void shdw_universal_symaddrlookup(SHDWHookSession *hooks);
 void shdw_universal_dynamic_libraries_extra(SHDWHookSession *hooks);
 void shdw_universal_import_slot_protection(SHDWHookSession *hooks);
+// Installs the vm_protect transition lane without enabling the anti-fishhook
+// guard; DetectorIntegrity later activates the guard on the existing hook.
+void shdw_universal_vm_protect_transition_install(SHDWHookSession *hooks);
 void shdw_universal_filesystem_objc(SHDWHookSession *hooks);
 void shdw_universal_hide_apps(SHDWHookSession *hooks);
 void shdw_universal_url_scheme(SHDWHookSession *hooks);

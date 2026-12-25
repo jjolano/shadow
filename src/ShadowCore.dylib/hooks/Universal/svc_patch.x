@@ -4,8 +4,10 @@
 // wrappers, so the syscall(2)/__syscall(2) hooks in syscall.x cannot see
 // them. This file scans loaded images' __TEXT for svc sites and redirects
 // each site to a trampoline applying the same path policy as the syscall(2)
-// dispatch. System images are never patched (re-entrancy); Shadow's own
-// images are skipped too. Arm64 only: the !__arm64__ (armv7, rootful-legacy)
+// dispatch. Install also snapshots executable anonymous regions that predate
+// this dylib (JIT ranges). System images are never patched (re-entrancy);
+// Shadow's own images are skipped too. Arm64 only: the !__arm64__ (armv7,
+// rootful-legacy)
 // lane is an intentionally empty stub — inline svc sites on 32-bit are NOT
 // intercepted, only the syscall(2)/__syscall(2) rebind lane in syscall.x
 // covers them. No functional change to hooking lanes here.
@@ -32,6 +34,26 @@
 
 
 #if defined(__arm64__)
+
+#ifndef VM_MAP_READ_NULL
+typedef vm_map_t vm_map_read_t;
+#endif
+
+// The SDK ships mach_vm.h as an error stub, so the mach_vm_* ABI used by the
+// JIT range scan/island helpers is declared here (same reason mem.x declares
+// mach_vm_region itself).
+extern kern_return_t mach_vm_read_overwrite(vm_map_read_t target_task,
+                                            mach_vm_address_t address,
+                                            mach_vm_size_t size,
+                                            mach_vm_address_t data,
+                                            mach_vm_size_t *outsize);
+extern kern_return_t mach_vm_allocate(vm_map_t target_task,
+                                      mach_vm_address_t *address,
+                                      mach_vm_size_t size,
+                                      int flags);
+extern kern_return_t mach_vm_deallocate(vm_map_t target_task,
+                                        mach_vm_address_t address,
+                                        mach_vm_size_t size);
 
 // --- Natural-ENOENT rewrite (call-time path munging) ------------------------
 // Prototype: for read-only path syscalls denied by the policy, rewrite the
@@ -136,7 +158,105 @@ __attribute__((used, noinline)) int shdw_svc_accessx(
 }
 
 
-__attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_t a0, uint64_t a1, uint64_t a2, uintptr_t caller_lr) {
+static vm_prot_t shdw_svc_raw_vm_prot(int prot) {
+    vm_prot_t protection = 0;
+    if(prot & PROT_READ) {
+        protection |= VM_PROT_READ;
+    }
+    if(prot & PROT_WRITE) {
+        protection |= VM_PROT_WRITE;
+    }
+    if(prot & PROT_EXEC) {
+        protection |= VM_PROT_EXECUTE;
+    }
+    return protection;
+}
+
+static size_t shdw_svc_raw_page_round(size_t size) {
+    size_t page = (size_t)vm_page_size;
+    if(page < 4096) {
+        page = 0x4000;
+    }
+    if(!size || size > SIZE_MAX - (page - 1)) {
+        return 0;
+    }
+    return (size + page - 1) & ~(page - 1);
+}
+
+static int shdw_svc_raw_mprotect(uint64_t a0, uint64_t a1, uint64_t a2,
+                                 uint64_t *saved) {
+    int prot = (int)a2;
+
+    if(!saved || !(prot & PROT_EXEC)) {
+        return 0;
+    }
+
+    vm_prot_t protection = shdw_svc_raw_vm_prot(prot);
+    int caller_errno = errno;
+    shdw_svc_jit_transition_t transition =
+        shdw_svc_jit_protect_before((void *)(uintptr_t)a0, (size_t)a1,
+                                    protection);
+
+    int result = mprotect((void *)(uintptr_t)a0, (size_t)a1, prot);
+    int operation_errno = errno;
+
+    if(result != 0) {
+        errno = caller_errno;
+        return operation_errno ? operation_errno : EINVAL;
+    }
+
+    if(transition == SHDW_SVC_JIT_TRANSITION_SCAN_AFTER) {
+        shdw_svc_jit_protect_after((void *)(uintptr_t)a0, (size_t)a1,
+                                   protection);
+    }
+
+    saved[18] = 0;
+    errno = caller_errno;
+    return -2;
+}
+
+static int shdw_svc_raw_mmap(uint64_t a0, uint64_t a1, uint64_t a2,
+                             uint64_t *saved) {
+    int prot = (int)a2;
+
+    if(!saved || !(prot & PROT_EXEC)) {
+        return 0;
+    }
+
+    // Trampoline save layout: x0 at [18] (result slot), x3 at [17],
+    // x4 at [14], x5 at [15].
+    int flags = (int)saved[17];
+    int fd = (int)saved[14];
+    off_t offset = (off_t)saved[15];
+    size_t length = (size_t)a1;
+    int caller_errno = errno;
+    vm_prot_t protection = shdw_svc_raw_vm_prot(prot);
+
+    void *mapped = mmap((void *)(uintptr_t)a0, length, prot, flags, fd,
+                        offset);
+    int operation_errno = errno;
+
+    if(mapped == MAP_FAILED) {
+        errno = caller_errno;
+        return operation_errno ? operation_errno : EINVAL;
+    }
+
+    size_t span = shdw_svc_raw_page_round(length);
+    if(span) {
+#ifdef MAP_JIT
+        if(flags & MAP_JIT) {
+            shdw_svc_jit_track_range(mapped, span);
+        }
+#endif
+        shdw_svc_jit_protect_after(mapped, span, protection);
+    }
+
+    saved[18] = (uint64_t)(uintptr_t)mapped;
+    errno = caller_errno;
+    return -2;
+}
+
+__attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_t a0, uint64_t a1, uint64_t a2, uintptr_t caller_lr, uint64_t *saved) {
     // The patched site is in app/detector code by construction (system and
     // Shadow images are never scanned), but keep the same caller gate the
     // libc hooks use — the return address is passed explicitly because
@@ -147,6 +267,13 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
     }
 
     shdw_raw_syscall_category_t cat = shdw_raw_syscall_category((int)sysno);
+
+    if(cat == SHADW_RAW_CAT_MPROTECT) {
+        return shdw_svc_raw_mprotect(a0, a1, a2, saved);
+    }
+    if(cat == SHADW_RAW_CAT_MMAP) {
+        return shdw_svc_raw_mmap(a0, a1, a2, saved);
+    }
 
     if(cat == SHADW_RAW_CAT_ACCESSX) {
         // The trampoline routes this external call through the shared
@@ -301,7 +428,10 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         /* per-site stub passes the site in x17 (slot 24) because the stub's */ \
         /* own bl overwrote lr. */ \
         "ldr x4, [sp, #" LR_SLOT "]\n" \
+"mov x5, sp\n" \
 "bl _shdw_svc_should_deny\n" \
+"cmn w0, #2\n" \
+"b.eq 5f\n" \
 "cmn w0, #1\n" \
 "b.eq 3f\n" \
 "cbz w0, 1f\n" \
@@ -345,6 +475,22 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
 "ldr x1, [sp, #8]\n" \
 "add sp, sp, #16\n" \
 "mov x0, #0\n" \
+"ret\n" \
+/* raw mprotect/mmap emulation: result is in the saved x0 slot. */ \
+"5:\n" \
+"msr nzcv, xzr\n" \
+"ldp x18, lr, [sp], #16\n" \
+"ldp x16, x17, [sp], #16\n" \
+"ldp x14, x15, [sp], #16\n" \
+"ldp x12, x13, [sp], #16\n" \
+"ldp x10, x11, [sp], #16\n" \
+"ldp x8, x9, [sp], #16\n" \
+"ldp x6, x7, [sp], #16\n" \
+"ldp x4, x5, [sp], #16\n" \
+"ldp x2, x3, [sp], #16\n" \
+"ldr x1, [sp, #8]\n" \
+"ldr x0, [sp, #0]\n" \
+"add sp, sp, #16\n" \
 "ret\n" \
 "1:\n" \
 /* allow: restore everything, execute the original svc */ \
@@ -446,6 +592,65 @@ extern const uint8_t shdw_svc_stub_template_end[]
     __attribute__((visibility("hidden")));
 extern void shdw_svc_trampoline_stub_entry(void);
 
+// --- JIT stub islands -------------------------------------------------------
+// JIT ranges usually sit outside the +/-128 MB reach of the static stub pool
+// and the shared trampoline. A page mapped near the range holds one small
+// veneer per svc site: save the caller's x30/x17, pass the site as x17 for the
+// policy gate, call the shared trampoline indirectly, restore, and branch to
+// site+4. No code is restored on return; the site's fallthrough executes
+// normally. The literals let the same template serve any far site.
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".private_extern _shdw_svc_far_stub_template\n"
+    ".private_extern _shdw_svc_far_stub_template_branch\n"
+    ".private_extern _shdw_svc_far_stub_template_site\n"
+    ".private_extern _shdw_svc_far_stub_template_target\n"
+    ".private_extern _shdw_svc_far_stub_template_insn\n"
+    ".private_extern _shdw_svc_far_stub_template_end\n"
+    "_shdw_svc_far_stub_template:\n"
+    "stp x30, x17, [sp, #-16]!\n"
+    "ldr x17, 1f\n"
+    "ldr x30, 2f\n"
+    "blr x30\n"
+    "ldp x30, x17, [sp], #16\n"
+    "_shdw_svc_far_stub_template_branch:\n"
+    "b 3f\n"
+    "1:\n"
+    "_shdw_svc_far_stub_template_site:\n"
+    ".quad 0\n"
+    "2:\n"
+    "_shdw_svc_far_stub_template_target:\n"
+    ".quad 0\n"
+    "3:\n"
+    "_shdw_svc_far_stub_template_insn:\n"
+    ".quad 0\n"
+    "_shdw_svc_far_stub_template_end:\n"
+);
+
+extern const uint8_t shdw_svc_far_stub_template[]
+    __attribute__((visibility("hidden")));
+extern const uint8_t shdw_svc_far_stub_template_branch[]
+    __attribute__((visibility("hidden")));
+extern const uint8_t shdw_svc_far_stub_template_site[]
+    __attribute__((visibility("hidden")));
+extern const uint8_t shdw_svc_far_stub_template_target[]
+    __attribute__((visibility("hidden")));
+extern const uint8_t shdw_svc_far_stub_template_insn[]
+    __attribute__((visibility("hidden")));
+extern const uint8_t shdw_svc_far_stub_template_end[]
+    __attribute__((visibility("hidden")));
+
+// arm64e function pointers are authenticated on load; the island literal is
+// executed with a plain blr, so store the stripped address.
+static inline uintptr_t shdw_svc_stripped_code_pointer(const void *pointer) {
+#if __has_feature(ptrauth_calls)
+    return (uintptr_t)__builtin_ptrauth_strip(pointer, 0);
+#else
+    return (uintptr_t)pointer;
+#endif
+}
+
 // The stub pool is a static, all-zero array in this image's own __TEXT, not a
 // fresh mapping. Placement is then deterministic (no address hunting under
 // ASLR), the stub's bl to the trampoline is always in range, and no
@@ -463,6 +668,8 @@ static uint8_t shdw_svc_stub_arena[SHDW_SVC_STUB_ARENA_BYTES];
 static size_t shdw_svc_stub_used;
 static _Atomic uint32_t shdw_svc_stub_placed;
 static _Atomic uint32_t shdw_svc_stub_skipped;
+static _Atomic uint32_t shdw_svc_jit_skipped;
+static _Atomic BOOL shdw_svc_jit_transitions_enabled;
 
 // Observable from outside for exactly one reason: when a stub cannot be handed
 // out the site is left a native svc, i.e. interception is silently lost unless
@@ -474,6 +681,10 @@ uint32_t SHDWSVCPatchStubPlacements(void) {
 
 uint32_t SHDWSVCPatchStubSkips(void) {
     return atomic_load_explicit(&shdw_svc_stub_skipped, memory_order_relaxed);
+}
+
+uint32_t SHDWSVCPatchJitSkips(void) {
+    return atomic_load_explicit(&shdw_svc_jit_skipped, memory_order_relaxed);
 }
 
 static BOOL shdw_svc_stub_arena_protect(BOOL writable) {
@@ -950,6 +1161,1358 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
     }
 }
 
+// --- Pre-existing JIT ranges -------------------------------------------------
+// The add-image callback only covers Mach-O images. Executable anonymous
+// mappings created before this dylib installed (JIT allocators, emulators,
+// etc.) have no path and never reach it, so install takes one passive
+// snapshot: enumerate executable readable regions, read them through
+// mach_vm_read_overwrite, then revalidate under stop-the-world before writing.
+// The execute write path avoids VM_PROT_COPY (a COW break would detach a
+// dual-mapped JIT page) and uses the same write-protect toggle as MAP_JIT
+// when one is present. Sites outside the static pool's reach get a per-range
+// stub island mapped within the B displacement window.
+typedef struct {
+    uint8_t *base;
+    size_t size;
+    size_t used;
+    _Atomic BOOL active;
+    BOOL map_jit;
+    BOOL mach_allocated;
+} shdw_svc_jit_island_t;
+
+#define SHDW_SVC_JIT_ISLAND_MAX 16U
+#define SHDW_SVC_JIT_CHUNK_BYTES (32UL * 1024UL * 1024UL)
+#define SHDW_SVC_PREFLIGHT_CHUNK (16UL * 1024UL)
+#define SHDW_SVC_BRANCH_BACK 0x8000000ULL
+#define SHDW_SVC_BRANCH_FWD 0x7FFFFFCULL
+
+static shdw_svc_jit_island_t shdw_svc_jit_islands[SHDW_SVC_JIT_ISLAND_MAX];
+
+typedef void (*shdw_svc_jit_write_protect_fn)(int);
+static shdw_svc_jit_write_protect_fn shdw_svc_jit_write_protect;
+
+static size_t shdw_svc_page_size(void) {
+    size_t page = (size_t)vm_page_size;
+    return page >= 4096 ? page : 0x4000;
+}
+
+#define SHDW_SVC_JIT_RANGE_MAX 64U
+
+typedef struct {
+    uintptr_t base;
+    uintptr_t end;
+} shdw_svc_jit_range_t;
+
+static shdw_svc_jit_range_t shdw_svc_jit_ranges[SHDW_SVC_JIT_RANGE_MAX];
+static size_t shdw_svc_jit_range_count;
+static BOOL shdw_svc_jit_range_overflow;
+static pthread_mutex_t shdw_svc_jit_range_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// pthread_jit_write_protect_np has no address argument, so remember the
+// MAP_JIT mappings we created (and pre-existing anonymous executable ranges
+// from the install snapshot) for the write-protect publication rescan.
+void shdw_svc_jit_track_range(void *address, size_t size) {
+    if(!address || !size) {
+        return;
+    }
+
+    uintptr_t base = (uintptr_t)address;
+
+    if(base > UINTPTR_MAX - size) {
+        return;
+    }
+
+    uintptr_t end = base + size;
+    size_t page = shdw_svc_page_size();
+    base &= ~(uintptr_t)(page - 1);
+
+    if(end > UINTPTR_MAX - (page - 1)) {
+        return;
+    }
+
+    end = (end + (page - 1)) & ~(uintptr_t)(page - 1);
+
+    if(end <= base) {
+        return;
+    }
+
+    pthread_mutex_lock(&shdw_svc_jit_range_lock);
+
+    if(!shdw_svc_jit_range_overflow) {
+        BOOL covered = NO;
+
+        for(size_t i = 0; i < shdw_svc_jit_range_count; i++) {
+            if(base >= shdw_svc_jit_ranges[i].base &&
+               end <= shdw_svc_jit_ranges[i].end) {
+                covered = YES;
+                break;
+            }
+        }
+
+        if(!covered) {
+            if(shdw_svc_jit_range_count < SHDW_SVC_JIT_RANGE_MAX) {
+                shdw_svc_jit_ranges[shdw_svc_jit_range_count].base = base;
+                shdw_svc_jit_ranges[shdw_svc_jit_range_count].end = end;
+                shdw_svc_jit_range_count++;
+            } else {
+                shdw_svc_jit_range_overflow = YES;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&shdw_svc_jit_range_lock);
+}
+
+void shdw_svc_jit_untrack_range(void *address, size_t size) {
+    if(!address || !size) {
+        return;
+    }
+
+    uintptr_t base = (uintptr_t)address;
+
+    if(base > UINTPTR_MAX - size) {
+        return;
+    }
+
+    uintptr_t end = base + size;
+    size_t page = shdw_svc_page_size();
+    base &= ~(uintptr_t)(page - 1);
+
+    if(end > UINTPTR_MAX - (page - 1)) {
+        return;
+    }
+
+    end = (end + (page - 1)) & ~(uintptr_t)(page - 1);
+
+    if(end <= base) {
+        return;
+    }
+
+    pthread_mutex_lock(&shdw_svc_jit_range_lock);
+    size_t out = 0;
+
+    for(size_t i = 0; i < shdw_svc_jit_range_count; i++) {
+        shdw_svc_jit_range_t range = shdw_svc_jit_ranges[i];
+
+        if(range.end <= base || range.base >= end) {
+            shdw_svc_jit_ranges[out++] = range;
+            continue;
+        }
+        if(range.base >= base && range.end <= end) {
+            continue;
+        }
+        if(range.base < base && range.end > base && range.end <= end) {
+            range.end = base;
+            shdw_svc_jit_ranges[out++] = range;
+            continue;
+        }
+        if(range.base >= base && range.base < end && range.end > end) {
+            range.base = end;
+            shdw_svc_jit_ranges[out++] = range;
+            continue;
+        }
+        // The freed range sits strictly inside this tracked range; keep the
+        // outer entry (conservative stale coverage is safe, unlike dropping
+        // the still-live edges).
+        shdw_svc_jit_ranges[out++] = range;
+    }
+
+    shdw_svc_jit_range_count = out;
+    pthread_mutex_unlock(&shdw_svc_jit_range_lock);
+}
+
+static BOOL shdw_svc_range_overlaps_image(uintptr_t addr, size_t size) {
+    if(!size || addr > UINTPTR_MAX - size) {
+        return YES;
+    }
+
+    uintptr_t end = addr + size;
+    uint32_t count = _dyld_image_count();
+
+    for(uint32_t i = 0; i < count; i++) {
+        const struct mach_header *mh = _dyld_get_image_header(i);
+
+        if(!mh || mh->magic != MH_MAGIC_64) {
+            continue;
+        }
+
+        const uint8_t *commands = (const uint8_t *)mh + sizeof(struct mach_header_64);
+        const uint8_t *commands_end = commands + mh->sizeofcmds;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+
+        for(uint32_t c = 0; c < mh->ncmds; c++) {
+            if(commands > commands_end ||
+               (size_t)(commands_end - commands) < sizeof(struct load_command)) {
+                break;
+            }
+
+            const struct load_command *lc = (const struct load_command *)commands;
+
+            if(lc->cmdsize < sizeof(struct load_command) ||
+               (size_t)(commands_end - commands) < lc->cmdsize) {
+                break;
+            }
+
+            if(lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                const struct segment_command_64 *seg =
+                    (const struct segment_command_64 *)commands;
+
+                if(strcmp(seg->segname, "__PAGEZERO") != 0 && seg->vmsize) {
+                    uintptr_t start = (uintptr_t)seg->vmaddr + (uintptr_t)slide;
+
+                    if(start <= UINTPTR_MAX - (uintptr_t)seg->vmsize) {
+                        uintptr_t segment_end = start + (uintptr_t)seg->vmsize;
+
+                        if(segment_end > start && addr < segment_end && end > start) {
+                            return YES;
+                        }
+                    } else {
+                        return YES;
+                    }
+                }
+            }
+
+            commands += lc->cmdsize;
+        }
+    }
+
+    return NO;
+}
+
+BOOL shdw_svc_addr_in_island(const void *address) {
+    uintptr_t addr = (uintptr_t)address;
+
+    for(uint32_t i = 0; i < SHDW_SVC_JIT_ISLAND_MAX; i++) {
+        const shdw_svc_jit_island_t *island = &shdw_svc_jit_islands[i];
+
+        if(!atomic_load_explicit(&island->active, memory_order_acquire)) {
+            continue;
+        }
+
+        uint8_t *base = island->base;
+        size_t size = island->size;
+
+        if(base && size && (uintptr_t)base <= UINTPTR_MAX - size &&
+           addr >= (uintptr_t)base && addr - (uintptr_t)base < size) {
+            return YES;
+        }
+    }
+
+    return NO;
+}
+
+static BOOL shdw_svc_range_overlaps_island(uintptr_t addr, size_t size) {
+    if(!size || addr > UINTPTR_MAX - size) {
+        return YES;
+    }
+
+    uintptr_t end = addr + size;
+
+    for(uint32_t i = 0; i < SHDW_SVC_JIT_ISLAND_MAX; i++) {
+        const shdw_svc_jit_island_t *island = &shdw_svc_jit_islands[i];
+
+        if(!atomic_load_explicit(&island->active, memory_order_acquire)) {
+            continue;
+        }
+
+        uint8_t *base = island->base;
+        size_t island_size = island->size;
+
+        if(!base || !island_size || (uintptr_t)base > UINTPTR_MAX - island_size) {
+            continue;
+        }
+
+        if(addr < (uintptr_t)base + island_size && end > (uintptr_t)base) {
+            return YES;
+        }
+    }
+
+    return NO;
+}
+
+static BOOL shdw_svc_region_executable(uintptr_t addr, size_t size) {
+    vm_address_t region = (vm_address_t)addr;
+    vm_size_t region_size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object_name = MACH_PORT_NULL;
+
+    kern_return_t kr = vm_region_64(mach_task_self(), &region, &region_size,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&info, &info_count,
+                                    &object_name);
+    shdw_svc_dispose_object(&object_name);
+
+    if(kr != KERN_SUCCESS || !region_size ||
+       (uintptr_t)region > UINTPTR_MAX - (uintptr_t)region_size ||
+       addr < (uintptr_t)region || addr > UINTPTR_MAX - size ||
+       addr + size > (uintptr_t)region + (uintptr_t)region_size) {
+        return NO;
+    }
+
+    return (info.protection & VM_PROT_EXECUTE) != 0;
+}
+
+static uintptr_t shdw_svc_find_gap(uintptr_t lo, uintptr_t hi, size_t need,
+                                   uintptr_t *out_end) {
+    size_t page = shdw_svc_page_size();
+
+    if(!out_end || hi <= lo || need > page || lo > UINTPTR_MAX - (page - 1)) {
+        return 0;
+    }
+
+    uintptr_t cursor = (lo + page - 1) & ~(uintptr_t)(page - 1);
+    uintptr_t limit = hi & ~(uintptr_t)(page - 1);
+
+    while(cursor <= limit && limit - cursor >= need) {
+        vm_address_t region = (vm_address_t)cursor;
+        vm_size_t region_size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object_name = MACH_PORT_NULL;
+
+        kern_return_t kr = vm_region_64(mach_task_self(), &region, &region_size,
+                                        VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &info_count,
+                                        &object_name);
+        shdw_svc_dispose_object(&object_name);
+
+        if(kr != KERN_SUCCESS || !region_size) {
+            *out_end = limit;
+            return cursor;
+        }
+
+        uintptr_t region_start = (uintptr_t)region;
+
+        if(region_start > UINTPTR_MAX - (uintptr_t)region_size) {
+            return 0;
+        }
+
+        uintptr_t region_end = region_start + (uintptr_t)region_size;
+
+        if(region_end <= region_start) {
+            return 0;
+        }
+
+        if(region_start > cursor) {
+            uintptr_t gap_end = region_start < limit ? region_start : limit;
+
+            if(gap_end > cursor && gap_end - cursor >= need) {
+                *out_end = gap_end;
+                return cursor;
+            }
+        }
+
+        if(region_end >= limit) {
+            break;
+        }
+
+        uintptr_t next = (region_end + page - 1) & ~(uintptr_t)(page - 1);
+
+        if(next <= cursor) {
+            if(cursor > UINTPTR_MAX - page) {
+                break;
+            }
+            next = cursor + page;
+        }
+
+        cursor = next;
+    }
+
+    return 0;
+}
+
+static void *shdw_svc_map_island_gap(uintptr_t gap_start, uintptr_t gap_end,
+                                     size_t need, BOOL map_jit,
+                                     BOOL *out_mach_allocated) {
+    *out_mach_allocated = NO;
+
+    if(gap_end <= gap_start || gap_end - gap_start < need) {
+        return NULL;
+    }
+
+    if(map_jit) {
+#ifdef MAP_JIT
+        void *p = mmap((void *)gap_start, need,
+                       PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
+
+        if(p == MAP_FAILED) {
+            return NULL;
+        }
+
+        if((uintptr_t)p < gap_start || (uintptr_t)p > gap_end - need) {
+            munmap(p, need);
+            return NULL;
+        }
+
+        return p;
+#else
+        return NULL;
+#endif
+    }
+
+    void *p = mmap((void *)gap_start, need, PROT_READ | PROT_WRITE,
+                   MAP_ANON | MAP_PRIVATE, -1, 0);
+
+    if(p != MAP_FAILED) {
+        if((uintptr_t)p >= gap_start && (uintptr_t)p <= gap_end - need) {
+            return p;
+        }
+        munmap(p, need);
+    }
+
+    mach_vm_address_t address = (mach_vm_address_t)gap_start;
+    kern_return_t kr = mach_vm_allocate(mach_task_self(), &address, need,
+                                        VM_FLAGS_FIXED);
+
+    if(kr == KERN_SUCCESS) {
+        if(address == (mach_vm_address_t)gap_start) {
+            *out_mach_allocated = YES;
+            return (void *)gap_start;
+        }
+        mach_vm_deallocate(mach_task_self(), address, need);
+    }
+
+    return NULL;
+}
+
+static void shdw_svc_island_discard(shdw_svc_jit_island_t *island) {
+    if(!island ||
+       !atomic_load_explicit(&island->active, memory_order_acquire)) {
+        return;
+    }
+
+    uint8_t *base = island->base;
+    size_t size = island->size;
+    BOOL mach_allocated = island->mach_allocated;
+
+    atomic_store_explicit(&island->active, NO, memory_order_release);
+    island->base = NULL;
+    island->size = 0;
+    island->used = 0;
+    island->map_jit = NO;
+    island->mach_allocated = NO;
+
+    if(mach_allocated) {
+        mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)base,
+                           (mach_vm_size_t)size);
+    } else {
+        munmap(base, size);
+    }
+}
+
+static shdw_svc_jit_island_t *shdw_svc_island_prepare_near(uintptr_t start,
+                                                            uintptr_t end) {
+    size_t page = shdw_svc_page_size();
+
+    if(end <= start || end - start < 4) {
+        return NULL;
+    }
+
+    uint64_t min_base = 0;
+    if((uint64_t)end > SHDW_SVC_BRANCH_BACK + 4) {
+        min_base = (uint64_t)end - SHDW_SVC_BRANCH_BACK - 4;
+    }
+
+    uint64_t max_end = UINTPTR_MAX;
+    if((uint64_t)start <= (uint64_t)UINTPTR_MAX - SHDW_SVC_BRANCH_FWD) {
+        max_end = (uint64_t)start + SHDW_SVC_BRANCH_FWD;
+    }
+
+    if(max_end < page) {
+        return NULL;
+    }
+
+    uintptr_t lo = (uintptr_t)((min_base + page - 1) & ~(uint64_t)(page - 1));
+    if(lo < page) {
+        lo = page;
+    }
+    uintptr_t hi = (uintptr_t)(max_end & ~(uint64_t)(page - 1));
+
+    if(hi <= lo || hi - lo < page) {
+        return NULL;
+    }
+
+    shdw_svc_jit_island_t *island = NULL;
+    for(uint32_t i = 0; i < SHDW_SVC_JIT_ISLAND_MAX; i++) {
+        if(!atomic_load_explicit(&shdw_svc_jit_islands[i].active,
+                                 memory_order_acquire)) {
+            island = &shdw_svc_jit_islands[i];
+            break;
+        }
+    }
+
+    if(!island) {
+        return NULL;
+    }
+
+    for(int mode = 0; mode < 2; mode++) {
+        BOOL map_jit = mode != 0;
+#ifndef MAP_JIT
+        if(map_jit) {
+            break;
+        }
+#endif
+        uintptr_t cursor = lo;
+
+        for(int tries = 0; tries < 64 && cursor <= hi && hi - cursor >= page; tries++) {
+            uintptr_t gap_end = 0;
+            uintptr_t gap_start = shdw_svc_find_gap(cursor, hi, page, &gap_end);
+
+            if(!gap_start) {
+                break;
+            }
+
+            BOOL mach_allocated = NO;
+            void *base = shdw_svc_map_island_gap(gap_start, gap_end, page,
+                                                 map_jit, &mach_allocated);
+
+            if(base) {
+                BOOL ok = NO;
+
+                if(map_jit) {
+                    ok = shdw_svc_region_executable((uintptr_t)base, page);
+                } else if(vm_protect(mach_task_self(), (vm_address_t)base, page,
+                                     FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS &&
+                          shdw_svc_region_executable((uintptr_t)base, page) &&
+                          vm_protect(mach_task_self(), (vm_address_t)base, page,
+                                     FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
+                    ok = YES;
+                }
+
+                if(ok) {
+                    island->base = (uint8_t *)base;
+                    island->size = page;
+                    island->used = 0;
+                    island->map_jit = map_jit;
+                    island->mach_allocated = mach_allocated;
+                    atomic_store_explicit(&island->active, YES,
+                                          memory_order_release);
+                    return island;
+                }
+
+                if(mach_allocated) {
+                    mach_vm_deallocate(mach_task_self(),
+                                       (mach_vm_address_t)base,
+                                       (mach_vm_size_t)page);
+                } else {
+                    munmap(base, page);
+                }
+            }
+
+            if(gap_end <= cursor) {
+                break;
+            }
+            cursor = gap_end;
+        }
+    }
+
+    return NULL;
+}
+
+static uintptr_t shdw_svc_island_add_stub(shdw_svc_jit_island_t *island,
+                                          uintptr_t site, uint32_t insn) {
+    if(!island ||
+       !atomic_load_explicit(&island->active, memory_order_acquire) ||
+       !island->base) {
+        return 0;
+    }
+
+    size_t size = (size_t)(shdw_svc_far_stub_template_end -
+                           shdw_svc_far_stub_template);
+    size_t stride = (size + 7U) & ~(size_t)7U;
+    size_t offset = (island->used + 7U) & ~(size_t)7U;
+
+    if(offset > island->size || stride > island->size - offset) {
+        return 0;
+    }
+
+    uintptr_t slot = (uintptr_t)island->base + offset;
+    int64_t site_delta = (int64_t)slot - (int64_t)site;
+
+    if(site_delta < -(int64_t)SHDW_SVC_BRANCH_BACK ||
+       site_delta > (int64_t)SHDW_SVC_BRANCH_FWD) {
+        return 0;
+    }
+
+    size_t branch_offset = (size_t)(shdw_svc_far_stub_template_branch -
+                                    shdw_svc_far_stub_template);
+    uintptr_t branch_site = slot + branch_offset;
+    int64_t resume_delta = (int64_t)(site + 4) - (int64_t)branch_site;
+
+    if(resume_delta < -(int64_t)SHDW_SVC_BRANCH_BACK ||
+       resume_delta > (int64_t)SHDW_SVC_BRANCH_FWD) {
+        return 0;
+    }
+
+    size_t site_offset = (size_t)(shdw_svc_far_stub_template_site -
+                                  shdw_svc_far_stub_template);
+    size_t target_offset = (size_t)(shdw_svc_far_stub_template_target -
+                                    shdw_svc_far_stub_template);
+    size_t insn_offset = (size_t)(shdw_svc_far_stub_template_insn -
+                                  shdw_svc_far_stub_template);
+
+    memcpy((void *)slot, shdw_svc_far_stub_template, size);
+    *(uint64_t *)(slot + site_offset) = (uint64_t)site;
+    *(uint64_t *)(slot + target_offset) =
+        (uint64_t)shdw_svc_stripped_code_pointer((const void *)shdw_svc_trampoline_stub_entry);
+    *(uint64_t *)(slot + insn_offset) = (uint64_t)insn;
+    *(uint32_t *)branch_site = SHDW_SVC_B |
+                               ((uint32_t)(resume_delta >> 2) & 0x3FFFFFFu);
+    island->used = offset + stride;
+    sys_icache_invalidate((void *)slot, size);
+    return slot;
+}
+
+static BOOL shdw_svc_island_publish(shdw_svc_jit_island_t *island) {
+    if(!island ||
+       !atomic_load_explicit(&island->active, memory_order_acquire) ||
+       !island->base) {
+        return NO;
+    }
+
+    if(island->map_jit) {
+        return shdw_svc_region_executable((uintptr_t)island->base, island->size);
+    }
+
+    if(vm_protect(mach_task_self(), (vm_address_t)island->base, island->size,
+                  FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+        return NO;
+    }
+
+    return shdw_svc_region_executable((uintptr_t)island->base, island->size);
+}
+
+static BOOL shdw_svc_patch_site_to_island(uintptr_t site, uintptr_t stub,
+                                          uint32_t original_insn) {
+    int64_t delta = (int64_t)stub - (int64_t)site;
+
+    if(delta < -(int64_t)SHDW_SVC_BRANCH_BACK ||
+       delta > (int64_t)SHDW_SVC_BRANCH_FWD ||
+       *(volatile uint32_t *)site != original_insn) {
+        return NO;
+    }
+
+    uint32_t patched = SHDW_SVC_B | ((uint32_t)(delta >> 2) & 0x3FFFFFFu);
+    *(volatile uint32_t *)site = patched;
+    sys_icache_invalidate((void *)site, 4);
+
+    if(*(volatile uint32_t *)site == patched) {
+        return YES;
+    }
+
+    *(volatile uint32_t *)site = original_insn;
+    sys_icache_invalidate((void *)site, 4);
+    return NO;
+}
+
+typedef enum {
+    SHDW_SVC_PREFLIGHT_NONE = 0,
+    SHDW_SVC_PREFLIGHT_HIT,
+    SHDW_SVC_PREFLIGHT_FAULT
+} shdw_svc_preflight_result_t;
+
+static shdw_svc_preflight_result_t shdw_svc_preflight_has_site(uintptr_t addr,
+                                                                size_t size) {
+    uint8_t buffer[SHDW_SVC_PREFLIGHT_CHUNK];
+
+    if(size < 4 || addr > UINTPTR_MAX - size) {
+        return SHDW_SVC_PREFLIGHT_FAULT;
+    }
+
+    size_t offset = 0;
+
+    while(offset < size) {
+        size_t chunk = size - offset;
+
+        if(chunk > sizeof(buffer)) {
+            chunk = sizeof(buffer);
+        }
+
+        mach_vm_size_t out = 0;
+        kern_return_t kr = mach_vm_read_overwrite(
+            mach_task_self(), (mach_vm_address_t)(addr + offset),
+            (mach_vm_size_t)chunk,
+            (mach_vm_address_t)(uintptr_t)buffer, &out);
+
+        if(kr != KERN_SUCCESS || out != (mach_vm_size_t)chunk) {
+            return SHDW_SVC_PREFLIGHT_FAULT;
+        }
+
+        size_t words = chunk / sizeof(uint32_t);
+        for(size_t w = 0; w < words; w++) {
+            uint32_t insn;
+            memcpy(&insn, buffer + w * sizeof(uint32_t), sizeof(insn));
+            if(shdw_svc_is_instruction(insn)) {
+                return SHDW_SVC_PREFLIGHT_HIT;
+            }
+        }
+
+        offset += chunk;
+    }
+
+    return SHDW_SVC_PREFLIGHT_NONE;
+}
+
+static void shdw_svc_resolve_jit_write_protect(void) {
+    if(shdw_svc_jit_write_protect) {
+        return;
+    }
+
+    shdw_svc_jit_write_protect =
+        (shdw_svc_jit_write_protect_fn)(void *)dlsym(RTLD_DEFAULT,
+                                                     "pthread_jit_write_protect_np");
+
+    if(shdw_svc_jit_write_protect) {
+        int (*supported)(void) =
+            (int (*)(void))(void *)dlsym(RTLD_DEFAULT,
+                                         "pthread_jit_write_protect_supported_np");
+        if(supported && !supported()) {
+            shdw_svc_jit_write_protect = NULL;
+        }
+    }
+}
+
+static void shdw_svc_patch_jit_chunk(uintptr_t addr, size_t size,
+                                     uintptr_t expected_base,
+                                     size_t expected_size,
+                                     vm_prot_t expected_prot,
+                                     BOOL pre_publish) {
+    if(size < 4 || addr > UINTPTR_MAX - size) {
+        return;
+    }
+
+    pthread_mutex_lock(&shdw_svc_patch_lock);
+
+    shdw_svc_jit_island_t *island = shdw_svc_island_prepare_near(addr, addr + size);
+
+    if(!island) {
+        atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1, memory_order_relaxed);
+        pthread_mutex_unlock(&shdw_svc_patch_lock);
+        return;
+    }
+
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t thread_count = 0;
+    mach_port_t current = MACH_PORT_NULL;
+
+    if(!shdw_svc_suspend_others(&threads, &thread_count, &current)) {
+        shdw_svc_island_discard(island);
+        pthread_mutex_unlock(&shdw_svc_patch_lock);
+        return;
+    }
+
+    vm_address_t region = (vm_address_t)addr;
+    vm_size_t region_size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object_name = MACH_PORT_NULL;
+    kern_return_t region_kr = vm_region_64(mach_task_self(), &region,
+                                            &region_size,
+                                            VM_REGION_BASIC_INFO_64,
+                                            (vm_region_info_t)&info,
+                                            &info_count, &object_name);
+    BOOL anonymous = object_name == MACH_PORT_NULL;
+    shdw_svc_dispose_object(&object_name);
+
+    BOOL region_ok = NO;
+    uintptr_t scan_start = 0;
+    uintptr_t scan_end = 0;
+    vm_prot_t original_prot = 0;
+    uintptr_t region_start = 0;
+    uintptr_t region_end = 0;
+
+    if(region_kr == KERN_SUCCESS && region_size && anonymous &&
+       (uintptr_t)region == expected_base &&
+       (size_t)region_size == expected_size &&
+       info.protection == expected_prot &&
+       !shdw_svc_range_overlaps_island((uintptr_t)region, (size_t)region_size)) {
+        BOOL mode_ok = pre_publish
+            ? ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) ==
+                   (VM_PROT_READ | VM_PROT_WRITE) &&
+               !(info.protection & VM_PROT_EXECUTE))
+            : ((info.protection & (VM_PROT_READ | VM_PROT_EXECUTE)) ==
+               (VM_PROT_READ | VM_PROT_EXECUTE));
+
+        if(mode_ok) {
+            region_start = (uintptr_t)region;
+
+            if(region_start <= UINTPTR_MAX - (uintptr_t)region_size) {
+                region_end = region_start + (uintptr_t)region_size;
+                uintptr_t overlap_start = addr > region_start ? addr : region_start;
+                uintptr_t overlap_end = (addr + size < region_end) ? (addr + size) : region_end;
+
+                if(region_end > region_start && overlap_end > overlap_start) {
+                    scan_start = overlap_start;
+                    scan_end = overlap_end;
+                    original_prot = info.protection;
+                    region_ok = YES;
+                }
+            }
+        }
+    }
+
+    if(!region_ok) {
+        atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1, memory_order_relaxed);
+        shdw_svc_island_discard(island);
+        shdw_svc_resume_others(threads, thread_count, current);
+        shdw_svc_dispose_thread_list(threads, thread_count, current);
+        pthread_mutex_unlock(&shdw_svc_patch_lock);
+        return;
+    }
+
+    BOOL changed_prot = NO;
+    BOOL write_ok = YES;
+    uintptr_t protect_start = 0;
+    uintptr_t protect_end = 0;
+
+    if(!pre_publish) {
+        size_t page = shdw_svc_page_size();
+        protect_start = scan_start & ~(uintptr_t)(page - 1);
+        protect_end = scan_end;
+
+        if(protect_end <= UINTPTR_MAX - (page - 1)) {
+            protect_end = (protect_end + page - 1) & ~(uintptr_t)(page - 1);
+        }
+
+        if(protect_start < region_start) {
+            protect_start = region_start;
+        }
+        if(protect_end > region_end) {
+            protect_end = region_end;
+        }
+        if(protect_end <= protect_start) {
+            write_ok = NO;
+        }
+
+        if(write_ok && !(original_prot & VM_PROT_WRITE)) {
+            vm_prot_t writable = (original_prot | VM_PROT_WRITE) & ~VM_PROT_EXECUTE;
+
+            if(vm_protect(mach_task_self(), (vm_address_t)protect_start,
+                          (vm_size_t)(protect_end - protect_start), FALSE,
+                          writable) != KERN_SUCCESS) {
+                if(vm_protect(mach_task_self(), (vm_address_t)protect_start,
+                              (vm_size_t)(protect_end - protect_start), FALSE,
+                              VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+                    write_ok = NO;
+                }
+            }
+
+            if(write_ok) {
+                changed_prot = YES;
+            }
+        }
+    }
+
+    uint32_t local_skips = 0;
+    uint32_t stub_count = 0;
+    uint32_t patched = 0;
+    BOOL publish_ok = NO;
+    BOOL publish_failed = NO;
+    BOOL restore_failed = NO;
+
+    if(write_ok) {
+        BOOL write_protect_toggled = NO;
+
+        if(shdw_svc_jit_write_protect) {
+            shdw_svc_jit_write_protect(0);
+            write_protect_toggled = YES;
+        }
+
+        size_t nwords = (scan_end - scan_start) / sizeof(uint32_t);
+        const uint32_t *words = (const uint32_t *)scan_start;
+
+        for(size_t w = 0; w < nwords; w++) {
+            uint32_t insn = words[w];
+
+            if(!shdw_svc_is_instruction(insn)) {
+                continue;
+            }
+            if(shdw_svc_site_const_sysno(words, nwords, w) == SYS_ptrace) {
+                continue;
+            }
+
+            if(shdw_svc_island_add_stub(island, scan_start + w * sizeof(uint32_t), insn)) {
+                stub_count++;
+            } else {
+                local_skips++;
+            }
+        }
+
+        if(stub_count) {
+            publish_ok = shdw_svc_island_publish(island);
+
+            if(publish_ok) {
+                size_t stub_size = (size_t)(shdw_svc_far_stub_template_end -
+                                            shdw_svc_far_stub_template);
+                size_t stride = (stub_size + 7U) & ~(size_t)7U;
+                size_t site_offset = (size_t)(shdw_svc_far_stub_template_site -
+                                              shdw_svc_far_stub_template);
+                size_t insn_offset = (size_t)(shdw_svc_far_stub_template_insn -
+                                              shdw_svc_far_stub_template);
+
+                for(size_t offset = 0; offset + stub_size <= island->used;
+                    offset += stride) {
+                    uintptr_t slot = (uintptr_t)island->base + offset;
+                    uintptr_t site = (uintptr_t)*(uint64_t *)(slot + site_offset);
+                    uint32_t original_insn =
+                        (uint32_t)*(uint64_t *)(slot + insn_offset);
+
+                    if(shdw_svc_patch_site_to_island(site, slot, original_insn)) {
+                        patched++;
+                    } else {
+                        local_skips++;
+                    }
+                }
+            } else {
+                publish_failed = YES;
+                local_skips += stub_count;
+            }
+        }
+
+        if(write_protect_toggled) {
+            shdw_svc_jit_write_protect(1);
+        }
+
+        if(changed_prot) {
+            if(vm_protect(mach_task_self(), (vm_address_t)protect_start,
+                          (vm_size_t)(protect_end - protect_start), FALSE,
+                          original_prot) != KERN_SUCCESS) {
+                restore_failed = YES;
+                vm_protect(mach_task_self(), (vm_address_t)protect_start,
+                           (vm_size_t)(protect_end - protect_start), FALSE,
+                           VM_PROT_READ | VM_PROT_EXECUTE);
+            }
+        }
+    } else {
+        local_skips++;
+    }
+
+    if(patched) {
+        atomic_fetch_add_explicit(&shdw_svc_stub_placed, patched, memory_order_relaxed);
+    }
+    if(local_skips) {
+        atomic_fetch_add_explicit(&shdw_svc_stub_skipped, local_skips,
+                                  memory_order_relaxed);
+    }
+    if(!write_ok) {
+        atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1, memory_order_relaxed);
+    }
+
+    if(!patched) {
+        shdw_svc_island_discard(island);
+    }
+
+    shdw_svc_resume_others(threads, thread_count, current);
+    shdw_svc_dispose_thread_list(threads, thread_count, current);
+    pthread_mutex_unlock(&shdw_svc_patch_lock);
+
+    if(restore_failed) {
+        NSLog(@"[Shadow][svc] jit protection restore failed (fallback RX)");
+    }
+    if(!write_ok || publish_failed || local_skips) {
+        NSLog(@"[Shadow][svc] jit chunk %p+%zu: %u patched, %u skipped",
+              (void *)addr, size, patched, local_skips);
+    }
+}
+
+typedef enum {
+    SHDW_SVC_JIT_DECISION_NONE = 0,
+    SHDW_SVC_JIT_DECISION_PREPATCH,
+    SHDW_SVC_JIT_DECISION_SCAN_AFTER
+} shdw_svc_jit_decision_t;
+
+static shdw_svc_jit_decision_t shdw_svc_jit_protect_decision(vm_prot_t current,
+                                                             vm_prot_t requested) {
+    if(!(requested & VM_PROT_EXECUTE)) {
+        return SHDW_SVC_JIT_DECISION_NONE;
+    }
+
+    if(current & VM_PROT_EXECUTE) {
+        if((current & VM_PROT_WRITE) && !(requested & VM_PROT_WRITE)) {
+            return SHDW_SVC_JIT_DECISION_SCAN_AFTER;
+        }
+        return SHDW_SVC_JIT_DECISION_NONE;
+    }
+
+    if((current & (VM_PROT_READ | VM_PROT_WRITE)) ==
+       (VM_PROT_READ | VM_PROT_WRITE)) {
+        return SHDW_SVC_JIT_DECISION_PREPATCH;
+    }
+
+    return SHDW_SVC_JIT_DECISION_SCAN_AFTER;
+}
+
+static BOOL shdw_svc_jit_request_region(void *address, size_t size,
+                                        uintptr_t *out_start, size_t *out_size,
+                                        uintptr_t *out_base,
+                                        size_t *out_region_size,
+                                        vm_prot_t *out_protection) {
+    size_t page = shdw_svc_page_size();
+    uintptr_t start = (uintptr_t)address;
+
+    if(!address || !size || start > UINTPTR_MAX - size) {
+        return NO;
+    }
+    if((start & (page - 1)) != 0 || (size & (page - 1)) != 0) {
+        return NO;
+    }
+
+    uintptr_t end = start + size;
+
+    if(end <= start) {
+        return NO;
+    }
+
+    vm_address_t region = (vm_address_t)start;
+    vm_size_t region_size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object_name = MACH_PORT_NULL;
+
+    kern_return_t kr = vm_region_64(mach_task_self(), &region, &region_size,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&info, &info_count,
+                                    &object_name);
+    BOOL anonymous = object_name == MACH_PORT_NULL;
+    shdw_svc_dispose_object(&object_name);
+
+    if(kr != KERN_SUCCESS || !region_size || !anonymous ||
+       (uintptr_t)region > UINTPTR_MAX - (uintptr_t)region_size) {
+        return NO;
+    }
+
+    uintptr_t region_start = (uintptr_t)region;
+    uintptr_t region_end = region_start + (uintptr_t)region_size;
+
+    if(start < region_start || end > region_end ||
+       !(info.protection & VM_PROT_READ)) {
+        return NO;
+    }
+
+    if(shdw_svc_range_overlaps_image(region_start, (size_t)region_size) ||
+       shdw_svc_range_overlaps_island(region_start, (size_t)region_size)) {
+        return NO;
+    }
+
+    // Executable transitions (mprotect/vm_protect/mach_vm_protect/raw
+    // syscalls) are another publication path for mappings that predate
+    // install or came from an untracked raw mapping call; remember them for
+    // later JIT toggles.
+    shdw_svc_jit_track_range((void *)region_start, (size_t)region_size);
+
+    *out_start = start;
+    *out_size = size;
+    *out_base = region_start;
+    *out_region_size = (size_t)region_size;
+    *out_protection = info.protection;
+    return YES;
+}
+
+static BOOL shdw_svc_jit_transitions_ready(void) {
+    return atomic_load_explicit(&shdw_svc_jit_transitions_enabled,
+                                memory_order_acquire);
+}
+
+static _Thread_local unsigned int shdw_svc_jit_dispatch_depth;
+
+BOOL shdw_svc_jit_dispatch_enter(void) {
+    if(shdw_svc_jit_dispatch_depth) {
+        shdw_svc_jit_dispatch_depth++;
+        return NO;
+    }
+    shdw_svc_jit_dispatch_depth = 1;
+    return YES;
+}
+
+void shdw_svc_jit_dispatch_leave(void) {
+    if(shdw_svc_jit_dispatch_depth) {
+        shdw_svc_jit_dispatch_depth--;
+    }
+}
+
+shdw_svc_jit_transition_t shdw_svc_jit_protect_before(void *address, size_t size,
+                                                      vm_prot_t protection) {
+    if(!shdw_svc_jit_transitions_ready() || !(protection & VM_PROT_EXECUTE)) {
+        return SHDW_SVC_JIT_TRANSITION_NONE;
+    }
+
+    uintptr_t start = 0;
+    size_t length = 0;
+    uintptr_t base = 0;
+    size_t region_size = 0;
+    vm_prot_t current = 0;
+
+    if(!shdw_svc_jit_request_region(address, size, &start, &length, &base,
+                                    &region_size, &current)) {
+        return SHDW_SVC_JIT_TRANSITION_NONE;
+    }
+
+    shdw_svc_jit_decision_t decision =
+        shdw_svc_jit_protect_decision(current, protection);
+
+    if(decision == SHDW_SVC_JIT_DECISION_PREPATCH) {
+        shdw_svc_preflight_result_t pre =
+            shdw_svc_preflight_has_site(start, length);
+
+        if(pre == SHDW_SVC_PREFLIGHT_HIT) {
+            shdw_svc_patch_jit_chunk(start, length, base, region_size, current,
+                                     YES);
+            return SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
+        }
+        if(pre == SHDW_SVC_PREFLIGHT_FAULT) {
+            atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1,
+                                      memory_order_relaxed);
+            return SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
+        }
+        return SHDW_SVC_JIT_TRANSITION_NONE;
+    }
+
+    return decision == SHDW_SVC_JIT_DECISION_SCAN_AFTER
+        ? SHDW_SVC_JIT_TRANSITION_SCAN_AFTER
+        : SHDW_SVC_JIT_TRANSITION_NONE;
+}
+
+void shdw_svc_jit_protect_after(void *address, size_t size,
+                                vm_prot_t protection) {
+    if(!shdw_svc_jit_transitions_ready() || !(protection & VM_PROT_EXECUTE)) {
+        return;
+    }
+
+    uintptr_t start = 0;
+    size_t length = 0;
+    uintptr_t base = 0;
+    size_t region_size = 0;
+    vm_prot_t current = 0;
+
+    if(!shdw_svc_jit_request_region(address, size, &start, &length, &base,
+                                    &region_size, &current) ||
+       !(current & VM_PROT_EXECUTE)) {
+        return;
+    }
+
+    shdw_svc_preflight_result_t pre =
+        shdw_svc_preflight_has_site(start, length);
+
+    if(pre == SHDW_SVC_PREFLIGHT_HIT) {
+        shdw_svc_patch_jit_chunk(start, length, base, region_size, current, NO);
+    } else if(pre == SHDW_SVC_PREFLIGHT_FAULT) {
+        atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1,
+                                  memory_order_relaxed);
+    }
+}
+
+static void shdw_svc_scan_preexisting(void) {
+    shdw_svc_resolve_jit_write_protect();
+
+    vm_address_t cursor = 0;
+    size_t page = shdw_svc_page_size();
+
+    for(;;) {
+        vm_address_t region = cursor;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object_name = MACH_PORT_NULL;
+
+        kern_return_t kr = vm_region_64(mach_task_self(), &region, &size,
+                                        VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &info_count,
+                                        &object_name);
+        BOOL anonymous = object_name == MACH_PORT_NULL;
+        shdw_svc_dispose_object(&object_name);
+
+        if(kr != KERN_SUCCESS || !size) {
+            break;
+        }
+
+        uintptr_t start = (uintptr_t)region;
+
+        if(start > UINTPTR_MAX - (uintptr_t)size) {
+            break;
+        }
+
+        uintptr_t end = start + (uintptr_t)size;
+
+        if(end <= start) {
+            break;
+        }
+
+        if(end <= cursor) {
+            if(cursor > UINTPTR_MAX - page) {
+                break;
+            }
+            cursor += page;
+            continue;
+        }
+
+        if(anonymous &&
+           (info.protection & (VM_PROT_READ | VM_PROT_EXECUTE)) ==
+               (VM_PROT_READ | VM_PROT_EXECUTE) &&
+           !shdw_svc_range_overlaps_image(start, (size_t)(end - start)) &&
+           !shdw_svc_range_overlaps_island(start, (size_t)(end - start))) {
+            shdw_svc_jit_track_range((void *)start,
+                                     (size_t)(end - start));
+            uintptr_t chunk = start;
+
+            while(chunk < end) {
+                size_t chunk_size = end - chunk;
+
+                if(chunk_size > SHDW_SVC_JIT_CHUNK_BYTES) {
+                    chunk_size = SHDW_SVC_JIT_CHUNK_BYTES;
+                }
+
+                shdw_svc_preflight_result_t pre =
+                    shdw_svc_preflight_has_site(chunk, chunk_size);
+
+                if(pre == SHDW_SVC_PREFLIGHT_HIT) {
+                    shdw_svc_patch_jit_chunk(chunk, chunk_size, start,
+                                             (size_t)(end - start),
+                                             info.protection, NO);
+                } else if(pre == SHDW_SVC_PREFLIGHT_FAULT) {
+                    atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1,
+                                              memory_order_relaxed);
+                    break;
+                }
+
+                chunk += chunk_size;
+            }
+        }
+
+        if(end <= cursor) {
+            break;
+        }
+        cursor = (vm_address_t)end;
+    }
+
+    if(SHDWSVCPatchJitSkips()) {
+        NSLog(@"[Shadow][svc] %u jit chunks left native",
+              SHDWSVCPatchJitSkips());
+    }
+}
+
+// pthread_jit_write_protect_np(1) re-enables execution of MAP_JIT pages after
+// the app wrote new code into them. There is no address argument, so walk the
+// tracked MAP_JIT/anonymous executable ranges and run the same preflight +
+// stop-the-world patch path used by the install snapshot.
+void shdw_svc_scan_map_jit_pages(void) {
+    if(!shdw_svc_jit_transitions_ready()) {
+        return;
+    }
+
+    shdw_svc_jit_range_t ranges[SHDW_SVC_JIT_RANGE_MAX];
+    size_t range_count = 0;
+    BOOL scan_all = NO;
+
+    pthread_mutex_lock(&shdw_svc_jit_range_lock);
+    scan_all = shdw_svc_jit_range_overflow;
+    if(!scan_all) {
+        range_count = shdw_svc_jit_range_count;
+        if(range_count) {
+            memcpy(ranges, shdw_svc_jit_ranges,
+                   range_count * sizeof(ranges[0]));
+        }
+    }
+    pthread_mutex_unlock(&shdw_svc_jit_range_lock);
+
+    if(!scan_all && !range_count) {
+        scan_all = YES;
+    }
+
+    vm_address_t cursor = 0;
+    size_t page = shdw_svc_page_size();
+
+    for(;;) {
+        vm_address_t region = cursor;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object_name = MACH_PORT_NULL;
+
+        kern_return_t kr = vm_region_64(mach_task_self(), &region, &size,
+                                        VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &info_count,
+                                        &object_name);
+        BOOL anonymous = object_name == MACH_PORT_NULL;
+        shdw_svc_dispose_object(&object_name);
+
+        if(kr != KERN_SUCCESS || !size) {
+            break;
+        }
+
+        uintptr_t start = (uintptr_t)region;
+
+        if(start > UINTPTR_MAX - (uintptr_t)size) {
+            break;
+        }
+
+        uintptr_t end = start + (uintptr_t)size;
+
+        if(end <= start) {
+            break;
+        }
+
+        if(end <= cursor) {
+            if(cursor > UINTPTR_MAX - page) {
+                break;
+            }
+            cursor += page;
+            continue;
+        }
+
+        if(anonymous &&
+           (info.protection & (VM_PROT_READ | VM_PROT_EXECUTE)) ==
+               (VM_PROT_READ | VM_PROT_EXECUTE) &&
+           !shdw_svc_range_overlaps_image(start, (size_t)(end - start)) &&
+           !shdw_svc_range_overlaps_island(start, (size_t)(end - start))) {
+            BOOL tracked = scan_all ||
+                (info.protection & VM_PROT_WRITE) != 0;
+
+            if(!tracked) {
+                for(size_t i = 0; i < range_count; i++) {
+                    if(start < ranges[i].end && end > ranges[i].base) {
+                        tracked = YES;
+                        break;
+                    }
+                }
+            }
+
+            if(tracked) {
+                uintptr_t chunk = start;
+
+                while(chunk < end) {
+                    size_t chunk_size = end - chunk;
+
+                    if(chunk_size > SHDW_SVC_JIT_CHUNK_BYTES) {
+                        chunk_size = SHDW_SVC_JIT_CHUNK_BYTES;
+                    }
+
+                    shdw_svc_preflight_result_t pre =
+                        shdw_svc_preflight_has_site(chunk, chunk_size);
+
+                    if(pre == SHDW_SVC_PREFLIGHT_HIT) {
+                        shdw_svc_patch_jit_chunk(chunk, chunk_size, start,
+                                                 (size_t)(end - start),
+                                                 info.protection, NO);
+                    } else if(pre == SHDW_SVC_PREFLIGHT_FAULT) {
+                        atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1,
+                                                  memory_order_relaxed);
+                        break;
+                    }
+
+                    chunk += chunk_size;
+                }
+            }
+        }
+
+        if(end <= cursor) {
+            break;
+        }
+        cursor = (vm_address_t)end;
+    }
+}
+
 // Scans one image's __TEXT for svc sites and redirects them to the matching
 // trampoline. vm_protect fail-soft dance mirrors dyld.x's memory-hiding
 // patch: query the original protection, add write, patch, invalidate the
@@ -1035,13 +2598,68 @@ void shdw_svc_patch_install(void) {
     shdw_svc_own_image = (const struct mach_header*)info.dli_fbase;
     installed = YES;
     _dyld_register_func_for_add_image(shdw_svc_image_add);
+    shdw_svc_scan_preexisting();
+    atomic_store_explicit(&shdw_svc_jit_transitions_enabled, YES,
+                          memory_order_release);
 }
 
 #else   // !__arm64__
 
 // Rootful-legacy armv7 lane: no ARM64 svc interception (arm64-only
-// encoding scan; see the file header). The stub keeps syscall.x linkable.
+// encoding scan; see the file header). The stubs keep syscall.x/mem.x
+// linkable.
 void shdw_svc_patch_install(void) {
+}
+
+BOOL shdw_svc_addr_in_island(const void *address) {
+    (void)address;
+    return NO;
+}
+
+void shdw_svc_jit_track_range(void *address, size_t size) {
+    (void)address;
+    (void)size;
+}
+
+void shdw_svc_jit_untrack_range(void *address, size_t size) {
+    (void)address;
+    (void)size;
+}
+
+void shdw_svc_scan_map_jit_pages(void) {
+}
+
+shdw_svc_jit_transition_t shdw_svc_jit_protect_before(void *address,
+                                                      size_t size,
+                                                      vm_prot_t protection) {
+    (void)address;
+    (void)size;
+    (void)protection;
+    return SHDW_SVC_JIT_TRANSITION_NONE;
+}
+
+void shdw_svc_jit_protect_after(void *address, size_t size,
+                                vm_prot_t protection) {
+    (void)address;
+    (void)size;
+    (void)protection;
+}
+
+static _Thread_local unsigned int shdw_svc_jit_dispatch_depth;
+
+BOOL shdw_svc_jit_dispatch_enter(void) {
+    if(shdw_svc_jit_dispatch_depth) {
+        shdw_svc_jit_dispatch_depth++;
+        return NO;
+    }
+    shdw_svc_jit_dispatch_depth = 1;
+    return YES;
+}
+
+void shdw_svc_jit_dispatch_leave(void) {
+    if(shdw_svc_jit_dispatch_depth) {
+        shdw_svc_jit_dispatch_depth--;
+    }
 }
 
 #endif  // __arm64__

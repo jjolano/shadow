@@ -72,8 +72,9 @@
 // Rebinds self-heal against anti-fishhook undos: every rebind journals its
 // import slots (SHDWHookSession.m) and specs (RebindRepair.x); slot stores
 // are re-applied on image events + detector escalation, and late-loaded
-// images get a scoped replay. The vm_protect guard (ImportSlotProtection.x)
-// stays narrow by design — repair, not blocking, covers exotic writers.
+// images get a scoped replay. The vm_protect/mach_vm_protect guard
+// (ImportSlotProtection.x) stays narrow by design — repair, not blocking,
+// covers exotic writers.
 //
 // ---------------------------------------------------------------------------
 
@@ -163,8 +164,10 @@ static inline const char *shdw_libc_try_rewrite(const char *pathname) {
 // caller's bad argument into a crash in the hook.
 #define SHDW_KEVENT_SCAN_MAX 256
 
-// Rebind symbol name owned by ImportSlotProtection.x and prioritized by repair.
+// Rebind symbols owned by ImportSlotProtection.x and prioritized by repair.
 #define SHDW_IMPORT_GUARD_SYMBOL "vm_protect"
+#define SHDW_IMPORT_MACH_GUARD_SYMBOL "mach_vm_protect"
+#define SHDW_IMPORT_KERNELRPC_GUARD_SYMBOL "_kernelrpc_mach_vm_protect_trap"
 
 // private symbols
 #import "../../../vendor/apple/codesign.h"
@@ -481,6 +484,8 @@ typedef enum {
   SHADW_RAW_CAT_FSTATFS,  // raw fstatfs64(fd, buf) single-mount filter
   SHADW_RAW_CAT_GETATTRLISTBULK, // raw getattrlistbulk(2) after-success record
                                  // filter
+  SHADW_RAW_CAT_MMAP,            // raw SYS_mmap direct executable mapping
+  SHADW_RAW_CAT_MPROTECT,        // raw SYS_mprotect publication transition
   SHADW_RAW_CAT_RENAME,   // (path, path) rename pair: both ends, entry identity
   SHADW_RAW_CAT_RENAMEAT, // (dirfd, path, dirfd, path, ...) renameat pair: both
                           // ends, entry identity
@@ -510,11 +515,47 @@ int shdw_getattrlistbulk_filter(void *attrBuf, size_t attrBufSize, int count,
 #define SHADW_FSOPT_LIST_SNAPSHOTS 0x00000010
 
 // Raw svc #0x80 interception (hooks/Universal/svc_patch.x): scans loaded
-// images' __TEXT for inline svc sites and redirects them through a naked
-// trampoline that applies the same path policy as the syscall(2) dispatch
-// (synthetic ENOENT for restricted paths, original svc otherwise). Called
-// from the universal syscall installer, so its preference gates it. Idempotent.
+// images' __TEXT and pre-existing executable anonymous regions for inline svc
+// sites and redirects them through a naked trampoline that applies the same
+// path policy as the syscall(2) dispatch (synthetic ENOENT for restricted
+// paths, original svc otherwise). Called from the universal syscall installer,
+// so its preference gates it. Idempotent.
 void shdw_svc_patch_install(void);
+// True when the address lies in a JIT stub island mapped by svc_patch.x.
+BOOL shdw_svc_addr_in_island(const void *address);
+// Track anonymous executable mappings (MAP_JIT and pre-existing JIT ranges)
+// so pthread_jit_write_protect_np(1) can rescan their published code.
+void shdw_svc_jit_track_range(void *address, size_t size);
+void shdw_svc_jit_untrack_range(void *address, size_t size);
+void shdw_svc_scan_map_jit_pages(void);
+
+typedef enum {
+  SHDW_SVC_JIT_TRANSITION_NONE = 0,
+  SHDW_SVC_JIT_TRANSITION_SCAN_AFTER,
+} shdw_svc_jit_transition_t;
+
+// Protection-transition hooks: mprotect/vm_protect/mach_vm_protect prepare a
+// plain RW->RX publication before forwarding the transition, or request a
+// post-transition scan for an already-executable/direct mapping. Implemented
+// in svc_patch.x.
+shdw_svc_jit_transition_t shdw_svc_jit_protect_before(void *address,
+                                                      size_t size,
+                                                      vm_prot_t protection);
+void shdw_svc_jit_protect_after(void *address, size_t size,
+                                vm_prot_t protection);
+// Reentrancy guard shared by all protection wrappers. enter returns YES for
+// the outermost wrapper on this thread; nested original-call paths skip
+// transitions/guards so libsystem wrappers and Shadow's own JIT chunk writes
+// cannot re-enter the scanner.
+BOOL shdw_svc_jit_dispatch_enter(void);
+void shdw_svc_jit_dispatch_leave(void);
+
+// Replacement pointers for vm_protect, mach_vm_protect, and the raw
+// _kernelrpc_mach_vm_protect_trap export once ImportSlotProtection installs
+// them, so external dlsym sees the same target as rebound GOT slots.
+void *shdw_vm_protect_replacement(void);
+void *shdw_mach_vm_protect_replacement(void);
+void *shdw_kernelrpc_mach_vm_protect_trap_replacement(void);
 
 // YES when the return address lies inside the Security.framework image.
 // Used by the csops policy: Security constructs its own code-identity views
