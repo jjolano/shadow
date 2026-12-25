@@ -22,6 +22,17 @@ def anchor(text, needle, start=0):
     return start + match.start()
 
 
+def section(text, first, last):
+    """Slice `text` between two anchors, tolerant of reformat spacing."""
+    start = anchor(text, first)
+    return text[start:anchor(text, last, start)]
+
+
+def unsplit(text):
+    """Rejoin adjacent literals (`@"A" @"B"`) that reformat wrapping may split."""
+    return re.sub(r'"\s*@"', "", text)
+
+
 def pin(text, old, new):
     """Replace one pinned source snippet, tolerant of reformat spacing."""
     match = re.search(anchor_pattern(old), text)

@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_common import anchor, anchor_pattern, brace_body, pin, pin_all
+from verify_common import anchor, anchor_pattern, brace_body, pin, pin_all, section
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,11 +25,6 @@ HEADER = ROOT / "src/ShadowCore.dylib/policy/ProcessPolicy.h"
 
 source = POLICY.read_text()
 header = HEADER.read_text()
-
-
-def body(first, last):
-    start = anchor(source, first)
-    return source[start:anchor(source, last, start)]
 
 
 # The MIB kind enum and the original-call shape come from the header, so a
@@ -41,17 +36,17 @@ fn_end = anchor(header, "size_t newlen);", fn_start) + len("size_t newlen);")
 sysctl_fn_typedef = header[fn_start:fn_end]
 
 
-comm_table = body("static const char *const kRestrictedComm[]", "static BOOL shdw_path_has_restricted_token")
+comm_table = section(source, "static const char *const kRestrictedComm[]", "static BOOL shdw_path_has_restricted_token")
 path_token = brace_body(source, "static BOOL shdw_path_has_restricted_token(") + "\n\n" + brace_body(source, "static BOOL shdw_classify_pid_path(") + "\n\n"
-proc_cache = body("#define SHADW_PROC_CACHE_SIZE 32", "BOOL shdw_proc_is_restricted(const struct kinfo_proc *p)")
-proc_is_restricted = body("BOOL shdw_proc_is_restricted(const struct kinfo_proc *p)", "BOOL shdw_pid_restricted_uncached")
+proc_cache = section(source, "#define SHADW_PROC_CACHE_SIZE 32", "BOOL shdw_proc_is_restricted(const struct kinfo_proc *p)")
+proc_is_restricted = section(source, "BOOL shdw_proc_is_restricted(const struct kinfo_proc *p)", "BOOL shdw_pid_restricted_uncached")
 pid_uncached = brace_body(source, "BOOL shdw_pid_restricted_uncached(") + "\n\n"
-pid_cache = body("#define SHADW_PID_CACHE_SIZE 32", "BOOL shdw_pid_is_restricted(pid_t pid)")
-pid_is_restricted = body("BOOL shdw_pid_is_restricted(pid_t pid)", "int shdw_proc_pids_filtered")
+pid_cache = section(source, "#define SHADW_PID_CACHE_SIZE 32", "BOOL shdw_pid_is_restricted(pid_t pid)")
+pid_is_restricted = section(source, "BOOL shdw_pid_is_restricted(pid_t pid)", "int shdw_proc_pids_filtered")
 pids_filtered = brace_body(source, "int shdw_proc_pids_filtered(") + "\n\n"
 sanitize = brace_body(source, "void shdw_proc_sanitize_self_record(") + "\n\n"
-bootargs_mib = body("static int shdw_bootargs_mib[2]", "shdw_proc_mib_kind_t shdw_proc_mib_kind")
-mib_kind = body("shdw_proc_mib_kind_t shdw_proc_mib_kind", "int shdw_bootargs_filtered(") + "\n\n"
+bootargs_mib = section(source, "static int shdw_bootargs_mib[2]", "shdw_proc_mib_kind_t shdw_proc_mib_kind")
+mib_kind = section(source, "shdw_proc_mib_kind_t shdw_proc_mib_kind", "int shdw_bootargs_filtered(") + "\n\n"
 bootargs = brace_body(source, "int shdw_bootargs_filtered(") + "\n"
 
 # One TTL for both classification caches is a contract (the two channels must

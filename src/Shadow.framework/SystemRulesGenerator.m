@@ -262,11 +262,12 @@ static BOOL IsCryptexZone(NSString *zonePath) {
                    }];
 }
 
-// Collects every entry (files, dirs, symlinks) under fsPath, canonicalized,
-// full depth.
-+ (void)_collectPaths:(NSString *)fsPath
-            canonPath:(NSString *)canonPath
-                 into:(NSMutableSet *)set {
+// Full-depth walk over fsPath, canonicalizing each entry and invoking block
+// before descending into directories.
++ (void)_walkPaths:(NSString *)fsPath
+         canonPath:(NSString *)canonPath
+             block:(void (^)(NSString *canon, NSString *entryPath,
+                             BOOL isDir))block {
   NSFileManager *fm = [NSFileManager defaultManager];
   NSArray *entries = [fm contentsOfDirectoryAtPath:fsPath error:NULL];
 
@@ -283,15 +284,29 @@ static BOOL IsCryptexZone(NSString *zonePath) {
     }
 
     NSString *entryPath = [fsPath stringByAppendingPathComponent:entry];
-    [set addObject:canon];
-
     NSString *fileType = [[fm attributesOfItemAtPath:entryPath error:NULL]
         objectForKey:NSFileType];
+    BOOL isDir = [fileType isEqualToString:NSFileTypeDirectory];
 
-    if ([fileType isEqualToString:NSFileTypeDirectory]) {
-      [self _collectPaths:entryPath canonPath:canon into:set];
+    block(canon, entryPath, isDir);
+    if (isDir) {
+      [self _walkPaths:entryPath canonPath:canon block:block];
     }
   }
+}
+
+// Collects every entry (files, dirs, symlinks) under fsPath, canonicalized,
+// full depth.
++ (void)_collectPaths:(NSString *)fsPath
+            canonPath:(NSString *)canonPath
+                 into:(NSMutableSet *)set {
+  [self _walkPaths:fsPath
+         canonPath:canonPath
+             block:^(NSString *canon, NSString *entryPath, BOOL isDir) {
+               (void)entryPath;
+               (void)isDir;
+               [set addObject:canon];
+             }];
 }
 
 + (void)_collectZonePathsWithPrefix:(NSString *)fsPrefix
@@ -313,42 +328,18 @@ static BOOL IsCryptexZone(NSString *zonePath) {
       snapshotSet:(NSSet *)snapshotSet
             exact:(NSMutableArray *)exact
              dirs:(NSMutableArray *)dirs {
-  NSFileManager *fm = [NSFileManager defaultManager];
-  NSArray *entries = [fm contentsOfDirectoryAtPath:fsPath error:NULL];
-
-  if (!entries) {
-    return;
-  }
-
-  for (NSString *entry in entries) {
-    NSString *canon = [Shadow
-        getStandardizedPath:[canonPath stringByAppendingPathComponent:entry]];
-
-    if (IsCryptexZone(canon)) {
-      continue;
-    }
-
-    NSString *entryPath = [fsPath stringByAppendingPathComponent:entry];
-    NSString *fileType = [[fm attributesOfItemAtPath:entryPath error:NULL]
-        objectForKey:NSFileType];
-    BOOL isDir = [fileType isEqualToString:NSFileTypeDirectory];
-
-    if (![snapshotSet containsObject:canon]) {
-      if (isDir) {
-        [dirs addObject:canon];
-      } else {
-        [exact addObject:canon];
-      }
-    }
-
-    if (isDir) {
-      [self _diffWalk:entryPath
-            canonPath:canon
-          snapshotSet:snapshotSet
-                exact:exact
-                 dirs:dirs];
-    }
-  }
+  [self _walkPaths:fsPath
+         canonPath:canonPath
+             block:^(NSString *canon, NSString *entryPath, BOOL isDir) {
+               (void)entryPath;
+               if (![snapshotSet containsObject:canon]) {
+                 if (isDir) {
+                   [dirs addObject:canon];
+                 } else {
+                   [exact addObject:canon];
+                 }
+               }
+             }];
 }
 
 + (void)_diffZonesWithPrefix:(NSString *)fsPrefix

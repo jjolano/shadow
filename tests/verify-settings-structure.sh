@@ -83,32 +83,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path.cwd() / "tests"))
-from verify_common import anchor, anchor_pattern
-
-
-def unsplit(text):
-    """Rejoin adjacent literals (`@"A" @"B"`) that reformat wrapping may split."""
-    return re.sub(r'"\s*@"', "", text)
+from verify_common import anchor, anchor_pattern, brace_body, unsplit
 
 
 def has(text, needle):
     """True when `needle` occurs in `text`, tolerant of reformat spacing and of
     long literals the formatter wrapped into adjacent literals."""
     return re.search(anchor_pattern(needle), unsplit(text)) is not None
-
-
-def block(source, marker):
-    start = anchor(source, marker)
-    opening = source.index("{", start)
-    depth = 1
-    for position in range(opening + 1, len(source)):
-        if source[position] == "{":
-            depth += 1
-        elif source[position] == "}":
-            depth -= 1
-            if depth == 0:
-                return source[opening:position + 1]
-    raise AssertionError(marker)
 
 
 def operations(source):
@@ -134,12 +115,12 @@ source = Path(sys.argv[1]).read_text()
 with open(sys.argv[2], "rb") as stream:
     plist_ids = [item["id"] for item in plistlib.load(stream)["items"]]
 
-specifiers = block(source, "- (NSArray *)specifiers")
-setter = block(source, "- (void)setPreferenceValue:")
-initial = block(specifiers, "if([self followGlobal])")
-follow_global = block(setter, 'if([key isEqualToString:@"App_FollowGlobal"])')
-enabled = block(follow_global, "if([value boolValue])")
-disabled = block(follow_global, "} else {")
+specifiers = brace_body(source, "- (NSArray *)specifiers")
+setter = brace_body(source, "- (void)setPreferenceValue:")
+initial = brace_body(specifiers, "if([self followGlobal])")
+follow_global = brace_body(setter, 'if([key isEqualToString:@"App_FollowGlobal"])')
+enabled = brace_body(follow_global, "if([value boolValue])")
+disabled = brace_body(follow_global, "} else {")
 
 assert has(specifiers, 'aggressiveGroupSpecifier = [self specifierForID:@"AppAggressiveGroup"];')
 initial_ops = operations(initial)
@@ -192,18 +173,18 @@ for _ in range(2):
     following = apply(full, on_ops)
 print("PASS: app controller follow-global visibility transitions (static call sequence)")
 
-reset = block(source, '- (void)resetAppSettings:')
+reset = brace_body(source, '- (void)resetAppSettings:')
 assert has(reset, 'style:UIAlertActionStyleCancel handler:nil')
-confirmation = block(reset, 'style:UIAlertActionStyleDestructive handler:')
+confirmation = brace_body(reset, 'style:UIAlertActionStyleDestructive handler:')
 assert has(confirmation, 'BOOL saved = SHDWResetApp(prefs, [self applicationID]);')
 assert has(confirmation, '[self reloadSpecifiers];')
 assert anchor(confirmation, '[self reloadSpecifiers];') < anchor(confirmation, 'if(saved)')
-success = block(confirmation, 'if(saved)')
-failure = block(confirmation, '} else {')
+success = brace_body(confirmation, 'if(saved)')
+failure = brace_body(confirmation, '} else {')
 assert 'SHDWToggleHaptic();' in success and confirmation.count('SHDWToggleHaptic();') == 1
 assert has(failure, 'RESET_APP_FAILED') and has(failure, 'RESET_APP_FAILED_DESC')
 assert 'RESET_OK' in failure and 'SHDWToggleHaptic' not in failure
-dismissal = block(failure, '[self dismissViewControllerAnimated:YES completion:')
+dismissal = brace_body(failure, '[self dismissViewControllerAnimated:YES completion:')
 assert has(dismissal, '[self presentViewController:failure animated:YES completion:nil];')
 assert reset.count('SHDWResetApp(') == 1
 assert has(reset, '[self presentViewController:alert animated:YES completion:nil];')
@@ -226,19 +207,19 @@ for removed in ['openChangeLog', 'aboutLatestVersion', 'aboutUpdateStatus',
             assert removed not in path.read_text(), (path, removed)
 assert 'NSURLSession' not in about
 assert has(about, 'SHDWInstalledVersion() ?: [self localized:@"UNKNOWN"]')
-check = block(updates, '- (void)checkForUpdates:')
+check = brace_body(updates, '- (void)checkForUpdates:')
 assert updates.count('dataTaskWithURL:') == check.count('dataTaskWithURL:') == 1
 assert has(check, 'if(fetchingLatestVersion) return;')
 assert updates.count('[self checkForUpdates:') == 1
 for lifecycle in ['viewDidLoad', 'viewWillAppear:', 'viewDidDisappear:']:
-    method = block(updates, '- (void)' + lifecycle)
+    method = brace_body(updates, '- (void)' + lifecycle)
     assert 'checkForUpdates' not in method and 'resume]' not in method
 assert 'completionHandler(nil);' in updates
 assert has(updates, 'text.editable = NO;') and has(updates, 'text.selectable = YES;')
 assert has(updates, 'text.scrollEnabled = YES;') and 'UIDataDetectorTypeNone' in updates
 assert 'presentViewController:' not in updates
 prefs_source = (settings_dir / 'SHDWPrefs.m').read_text()
-symbol = block(prefs_source, 'UIImage *SHDWSettingsSymbol(')
+symbol = brace_body(prefs_source, 'UIImage *SHDWSettingsSymbol(')
 assert anchor(symbol, 'respondsToSelector:') < anchor(symbol, '[UIImage systemImageNamed:')
 assert 'UIImageRenderingModeAlwaysTemplate' in symbol
 root_source = (settings_dir / 'SHDWRootListController.m').read_text()

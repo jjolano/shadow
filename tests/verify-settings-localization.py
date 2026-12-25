@@ -6,23 +6,12 @@ import plistlib
 import re
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_common import anchor, anchor_pattern
+from verify_common import anchor, anchor_pattern, unsplit
 
 SETTINGS = Path(__file__).resolve().parents[1] / "src/ShadowSettings.bundle"
 RESOURCES = SETTINGS / "Resources"
 LANGUAGES = ("en", "ar", "zh-Hans", "zh-Hant")
 TABLES = ("Root", "App", "About")
-
-
-def unsplit(text):
-    """Rejoin adjacent literals (`@"A" @"B"`) that reformat wrapping may split.
-
-    The formatter wraps a long call by breaking its string literal into
-    adjacent literals, so `table:@"App"` can become `table:\n @"Ap"\n @"p"`.
-    C concatenates those back into one string, and every regex here reads the
-    logical string rather than the formatted spelling.
-    """
-    return re.sub(r'"\s*@"', "", text)
 
 
 def strings(text):

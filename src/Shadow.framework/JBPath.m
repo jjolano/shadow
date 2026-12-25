@@ -1,15 +1,12 @@
 #import <Shadow/Core.h>
 #import <Shadow/JBPath.h>
 
-#import <dirent.h>
 #import <limits.h>
 #import <pthread.h>
 #import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
-#import <sys/stat.h>
 #import <sys/time.h>
-#import <unistd.h>
 
 #if !defined(SHADOW_ROOTHIDE) && !defined(SHADOW_TEST_HARNESS)
 

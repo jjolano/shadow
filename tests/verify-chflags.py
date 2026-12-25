@@ -3,7 +3,11 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import brace_body
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src/ShadowCore.dylib/hooks/Universal/libc.x"
@@ -11,17 +15,8 @@ source = SOURCE.read_text()
 
 
 def function(name):
-    start = source.index(f"static int replaced_{name}(")
-    opening = source.index("{", start)
-    depth = 0
-    for end in range(opening, len(source)):
-        if source[end] == "{":
-            depth += 1
-        elif source[end] == "}":
-            depth -= 1
-            if depth == 0:
-                return source[start : end + 1].replace("[_shadow isCPathRestricted:pathname]", "restricted_path(pathname)")
-    raise AssertionError(f"unterminated replaced_{name}")
+    return brace_body(source, f"static int replaced_{name}(").replace(
+        "[_shadow isCPathRestricted:pathname]", "restricted_path(pathname)")
 
 
 prefix = r'''

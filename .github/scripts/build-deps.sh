@@ -109,7 +109,6 @@ legacy_make_args() {
         "THEOS_SDKS_PATH=$sdks"
         "TARGET_OS_DEPLOYMENT_VERSION=$(shadow_lane_field "$FLAVOR" DEPLOY)"
         "TARGET_OS_DEPLOYMENT_VERSION_arm64e=$(shadow_lane_field "$FLAVOR" DEPLOY_ARM64E)"
-        "ADDITIONAL_CFLAGS=-I$RUN/include -fmodules-cache-path=$RUN/module-cache"
         "ADDITIONAL_OBJCFLAGS=-I$RUN/include -fmodules-cache-path=$RUN/module-cache -Wno-unguarded-availability-new"
     )
 }

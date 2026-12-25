@@ -6,19 +6,14 @@ import subprocess
 import tempfile
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_common import anchor, brace_body
+from verify_common import anchor, brace_body, section
 
 
 root = Path(__file__).resolve().parents[1]
 source = (root / "src/ShadowCore.dylib/policy/EnvironmentPolicy.m").read_text()
 
 
-def body(first, last):
-    start = anchor(source, first)
-    return source[start:anchor(source, last, start)]
-
-
-storage = body("static _Thread_local char *shdw_env_path_storage", "static NSString *shdw_env_filtered_path_string(")
+storage = section(source, "static _Thread_local char *shdw_env_path_storage", "static NSString *shdw_env_filtered_path_string(")
 start = anchor(source, "void shdw_env_path_cache_invalidate(void)")
 storage += source[start:source.index("\n#endif\n", start)]
 prefix = r'''
@@ -96,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix="shadow-env-storage-") as tmp:
 # The dictionary view must be driven by the shared name predicate: a hand-kept
 # list drifts (it had already lost BOOTSTRAP_PREFIX, which getenv hid while
 # NSProcessInfo.environment still returned it).
-dict_fn = body("NSDictionary *shdw_env_sanitized_dictionary(", "NSArray<NSString *> *shdw_env_sanitized_argv(")
+dict_fn = section(source, "NSDictionary *shdw_env_sanitized_dictionary(", "NSArray<NSString *> *shdw_env_sanitized_argv(")
 assert "shdw_env_name_hidden(" in dict_fn, (
     "shdw_env_sanitized_dictionary must use the shared name predicate")
 
@@ -179,10 +174,10 @@ with tempfile.TemporaryDirectory(prefix="shadow-env-hidden-") as tmp:
 libc_envvar = (root / "src/ShadowCore.dylib/hooks/Universal/libc_envvar.x").read_text()
 assert "shdw_env_name_hidden(name)" in libc_envvar, (
     "getenv must use the shared name predicate")
-snapshot_fn = body("char ***shdw_env_filtered_snapshot(", "void shdw_procargs2_filter(")
+snapshot_fn = section(source, "char ***shdw_env_filtered_snapshot(", "void shdw_procargs2_filter(")
 assert "shdw_env_entry_hidden(raw[i])" in snapshot_fn, (
     "_NSGetEnviron must use the shared entry predicate")
-env_mirror_fn = body("static void shdw_env_rebuild_locked(void)",
+env_mirror_fn = section(source, "static void shdw_env_rebuild_locked(void)",
                      "void shdw_env_publish_filtered(void)")
 assert "shdw_env_entry_hidden(real[i])" in env_mirror_fn, (
     "raw environ must use the shared entry predicate")

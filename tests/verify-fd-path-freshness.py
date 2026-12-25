@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_common import anchor, anchor_pattern, brace_body, pin
+from verify_common import anchor, anchor_pattern, brace_body, pin, section
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,30 +33,20 @@ assert not re.search(anchor_pattern('{ "closedir",'), libc)
 assert not re.search(anchor_pattern("CFRelease(nil) is a no-op"), libc)
 
 
-def span(text, first, last):
-    """Slice `text` between two anchors, tolerant of reformat spacing."""
-    start = anchor(text, first)
-    return text[start:anchor(text, last, start)]
-
-
-def body(first, last):
-    return span(source, first, last)
-
-
 resolver = brace_body(source, "shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd") + "\n"
-at_path = body("static BOOL shdw_at_path_denied_impl(int dirfd", "BOOL shdw_fd_path_restricted")
+at_path = section(source, "static BOOL shdw_at_path_denied_impl(int dirfd", "BOOL shdw_fd_path_restricted")
 at_path = at_path.replace("@autoreleasepool {", "{")
-fd_path = body("BOOL shdw_fd_path_restricted", "BOOL shdw_fd_path_bundle_exempt")
+fd_path = section(source, "BOOL shdw_fd_path_restricted", "BOOL shdw_fd_path_bundle_exempt")
 fd_bundle_exempt = brace_body(source, "BOOL shdw_fd_path_bundle_exempt(") + "\n"
 readdir = brace_body(source, "NSDictionary* shdw_readdir_options(") + "\n"
 readdir = readdir.replace("@autoreleasepool {", "{")
-libc_fstat = span(libc, "int shdw_fstat_filtered(", "static int (*original_fstatat)(int dirfd")
-libc_readdir_r = span(libc, "static int (*original_readdir_r)", "static struct dirent* (*original_readdir)")
+libc_fstat = section(libc, "int shdw_fstat_filtered(", "static int (*original_fstatat)(int dirfd")
+libc_readdir_r = section(libc, "static int (*original_readdir_r)", "static struct dirent* (*original_readdir)")
 libc_readdir = brace_body(libc, "static struct dirent* (*original_readdir)") + "\n"
 cwd_join = brace_body(source, "BOOL shdw_cwd_join(") + "\n" + brace_body(source, "static BOOL shdw_at_join(") + "\n"
-post_span = body("static BOOL shdw_path_under_immutable_prefix(const char* path) {",
+post_span = section(source, "static BOOL shdw_path_under_immutable_prefix(const char* path) {",
                  "BOOL shdw_region_backing_path_hidden")
-union_span = body("BOOL shdw_resolved_spelling_hidden(const char* canon) {",
+union_span = section(source, "BOOL shdw_resolved_spelling_hidden(const char* canon) {",
                   "BOOL shdw_path_under_system_bind_root")
 
 old_at = """      NSString *path = [NSString stringWithUTF8String:pathname];

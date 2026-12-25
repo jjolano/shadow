@@ -6,7 +6,6 @@ ordered table is exactly the drift this test exists to prevent.
 """
 from pathlib import Path
 import re
-import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 DEF = ROOT / "src/Shadow.framework/Headers/Shadow/SHDWPlugins.def"

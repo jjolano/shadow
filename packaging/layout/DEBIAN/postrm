@@ -1,6 +1,6 @@
-#!/usr/bin/env bash
+#!/bin/sh
 
-if [[ $DPKG_MAINTSCRIPT_ARCH == "iphoneos-arm64" ]]
+if [ "$DPKG_MAINTSCRIPT_ARCH" = "iphoneos-arm64" ]
 then
     DPKG_ROOT="/var/jb"
 fi

@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_common import anchor, anchor_pattern, brace_body, pin_all
+from verify_common import anchor, anchor_pattern, brace_body, pin_all, section
 
 root = Path(__file__).resolve().parents[1]
 settings = root / "src/ShadowSettings.bundle"
@@ -29,21 +29,16 @@ localization = runpy.run_path(str(root / "tests/verify-settings-localization.py"
 localization_tables = localization["verify"]()
 
 
-def body(text, first, last):
-    start = anchor(text, first)
-    return text[start:anchor(text, last, start)]
-
-
 # Compile the original bodies, not Python translations of their behavior.
-helpers = body(prefs, "BOOL SHDWAppFollowsGlobal(", "UIImage *SHDWSettingsSymbol(")
-parser = body(updates, "NSString* version = nil;", "strongSelf->latestVersion = version;")
+helpers = section(prefs, "BOOL SHDWAppFollowsGlobal(", "UIImage *SHDWSettingsSymbol(")
+parser = section(updates, "NSString* version = nil;", "strongSelf->latestVersion = version;")
 source = '#import <Foundation/Foundation.h>\n#import <objc/runtime.h>\n#include <assert.h>\n'
 source += "\n".join(re.findall(
     r'^#define SHDW(?:AppEnabled|AppDisabled|DetectorAggressive|SingleToggleMigration)ID\s+@"[^"]+"',
     keys, re.M))
 source += '\nBOOL SHDWAppIsCustomized(id appPrefs);\n' + helpers
 source += '#define JBPath(path) (path)\n#define THEOS_PACKAGE_INSTALL_PREFIX "/test-bootstrap"\n'
-source += pin_all(body(prefs, 'NSString *SHDWInstalledVersion(', 'BOOL SHDWAppEnabled('),
+source += pin_all(section(prefs, 'NSString *SHDWInstalledVersion(', 'BOOL SHDWAppEnabled('),
                   'SHDWInstalledVersion(void)', 'readInstalledVersion(void)')
 source += '''
 static NSDictionary *localFiles;
@@ -67,7 +62,7 @@ static id testSymbol(id cls, SEL selector, NSString *name) {
     return [name isEqualToString:@"missing"] ? nil : [UIImage new];
 }
 '''
-source += body(prefs, "UIImage *SHDWSettingsSymbol(", "BOOL SHDWAppAggressive(")
+source += section(prefs, "UIImage *SHDWSettingsSymbol(", "BOOL SHDWAppAggressive(")
 source += r'''
 // Minimal UIKit/Preferences and session doubles execute the real controllers.
 typedef struct { double top, left, bottom, right; } UIEdgeInsets;
@@ -175,7 +170,7 @@ static NSIndexPath *row(NSInteger section, NSInteger item) {
 - (void)setProperty:(id)value forKey:(NSString *)key { self.properties[key] = value; }
 @end
 '''
-source += body(prefs, 'void SHDWLocalizeSpecifiers(', 'NSString *SHDWInstalledVersion(')
+source += section(prefs, 'void SHDWLocalizeSpecifiers(', 'NSString *SHDWInstalledVersion(')
 source += r'''
 static NSDictionary *localizedTables;
 static NSString *testLanguage = @"en";
@@ -267,7 +262,7 @@ static NSString *SHDWInstalledVersion(void) { return installedVersion; }
 @interface SHDWAboutListController : PSViewController @end
 '''
 source += brace_body(prefs, 'void SHDWOpenURL(') + '\n'
-source += body(about, '@implementation', '- (void)openGitHub:') + '\n@end\n'
+source += section(about, '@implementation', '- (void)openGitHub:') + '\n@end\n'
 source += '@interface SHDWUpdatesController : PSViewController @end\n'
 source += updates[anchor(updates, '@implementation'):]
 source += r'''
@@ -315,7 +310,7 @@ source += '''
 @end
 @implementation SHDWRootListController
 '''
-source += body(root_controller, '- (id)readPreferenceValue:', '- (void)setPreferenceValue:') + '\n@end\n'
+source += section(root_controller, '- (id)readPreferenceValue:', '- (void)setPreferenceValue:') + '\n@end\n'
 source += '''
 static NSDictionary *parse(NSData *data, NSInteger status, NSError *error) {
     NSURLResponse *response = [[NSHTTPURLResponse alloc]

@@ -96,7 +96,7 @@ legacy_args() { # sets ABI_ARGS for the old arm64e ABI
 modern_args() { # sets ABI_ARGS for the new arm64e ABI
     ABI_ARGS=()
     [ "$(uname -s)" = Linux ] || return 0
-    theos_abi_require new "${1:-modern lane}"
+    theos_abi_require new "modern lane"
     mapfile -t ABI_ARGS < <(theos_abi_args new)
 }
 

@@ -100,7 +100,6 @@ static BOOL shdwPseudoWouldDeny(ShadowRestrictionContext context,
   }
 
   if ([path isEqualToString:@"/private/preboot"] ||
-      [path isEqualToString:@"/dev/null"] ||
       [path isEqualToString:
                 @"/var/mobile/Library/Preferences/.GlobalPreferences.plist"] ||
       [path hasPrefix:@"/var/mobile/Library/Preferences/com.apple."] ||
@@ -236,9 +235,7 @@ static const NSUInteger kShadowAuditRingCapacity = 256;
 
 // ---------------------------------------------------------------------------
 - (BOOL)isPathRestrictedQuery:(ShadowRestrictionQuery *)query {
-  @autoreleasepool {
-    return [self _pathRestrictedQuery:query];
-  }
+  return [self _pathRestrictedQuery:query];
 }
 
 // Use the current snapshot; do not refresh or resolve while the platform's

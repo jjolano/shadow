@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_common import anchor, brace_body, pin_all
+from verify_common import anchor, brace_body, pin_all, section
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,12 +19,7 @@ PATH_REWRITE = ROOT / "src/ShadowCore.dylib/hooks/Universal/path_rewrite.c"
 source = SOURCE.read_text()
 
 
-def body(first, last):
-    start = anchor(source, first)
-    return source[start:anchor(source, last, start)]
-
-
-hook = body("static int (*original_fstatat)(int dirfd", "static BOOL shdw_dir_entry_external_hidden(")
+hook = section(source, "static int (*original_fstatat)(int dirfd", "static BOOL shdw_dir_entry_external_hidden(")
 hook = pin_all(hook, "[_shadow isCPathRestricted:pathname]", "is_restricted(pathname)")
 
 prefix = r'''
@@ -474,7 +469,7 @@ int main(void) {
 
 for first, last in [("static int (*original_access)", "static ssize_t (*original_readlink)"),
                     ("static int (*original_stat)", "static int (*original_lstat)")]:
-    hook += pin_all(body(first, last), "[_shadow isCPathRestricted:pathname]", "is_restricted(pathname)")
+    hook += pin_all(section(source, first, last), "[_shadow isCPathRestricted:pathname]", "is_restricted(pathname)")
 
 policy = POLICY.read_text()
 hook = "\n".join(brace_body(policy, signature) for signature in (

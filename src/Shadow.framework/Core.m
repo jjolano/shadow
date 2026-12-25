@@ -6,11 +6,9 @@
 #import "RestrictionEngine.h"
 #import "RestrictionQuery.h"
 
-#import <dlfcn.h>
 #import <errno.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
-#import <stdlib.h>
 
 #import "../../vendor/apple/dyld_priv.h"
 #import "../common.h"
