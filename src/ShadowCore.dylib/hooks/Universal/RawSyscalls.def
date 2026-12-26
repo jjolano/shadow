@@ -174,6 +174,13 @@ SHADW_RAWSYSCALL(SYS_setattrlistat, AT, GETATTRLISTAT, 0, 0)
 SHADW_RAWSYSCALL(SYS_open_nocancel, PATH, OPEN, 0, 1)
 SHADW_RAWSYSCALL(SYS_openat_nocancel, AT, OPENAT, 0, 1)
 SHADW_RAWSYSCALL(SYS_open_dprotected_np, PATH, OPENDP, 0, 1)
+// guarded_open_np / guarded_open_dprotected_np: same path-taking guard as
+// the open family; the dispatch hides them by substituting "" in the
+// forwarders (see GUARDEDOPEN in syscall.x) so the kernel's guard-flag
+// validation keeps its absent-path error shape. Numbers 441/484 exist on
+// every lane SDK.
+SHADW_RAWSYSCALL(SYS_guarded_open_np, GUARDEDOPEN, GUARDEDOPEN, 0, 1)
+SHADW_RAWSYSCALL(SYS_guarded_open_dprotected_np, GUARDEDOPEN, GUARDEDOPENDP, 0, 1)
 SHADW_RAWSYSCALL(SYS___pthread_chdir, PATH, P1, 0, 0)
 SHADW_RAWSYSCALL(SYS_statfs, PATH, P2I, 0, 0)
 SHADW_RAWSYSCALL(SYS_statfs64, STATFS, P2I, 0, 0)

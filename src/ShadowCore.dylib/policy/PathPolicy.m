@@ -240,6 +240,10 @@ const char *shdw_standardize_lexical(const char *path) {
 // predicates that consult it so the pinned standardizer extraction above
 // stays self-contained.
 static const char *shdw_path_physical_spelling(const char *path);
+static const char *shdw_path_parent_spelling(const char *path);
+static BOOL shdw_path_is_terminal_directory_form(const char *path);
+static BOOL shdw_path_terminal_directory_realpath(const char *path,
+                                                  char out[PATH_MAX]);
 // Immutable system prefixes for alias resolution below: no sandboxed caller
 // can plant a symlink under them, so a spelling rooted here cannot alias
 // anywhere else through an attacker-controlled link. Deliberately tight —
@@ -362,9 +366,33 @@ BOOL shdw_path_is_external_hidden_nofollow(const char *pathname) {
   }
   if (shdw_path_is_external_hidden_lexical(pathname))
     return YES;
-  const char *physical = shdw_path_physical_spelling(pathname);
-  if (physical && shdw_path_is_external_hidden_lexical(physical))
-    return YES;
+  if (shdw_path_is_terminal_directory_form(pathname)) {
+    char resolved[PATH_MAX];
+    if (!shdw_path_terminal_directory_realpath(pathname, resolved))
+      return YES;
+    if (shdw_path_is_external_hidden_lexical(resolved))
+      return YES;
+    if (strcmp(resolved, pathname) != 0 &&
+        shdw_path_is_external_hidden_nofollow(resolved))
+      return YES;
+    return NO;
+  }
+  const char *physical = shdw_path_parent_spelling(pathname);
+  if (physical) {
+    if (shdw_path_is_external_hidden_lexical(physical))
+      return YES;
+    const char *slash = strrchr(physical, '/');
+    if (slash && slash != physical && slash[1]) {
+      char parent[PATH_MAX];
+      size_t n = (size_t)(slash - physical);
+      if (n < sizeof(parent)) {
+        memcpy(parent, physical, n);
+        parent[n] = '\0';
+        if (shdw_dir_leaf_external_hidden(parent, slash + 1))
+          return YES;
+      }
+    }
+  }
   return NO;
 }
 
@@ -379,13 +407,44 @@ BOOL shdw_path_ruleset_denied_nofollow(const char *path) {
   if (!path || !path[0])
     return NO;
   int saved_errno = errno;
+  if (path[0] != '/') {
+    char joined[PATH_MAX * 2];
+    BOOL denied = !shdw_cwd_join(path, joined, sizeof(joined)) ||
+                  shdw_path_ruleset_denied_nofollow(joined);
+    errno = saved_errno;
+    return denied;
+  }
+  if (shdw_path_is_terminal_directory_form(path)) {
+    char resolved[PATH_MAX];
+    if (!shdw_path_terminal_directory_realpath(path, resolved)) {
+      errno = saved_errno;
+      return YES;
+    }
+    BOOL denied = strcmp(resolved, path) != 0 &&
+                  shdw_path_ruleset_denied_nofollow(resolved);
+    if (!denied) {
+      @autoreleasepool {
+        NSString *entry = [NSString stringWithUTF8String:resolved];
+        denied = entry && [_shadow isPathRestricted:entry
+                                             options:@{kShadowRestrictionNoFollow : @YES}];
+      }
+    }
+    errno = saved_errno;
+    return denied;
+  }
   BOOL denied = NO;
   @autoreleasepool {
     NSString *p = [NSString stringWithUTF8String:path];
-    denied = (p != nil) && [_shadow isPathRestricted:p
-                                             options:@{
-                                               kShadowRestrictionNoFollow : @YES
-                                             }];
+    denied = p && [_shadow isPathRestricted:p
+                                    options:@{kShadowRestrictionNoFollow : @YES}];
+    if (!denied) {
+      const char *resolved = shdw_path_parent_spelling(path);
+      if (resolved) {
+        NSString *entry = [NSString stringWithUTF8String:resolved];
+        denied = entry && [_shadow isPathRestricted:entry
+                                             options:@{kShadowRestrictionNoFollow : @YES}];
+      }
+    }
   }
   errno = saved_errno;
   return denied;
@@ -553,7 +612,34 @@ BOOL shdw_path_is_main_bundle_exempt(const char *pathname) {
 static _Thread_local char shdw_physical_scratch[PATH_MAX];
 
 static const char *shdw_path_physical_spelling(const char *path) {
-  if (!path || path[0] != '/' || strstr(path, "..") == NULL) {
+  if (!path || strstr(path, "..") == NULL)
+    return NULL;
+  return shdw_path_parent_spelling(path);
+}
+
+static BOOL shdw_path_is_terminal_directory_form(const char *path) {
+  if (!path || !path[0])
+    return NO;
+  size_t len = strlen(path);
+  if (path[len - 1] == '/')
+    return YES;
+  const char *slash = strrchr(path, '/');
+  const char *leaf = slash ? slash + 1 : path;
+  return strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0;
+}
+
+static BOOL shdw_path_terminal_directory_realpath(const char *path,
+                                                  char out[PATH_MAX]) {
+  if (!path || path[0] != '/' || !out)
+    return NO;
+  int saved_errno = errno;
+  BOOL ok = realpath(path, out) != NULL;
+  errno = saved_errno;
+  return ok;
+}
+
+static const char *shdw_path_parent_spelling(const char *path) {
+  if (!path || path[0] != '/') {
     return NULL;
   }
   size_t len = strlen(path);
@@ -735,7 +821,7 @@ BOOL shdw_path_post_hidden(const char *path) {
 // contradictory instead of admitting.
 static shdw_post_verdict_t
 shdw_at_post_verify_impl(int dirfd, const char *pathname, uint64_t answered_dev,
-                         uint64_t answered_ino, BOOL match_identity) {
+                         uint64_t answered_ino, BOOL match_identity, BOOL legacy) {
   if (!pathname || !pathname[0])
     return SHDW_POST_ADMIT;
   int saved_errno = errno;
@@ -756,7 +842,8 @@ shdw_at_post_verify_impl(int dirfd, const char *pathname, uint64_t answered_dev,
       if (shdw_resolved_spelling_hidden(canon)) {
         verdict = SHDW_POST_DENY_HIDDEN;
       } else if (match_identity && ((uint64_t)sb.st_dev != answered_dev ||
-                                    (uint64_t)sb.st_ino != answered_ino)) {
+                                    (legacy ? (uint32_t)sb.st_ino != answered_ino
+                                            : (uint64_t)sb.st_ino != answered_ino))) {
         // The re-opened object is not the answered one: the entry
         // moved between the samples (atomic-swap flipper). Admitting
         // would hand back the previous occupant's identity; denying
@@ -774,7 +861,7 @@ shdw_at_post_verify_impl(int dirfd, const char *pathname, uint64_t answered_dev,
 // contract): re-open the request spelling and classify the re-opened
 // object with the same resolving shape as the substitution verifier.
 shdw_post_verdict_t shdw_at_post_verify(int dirfd, const char *pathname) {
-  return shdw_at_post_verify_impl(dirfd, pathname, 0, 0, NO);
+  return shdw_at_post_verify_impl(dirfd, pathname, 0, 0, NO, NO);
 }
 
 // Identity-matched twin (see the header contract): same single re-open
@@ -791,7 +878,13 @@ shdw_post_verdict_t shdw_at_post_verify_match(int dirfd, const char *pathname,
                                               uint64_t answered_dev,
                                               uint64_t answered_ino) {
   return shdw_at_post_verify_impl(dirfd, pathname, answered_dev, answered_ino,
-                                  YES);
+                                  YES, NO);
+}
+shdw_post_verdict_t shdw_at_post_verify_match_legacy(int dirfd, const char *pathname,
+                                                     uint64_t answered_dev,
+                                                     uint32_t answered_ino) {
+  return shdw_at_post_verify_impl(dirfd, pathname, answered_dev, answered_ino,
+                                  YES, YES);
 }
 BOOL shdw_at_post_hidden(int dirfd, const char *pathname) {
   if (!pathname || !pathname[0])

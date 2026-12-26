@@ -71,6 +71,8 @@ awk -v def="$DEF" -v syscall="$SYSCALL" '
         fdret["SYS_open"] = 1; fdret["SYS_open_nocancel"] = 1
         fdret["SYS_open_extended"] = 1; fdret["SYS_open_dprotected_np"] = 1
         fdret["SYS_openat"] = 1; fdret["SYS_openat_nocancel"] = 1
+        fdret["SYS_guarded_open_np"] = 1
+        fdret["SYS_guarded_open_dprotected_np"] = 1
         n = 0
         while ((getline line < def) > 0) {
             gsub(/^[ \t]+|[ \t]+$/, "", line)

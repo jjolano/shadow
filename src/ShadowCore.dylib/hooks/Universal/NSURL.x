@@ -48,8 +48,64 @@ static BOOL _shdw_resultURLRestricted(NSURL* result) {
     return _shdw_resultURLRestrictedWithOptions(result, nil);
 }
 
+static CFDataRef (*shdw_original_CFURLCreateBookmarkData)(CFAllocatorRef, CFURLRef, CFURLBookmarkCreationOptions, CFArrayRef, CFURLRef, CFErrorRef*);
+
+static CFDataRef shdw_CFURLCreateBookmarkData(CFAllocatorRef allocator, CFURLRef url, CFURLBookmarkCreationOptions options, CFArrayRef keys, CFURLRef relativeURL, CFErrorRef* error) {
+    BOOL ext = isCallerExternal();
+    if(ext) {
+        @autoreleasepool {
+            NSURL* target = (__bridge NSURL*)url;
+            if(_shdw_resultURLRestricted(target)) {
+                if(error) {
+                    *error = (__bridge_retained CFErrorRef)[Shadow fileErrorWithCode:NSFileReadNoSuchFileError path:[target path] url:target];
+                }
+                return NULL;
+            }
+        }
+    }
+    return shdw_original_CFURLCreateBookmarkData(allocator, url, options, keys, relativeURL, error);
+}
+
+void* shdw_sym_policy_lookup_cfbookmark(const char* name) {
+    return shdw_original_CFURLCreateBookmarkData && strcmp(name, "CFURLCreateBookmarkData") == 0
+        ? (void*)shdw_CFURLCreateBookmarkData : NULL;
+}
+
+static Boolean (*shdw_original_CFURLResourceIsReachable)(CFURLRef, CFErrorRef*);
+
+static Boolean shdw_CFURLResourceIsReachable(CFURLRef url, CFErrorRef* error) {
+    BOOL ext = isCallerExternal();
+    if(ext) {
+        @autoreleasepool {
+            NSURL* target = (__bridge NSURL*)url;
+            if([target isFileURL] && _shdw_resultURLRestricted(target)) {
+                if(error) {
+                    *error = (__bridge_retained CFErrorRef)[Shadow fileErrorWithCode:NSFileReadNoSuchFileError path:[target path] url:target];
+                }
+                return false;
+            }
+        }
+    }
+    return shdw_original_CFURLResourceIsReachable ? shdw_original_CFURLResourceIsReachable(url, error) : false;
+}
+
+void* shdw_sym_policy_lookup_cfreachable(const char* name) {
+    return shdw_original_CFURLResourceIsReachable && strcmp(name, "CFURLResourceIsReachable") == 0
+        ? (void*)shdw_CFURLResourceIsReachable : NULL;
+}
+
 %group shadowhook_NSURL
 %hook NSURL
+- (NSData *)bookmarkDataWithOptions:(NSURLBookmarkCreationOptions)options includingResourceValuesForKeys:(NSArray<NSURLResourceKey> *)keys relativeToURL:(NSURL *)relativeURL error:(NSError * _Nullable *)error __attribute__((annotate("hookkit:allow_inherited"))) {
+    if(isCallerExternal() && _shdw_resultURLRestricted(self)) {
+        if(error) {
+            *error = [Shadow fileErrorWithCode:NSFileReadNoSuchFileError path:[self path] url:self];
+        }
+        return nil;
+    }
+    return %orig;
+}
+
 - (BOOL)checkResourceIsReachableAndReturnError:(NSError * _Nullable *)error __attribute__((annotate("hookkit:allow_inherited"))) {
     if(isCallerExternal() && _shdw_resultURLRestricted(self)) {
         if(error) {
@@ -486,6 +542,20 @@ void shdw_universal_nsurl(SHDWHookSession* hooks) {
 
     %init(shadowhook_NSURL);
     %init(shadowhook_NSURLSession);
+    if(!shdw_original_CFURLCreateBookmarkData) {
+        shdw_original_CFURLCreateBookmarkData = dlsym(RTLD_DEFAULT, "CFURLCreateBookmarkData");
+        if(shdw_original_CFURLCreateBookmarkData) {
+            [hooks hookRebindSymbol:@"CFURLCreateBookmarkData" withReplacement:(void*)shdw_CFURLCreateBookmarkData outOldPtr:NULL];
+            SHDWRememberHookedIMPRemap((void*)shdw_CFURLCreateBookmarkData, (void*)shdw_original_CFURLCreateBookmarkData);
+        }
+    }
+    if(!shdw_original_CFURLResourceIsReachable) {
+        shdw_original_CFURLResourceIsReachable = dlsym(RTLD_DEFAULT, "CFURLResourceIsReachable");
+        if(shdw_original_CFURLResourceIsReachable) {
+            [hooks hookRebindSymbol:@"CFURLResourceIsReachable" withReplacement:(void*)shdw_CFURLResourceIsReachable outOldPtr:NULL];
+            SHDWRememberHookedIMPRemap((void*)shdw_CFURLResourceIsReachable, (void*)shdw_original_CFURLResourceIsReachable);
+        }
+    }
 
     // Record replacement (post-hook IMP) -> original in the dladdr remap table.
     for(size_t i = 0; i < sizeof(kShadowURLSessionSelectors) / sizeof(kShadowURLSessionSelectors[0]); i++) {

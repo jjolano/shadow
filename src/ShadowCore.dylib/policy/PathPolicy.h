@@ -137,6 +137,9 @@ shdw_post_verdict_t shdw_at_post_verify(int dirfd, const char *pathname);
 shdw_post_verdict_t shdw_at_post_verify_match(int dirfd, const char *pathname,
                                               uint64_t answered_dev,
                                               uint64_t answered_ino);
+shdw_post_verdict_t shdw_at_post_verify_match_legacy(int dirfd, const char *pathname,
+                                                     uint64_t answered_dev,
+                                                     uint32_t answered_ino);
 
 // Whether a spelling can resolve through attacker-controlled links (pure
 // string logic, no filesystem): gates verify-after-use substitution, which

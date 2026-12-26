@@ -139,6 +139,73 @@ static BOOL shdw_enumerated_url_hidden(NSURL* url, NSString* base) {
     return shdw_enumerated_entry_hidden(base, [url path]);
 }
 
+static CFURLEnumeratorResult (*shdw_original_CFURLEnumeratorGetNextURL)(CFURLEnumeratorRef, CFURLRef*, CFErrorRef*);
+
+static BOOL shdw_cf_enumerator_error_value_hidden(id value) {
+    if([value isKindOfClass:[NSURL class]]) {
+        return shdw_enumerated_url_hidden(value, nil) || [_shadow isURLRestricted:value options:nil];
+    }
+    if([value isKindOfClass:[NSString class]]) {
+        return shdw_enumerated_entry_hidden(nil, value) || [_shadow isPathRestricted:value options:nil];
+    }
+    return NO;
+}
+
+static BOOL shdw_cf_enumerator_error_hidden(NSError* error) {
+    while(error) {
+        NSDictionary* info = error.userInfo;
+        if(shdw_cf_enumerator_error_value_hidden(info[NSURLErrorKey]) ||
+           shdw_cf_enumerator_error_value_hidden(info[NSFilePathErrorKey]) ||
+           shdw_cf_enumerator_error_value_hidden(info[(__bridge NSString*)kCFErrorURLKey]) ||
+           shdw_cf_enumerator_error_value_hidden(info[(__bridge NSString*)kCFErrorFilePathKey])) {
+            return YES;
+        }
+        NSError* underlying = info[NSUnderlyingErrorKey] ?: info[(__bridge NSString*)kCFErrorUnderlyingErrorKey];
+        if(![underlying isKindOfClass:[NSError class]] || underlying == error) {
+            break;
+        }
+        error = underlying;
+    }
+    return NO;
+}
+
+static CFURLEnumeratorResult shdw_CFURLEnumeratorGetNextURL(CFURLEnumeratorRef enumerator, CFURLRef* url, CFErrorRef* error) {
+    BOOL ext = isCallerExternal();
+    if(!ext) {
+        return shdw_original_CFURLEnumeratorGetNextURL(enumerator, url, error);
+    }
+    for(;;) {
+        CFURLEnumeratorResult result = shdw_original_CFURLEnumeratorGetNextURL(enumerator, url, error);
+        BOOL hidden = NO;
+        @autoreleasepool {
+            if(result == kCFURLEnumeratorError && error && *error &&
+               CFURLEnumeratorGetDescendentLevel(enumerator) > 0) {
+                hidden = shdw_cf_enumerator_error_hidden((__bridge NSError*)*error);
+            } else if(url && (result == kCFURLEnumeratorSuccess || result == kCFURLEnumeratorDirectoryPostOrderSuccess)) {
+                NSURL* entry = (__bridge NSURL*)*url;
+                hidden = shdw_enumerated_url_hidden(entry, nil) || [_shadow isURLRestricted:entry options:nil];
+            }
+        }
+        if(!hidden) {
+            return result;
+        }
+        if(result == kCFURLEnumeratorError) {
+            CFRelease(*error);
+            *error = NULL;
+        } else {
+            if(result == kCFURLEnumeratorSuccess) {
+                CFURLEnumeratorSkipDescendents(enumerator);
+            }
+            *url = NULL;
+        }
+    }
+}
+
+void* shdw_sym_policy_lookup_cfenumerator(const char* name) {
+    return shdw_original_CFURLEnumeratorGetNextURL && strcmp(name, "CFURLEnumeratorGetNextURL") == 0
+        ? (void*)shdw_CFURLEnumeratorGetNextURL : NULL;
+}
+
 // Enumerator state and the per-item decision used by directory listings.
 static NSString* shdw_enumerator_base(id enumerator) {
     NSString* base = objc_getAssociatedObject(enumerator, _NSDirectoryEnumerator_shdw_key);
@@ -1418,6 +1485,13 @@ static void *gShadowReadableOrig = NULL;
 void* shdw_universal_readable_file_original(void) { return gShadowReadableOrig; }
 
 void shdw_universal_filesystem_objc(SHDWHookSession* hooks) {
+    if(!shdw_original_CFURLEnumeratorGetNextURL) {
+        shdw_original_CFURLEnumeratorGetNextURL = dlsym(RTLD_DEFAULT, "CFURLEnumeratorGetNextURL");
+        if(shdw_original_CFURLEnumeratorGetNextURL) {
+            [hooks hookRebindSymbol:@"CFURLEnumeratorGetNextURL" withReplacement:(void*)shdw_CFURLEnumeratorGetNextURL outOldPtr:NULL];
+            SHDWRememberHookedIMPRemap((void*)shdw_CFURLEnumeratorGetNextURL, (void*)shdw_original_CFURLEnumeratorGetNextURL);
+        }
+    }
     Class fmCls = objc_getClass("NSFileManager");
     SEL fmSel = sel_registerName("fileExistsAtPath:");
     Method fm = class_getInstanceMethod(fmCls, fmSel);

@@ -5,6 +5,11 @@
 #import <string.h>
 #import <stdlib.h>
 #import <unistd.h>
+#import <sys/attr.h>
+#import <sys/kauth.h>
+
+extern int __close_nocancel(int fd);
+extern int __fcntl_nocancel(int fd, int cmd, void *arg);
 
 int (*original_open)(const char *pathname, int oflag, ...);
 int replaced_open(const char *pathname, int oflag, ...) {
@@ -304,6 +309,407 @@ int replaced_openat_authenticated_np(int dirfd, const char* path, struct ad_open
     }
 
     return shdw_open_finish(verdict, SHDW_OPEN_CALL(flags, mode, original_openat_authenticated_np, dirfd, path, auth, flags));
+}
+
+// Guarded open family: guarded_open_np / __guarded_open_np and the
+// dprotected pair (the public wrappers forward to the __ stubs in
+// libsystem_kernel). Same external-hidden/ruleset path policy as open();
+// the kernel validates flags/guardflags/guard before it looks up the path,
+// so a hidden/ruleset-restricted or write-denied path is submitted as ""
+// instead of being pre-denied: the kernel's own validation order and
+// absent-path result stay identical (no EINVAL/EFAULT-vs-ENOENT split
+// between hidden and absent, and no libc-vs-raw guarded-open split).
+void shdw_guarded_close_fd(int fd, const void *guard) {
+    static int (*guarded_close)(int, const void *);
+    if(!guarded_close) {
+        guarded_close = dlsym(RTLD_DEFAULT, "guarded_close_np");
+    }
+    if(guarded_close && guard && guarded_close(fd, guard) == 0) {
+        return;
+    }
+    close(fd);
+}
+
+static const char* shdw_guarded_open_submit_path(const char* path, int flags,
+                                                 BOOL ext) {
+    if(!ext) {
+        return path;
+    }
+
+    if(((flags & O_CREAT) && shdw_detector_c_write_path_denied(path)) ||
+       (!shdw_path_is_main_bundle_exempt(path) &&
+        (shdw_path_is_external_hidden_lexical(path) || [_shadow isCPathRestricted:path]))) {
+        return "";
+    }
+
+    return path;
+}
+
+static int shdw_guarded_open_finish(int fd, BOOL ext, const void* guard) {
+    // Verify-after-use (alias TOCTOU): the handed-out fd decides, and the
+    // guard id closes a GUARD_CLOSE descriptor without an exception.
+    if(fd >= 0 && ext && shdw_fd_names_hidden(fd)) {
+        shdw_guarded_close_fd(fd, guard);
+        errno = ENOENT;
+        return -1;
+    }
+    return fd;
+}
+
+int (*original_guarded_open_np)(const char* path, const void* guard, unsigned int guardflags, int flags, ...);
+int replaced_guarded_open_np(const char* path, const void* guard, unsigned int guardflags, int flags, ...) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "guarded_open_np", ext);
+
+    mode_t mode = 0;
+    BOOL hasMode = (flags & O_CREAT) != 0;
+    if(hasMode) {
+        va_list args;
+        va_start(args, flags);
+        mode = (mode_t) va_arg(args, int);
+        va_end(args);
+    }
+
+    const char* submit = shdw_guarded_open_submit_path(path, flags, ext);
+
+    int fd = hasMode ? original_guarded_open_np(submit, guard, guardflags, flags, mode)
+                     : original_guarded_open_np(submit, guard, guardflags, flags);
+    return shdw_guarded_open_finish(fd, ext, guard);
+}
+
+int (*original___guarded_open_np)(const char* path, const void* guard, unsigned int guardflags, int flags, int mode);
+int replaced___guarded_open_np(const char* path, const void* guard, unsigned int guardflags, int flags, int mode) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "guarded_open_np", ext);
+
+    const char* submit = shdw_guarded_open_submit_path(path, flags, ext);
+
+    int fd = original___guarded_open_np(submit, guard, guardflags, flags, mode);
+    return shdw_guarded_open_finish(fd, ext, guard);
+}
+
+int (*original_guarded_open_dprotected_np)(const char* path, const void* guard, unsigned int guardflags, int flags, int dpclass, int dpflags, ...);
+int replaced_guarded_open_dprotected_np(const char* path, const void* guard, unsigned int guardflags, int flags, int dpclass, int dpflags, ...) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "guarded_open_dprotected_np", ext);
+
+    mode_t mode = 0;
+    BOOL hasMode = (flags & O_CREAT) != 0;
+    if(hasMode) {
+        va_list args;
+        va_start(args, dpflags);
+        mode = (mode_t) va_arg(args, int);
+        va_end(args);
+    }
+
+    const char* submit = shdw_guarded_open_submit_path(path, flags, ext);
+
+    int fd = hasMode ? original_guarded_open_dprotected_np(submit, guard, guardflags, flags, dpclass, dpflags, mode)
+                     : original_guarded_open_dprotected_np(submit, guard, guardflags, flags, dpclass, dpflags);
+    return shdw_guarded_open_finish(fd, ext, guard);
+}
+
+int (*original___guarded_open_dprotected_np)(const char* path, const void* guard, unsigned int guardflags, int flags, int dpclass, int dpflags, int mode);
+int replaced___guarded_open_dprotected_np(const char* path, const void* guard, unsigned int guardflags, int flags, int dpclass, int dpflags, int mode) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "guarded_open_dprotected_np", ext);
+
+    const char* submit = shdw_guarded_open_submit_path(path, flags, ext);
+
+    int fd = original___guarded_open_dprotected_np(submit, guard, guardflags, flags, dpclass, dpflags, mode);
+    return shdw_guarded_open_finish(fd, ext, guard);
+}
+
+// Exported double-underscore raw syscall stubs (libSystem dlsym and linked
+// imports): distinct from the public wrappers above, with fixed-ABI
+// continuations (the public open family is variadic, so its stack mode slot
+// cannot serve these syscall-register callers). Denied paths are submitted as
+// "" so kernel argument validation order and the absent-path error shape stay
+// identical to the public hooks.
+static const char* shdw_stub_open_submit_path(const char* path, int flags,
+                                              BOOL ext) {
+    if(!ext) {
+        return path;
+    }
+    if(((flags & O_CREAT) && shdw_detector_c_write_path_denied(path)) ||
+       (!shdw_path_is_main_bundle_exempt(path) &&
+        (shdw_path_is_external_hidden_lexical(path) || [_shadow isCPathRestricted:path]))) {
+        return "";
+    }
+    return path;
+}
+
+static BOOL shdw_stub_at_bundle_exempt(int dirfd, const char* path) {
+    if(!path || !path[0]) {
+        return NO;
+    }
+    if(path[0] == '/') {
+        return shdw_path_is_main_bundle_exempt(path);
+    }
+    char parent[PATH_MAX];
+    if(shdw_resolve_dirfd_path(dirfd, path, parent, sizeof(parent)) != SHADW_DIRFD_OK) {
+        return NO;
+    }
+    char joined[PATH_MAX * 2];
+    int n = snprintf(joined, sizeof(joined), "%s/%s", parent, path);
+    return n > 0 && n < (int)sizeof(joined) && shdw_path_is_main_bundle_exempt(joined);
+}
+
+static const char* shdw_stub_openat_submit_path(int dirfd, const char* path,
+                                                int flags, BOOL ext) {
+    if(!ext) {
+        return path;
+    }
+    if((flags & O_CREAT) && shdw_detector_c_write_path_at_denied(dirfd, path)) {
+        return "";
+    }
+    if(shdw_stub_at_bundle_exempt(dirfd, path)) {
+        return path;
+    }
+    if(shdw_at_path_denied(dirfd, path)) {
+        return "";
+    }
+    return path;
+}
+
+static int shdw_stub_fd_finish(int fd, BOOL ext) {
+    if(fd >= 0 && ext && shdw_fd_names_hidden(fd)) {
+        close(fd);
+        errno = ENOENT;
+        return -1;
+    }
+    return fd;
+}
+
+int (*original___open)(const char* path, int flags, int mode);
+int replaced___open(const char* path, int flags, int mode) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "open", ext);
+    const char* submit = shdw_stub_open_submit_path(path, flags, ext);
+    return shdw_stub_fd_finish(original___open(submit, flags, mode), ext);
+}
+
+// Noncancelable descriptor queries for the *_nocancel stubs: those entrypoints
+// are not cancellation points, so the F_GETPATH issued on their behalf must
+// not be either. Lexical classification only; nothing is opened.
+static BOOL shdw_fd_names_hidden_nocancel(int fd) {
+    int saved_errno = errno;
+    char canon[PATH_MAX];
+    BOOL hidden = NO;
+    if(fd >= 0 && __fcntl_nocancel(fd, F_GETPATH, canon) != -1) {
+        hidden = shdw_path_is_external_hidden_lexical(canon);
+        char* slash = strrchr(canon, '/');
+        if(!hidden && slash && slash != canon && slash[1]) {
+            *slash = '\0';
+            hidden = shdw_dir_leaf_external_hidden(canon, slash + 1);
+        }
+    }
+    errno = saved_errno;
+    return hidden;
+}
+
+// Noncancelable twin of shdw_resolve_dirfd_path() for a relative operand.
+static shdw_dirfd_status_t shdw_resolve_relative_nocancel(int dirfd, char out[PATH_MAX]) {
+    int saved_errno = errno;
+    shdw_dirfd_status_t status;
+    struct stat st;
+    if(dirfd == AT_FDCWD) {
+        status = getcwd(out, PATH_MAX) ? SHADW_DIRFD_OK : SHADW_DIRFD_DENY;
+    } else if(__fcntl_nocancel(dirfd, F_GETPATH, out) != -1) {
+        status = SHADW_DIRFD_OK;
+    } else {
+        status = fstat(dirfd, &st) == 0 && S_ISDIR(st.st_mode) ? SHADW_DIRFD_DENY : SHADW_DIRFD_ORIGINAL;
+    }
+    errno = saved_errno;
+    return status;
+}
+
+int (*original___open_nocancel)(const char* path, int flags, int mode);
+int replaced___open_nocancel(const char* path, int flags, int mode) {
+    int caller_errno = errno;
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "open", ext);
+    const char* submit = shdw_stub_open_submit_path(path, flags, ext);
+    int fd = original___open_nocancel(submit, flags, mode);
+    if(fd >= 0 && ext && shdw_fd_names_hidden_nocancel(fd)) {
+        __close_nocancel(fd);
+        errno = ENOENT;
+        return -1;
+    }
+    if(fd >= 0) {
+        errno = caller_errno;
+    }
+    return fd;
+}
+
+int (*original___openat)(int fd, const char* path, int flags, int mode);
+int replaced___openat(int fd, const char* path, int flags, int mode) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "openat", ext);
+    const char* submit = shdw_stub_openat_submit_path(fd, path, flags, ext);
+    return shdw_stub_fd_finish(original___openat(fd, submit, flags, mode), ext);
+}
+
+int (*original___openat_nocancel)(int fd, const char* path, int flags, int mode);
+int replaced___openat_nocancel(int fd, const char* path, int flags, int mode) {
+    int caller_errno = errno;
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "openat", ext);
+    const char* submit = path;
+    char parent[PATH_MAX], joined[PATH_MAX * 2];
+    if(ext && path && path[0] == '/') {
+        submit = shdw_stub_open_submit_path(path, flags, ext);
+    } else if(ext && path && path[0]) {
+        shdw_dirfd_status_t rel_status = shdw_resolve_relative_nocancel(fd, parent);
+        if(rel_status == SHADW_DIRFD_DENY) {
+            submit = "";
+        } else if(rel_status == SHADW_DIRFD_OK) {
+            int n = snprintf(joined, sizeof(joined), "%s/%s", parent, path);
+            if(n <= 0 || n >= (int)sizeof(joined) ||
+               !shdw_stub_open_submit_path(joined, flags, ext)[0] ||
+               (!shdw_path_is_main_bundle_exempt(joined) &&
+                shdw_dir_leaf_external_hidden(parent, path))) {
+                submit = "";
+            }
+        }
+    }
+    int result = original___openat_nocancel(fd, submit, flags, mode);
+    if(result >= 0 && ext && shdw_fd_names_hidden_nocancel(result)) {
+        __close_nocancel(result);
+        errno = ENOENT;
+        return -1;
+    }
+    if(result >= 0) {
+        errno = caller_errno;
+    }
+    return result;
+}
+
+int (*original___open_dprotected_np)(const char* path, int flags, int dpclass, int dpflags, int mode);
+int replaced___open_dprotected_np(const char* path, int flags, int dpclass, int dpflags, int mode) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "open_dprotected_np", ext);
+    const char* submit = shdw_stub_open_submit_path(path, flags, ext);
+    return shdw_stub_fd_finish(original___open_dprotected_np(submit, flags, dpclass, dpflags, mode), ext);
+}
+
+int (*original___open_extended)(const char* path, int flags, uid_t uid, gid_t gid, int mode, void* xsecurity);
+int replaced___open_extended(const char* path, int flags, uid_t uid, gid_t gid, int mode, void* xsecurity) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "open", ext);
+    const char* submit = shdw_stub_open_submit_path(path, flags, ext);
+    return shdw_stub_fd_finish(original___open_extended(submit, flags, uid, gid, mode, xsecurity), ext);
+}
+
+typedef int (*shdw_stat_ext_fn)(const char*, void*, void*, void*);
+static int shdw_stub_stat_extended(const char* path, void* buf, void* xsecurity,
+                                   void* xsecurity_size, shdw_stat_ext_fn original,
+                                   BOOL ext, BOOL nofollow, size_t stat_size) {
+    SHADOW_TRIP(path, "stat", ext);
+    if(!ext) {
+        return original(path, buf, xsecurity, xsecurity_size);
+    }
+    if(!shdw_path_is_main_bundle_exempt(path) &&
+       (nofollow ? (shdw_path_is_external_hidden_nofollow(path) ||
+                    shdw_path_ruleset_denied_nofollow(path))
+                 : (shdw_path_is_external_hidden_lexical(path) ||
+                    [_shadow isCPathRestricted:path]))) {
+        return original("", buf, xsecurity, xsecurity_size);
+    }
+    unsigned char private_stat[144];
+    unsigned char private_security[KAUTH_FILESEC_SIZE(KAUTH_ACL_MAX_ENTRIES)];
+    size_t private_size = sizeof(private_security);
+    int result = original(path, buf ? private_stat : NULL,
+                          xsecurity ? private_security : NULL,
+                          xsecurity ? &private_size : xsecurity_size);
+    int saved_errno = errno;
+    if(result == 0 && !nofollow && shdw_path_needs_verify(path)) {
+        uint32_t dev;
+        uint64_t ino = 0;
+        memcpy(&dev, private_stat, sizeof(dev));
+        if(stat_size == 120) {
+            uint32_t legacy_ino;
+            memcpy(&legacy_ino, private_stat + 4, sizeof(legacy_ino));
+            ino = legacy_ino;
+        } else {
+            memcpy(&ino, private_stat + 8, sizeof(ino));
+        }
+        shdw_post_verdict_t verdict = stat_size == 120
+            ? shdw_at_post_verify_match_legacy(AT_FDCWD, path, dev, (uint32_t)ino)
+            : shdw_at_post_verify_match(AT_FDCWD, path, dev, ino);
+        if(verdict != SHDW_POST_ADMIT) {
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    if(result != 0) {
+        errno = saved_errno;
+        return result;
+    }
+    if(vm_write(mach_task_self(), (vm_address_t)(uintptr_t)buf,
+                (vm_offset_t)(uintptr_t)private_stat,
+                (mach_msg_type_number_t)stat_size) != KERN_SUCCESS) {
+        errno = EFAULT;
+        return -1;
+    }
+    if(xsecurity) {
+        size_t supplied = SIZE_MAX;
+        vm_size_t copied = 0;
+        if(vm_read_overwrite(mach_task_self(), (vm_address_t)(uintptr_t)xsecurity_size,
+                             sizeof(supplied), (vm_address_t)(uintptr_t)&supplied,
+                             &copied) != KERN_SUCCESS || copied != sizeof(supplied)) {
+            supplied = SIZE_MAX;
+        }
+        if(vm_write(mach_task_self(), (vm_address_t)(uintptr_t)xsecurity_size,
+                    (vm_offset_t)(uintptr_t)&private_size, sizeof(private_size)) != KERN_SUCCESS ||
+           (private_size && supplied >= private_size &&
+            vm_write(mach_task_self(), (vm_address_t)(uintptr_t)xsecurity,
+                     (vm_offset_t)(uintptr_t)private_security,
+                     (mach_msg_type_number_t)private_size) != KERN_SUCCESS)) {
+            errno = EFAULT;
+            return -1;
+        }
+    }
+    errno = saved_errno;
+    return result;
+}
+
+int (*original___stat_extended)(const char* path, void* buf, void* xsecurity, void* xsecurity_size);
+int replaced___stat_extended(const char* path, void* buf, void* xsecurity, void* xsecurity_size) {
+    BOOL ext = isCallerExternal();
+    return shdw_stub_stat_extended(path, buf, xsecurity, xsecurity_size, original___stat_extended, ext, NO, 120);
+}
+
+int (*original___lstat_extended)(const char* path, void* buf, void* xsecurity, void* xsecurity_size);
+int replaced___lstat_extended(const char* path, void* buf, void* xsecurity, void* xsecurity_size) {
+    BOOL ext = isCallerExternal();
+    return shdw_stub_stat_extended(path, buf, xsecurity, xsecurity_size, original___lstat_extended, ext, YES, 120);
+}
+
+int (*original___stat64_extended)(const char* path, void* buf, void* xsecurity, void* xsecurity_size);
+int replaced___stat64_extended(const char* path, void* buf, void* xsecurity, void* xsecurity_size) {
+    BOOL ext = isCallerExternal();
+    return shdw_stub_stat_extended(path, buf, xsecurity, xsecurity_size, original___stat64_extended, ext, NO, 144);
+}
+
+int (*original___lstat64_extended)(const char* path, void* buf, void* xsecurity, void* xsecurity_size);
+int replaced___lstat64_extended(const char* path, void* buf, void* xsecurity, void* xsecurity_size) {
+    BOOL ext = isCallerExternal();
+    return shdw_stub_stat_extended(path, buf, xsecurity, xsecurity_size, original___lstat64_extended, ext, YES, 144);
+}
+
+int (*original___getattrlist)(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options);
+int replaced___getattrlist(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(path, "getattrlist", ext);
+    if(ext && path && shdw_path_is_main_bundle_exempt(path)) {
+        return original___getattrlist(path, attrList, attrBuf, attrBufSize, options);
+    }
+    if(ext && (shdw_path_is_external_hidden(path) || [_shadow isCPathRestricted:path])) {
+        errno = ENOENT;
+        return -1;
+    }
+    return original___getattrlist(path, attrList, attrBuf, attrBufSize, options);
 }
 
 void shdw_universal_low_level_c(SHDWHookSession* hooks) {

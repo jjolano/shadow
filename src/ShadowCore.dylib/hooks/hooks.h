@@ -487,6 +487,7 @@ typedef enum {
   SHADW_RAW_CAT_MMAP,            // raw SYS_mmap direct executable mapping
   SHADW_RAW_CAT_MPROTECT,        // raw SYS_mprotect publication transition
   SHADW_RAW_CAT_RENAME,   // (path, path) rename pair: both ends, entry identity
+  SHADW_RAW_CAT_GUARDEDOPEN, // guarded_open_np family: hidden path -> ""
   SHADW_RAW_CAT_RENAMEAT, // (dirfd, path, dirfd, path, ...) renameat pair: both
                           // ends, entry identity
 #ifdef SYS_freadlink
@@ -609,6 +610,7 @@ int shdw_fstatat_filtered(int (*original)(int, const char *, struct stat *,
                           int flags);
 
 struct ad_open_auth; // <sys/open.h> is not in the theos SDK
+struct attrlist;
 
 // The descriptor table in libc.x addresses the group bodies by symbol; the
 // bodies themselves live in the group files, so the pairs are extern here.
@@ -650,6 +652,85 @@ extern int (*original_openat_authenticated_np)(int dirfd, const char *path,
 extern int replaced_openat_authenticated_np(int dirfd, const char *path,
                                             struct ad_open_auth *auth,
                                             int flags, ...);
+// Guarded open family: same external-hidden/ruleset path policy as open();
+// a hidden/ruleset-restricted path is forwarded as "" so the kernel's own
+// guard validation and absent-path error shape stay stock.
+extern int (*original_guarded_open_np)(const char *path, const void *guard,
+                                       unsigned int guardflags, int flags, ...);
+extern int replaced_guarded_open_np(const char *path, const void *guard,
+                                    unsigned int guardflags, int flags, ...);
+extern int (*original___guarded_open_np)(const char *path, const void *guard,
+                                         unsigned int guardflags, int flags,
+                                         int mode);
+extern int replaced___guarded_open_np(const char *path, const void *guard,
+                                      unsigned int guardflags, int flags,
+                                      int mode);
+extern int (*original_guarded_open_dprotected_np)(
+    const char *path, const void *guard, unsigned int guardflags, int flags,
+    int dpclass, int dpflags, ...);
+extern int replaced_guarded_open_dprotected_np(const char *path,
+                                               const void *guard,
+                                               unsigned int guardflags,
+                                               int flags, int dpclass,
+                                               int dpflags, ...);
+extern int (*original___guarded_open_dprotected_np)(
+    const char *path, const void *guard, unsigned int guardflags, int flags,
+    int dpclass, int dpflags, int mode);
+extern int replaced___guarded_open_dprotected_np(const char *path,
+                                                 const void *guard,
+                                                 unsigned int guardflags,
+                                                 int flags, int dpclass,
+                                                 int dpflags, int mode);
+// Close a guarded descriptor with its guard id when the export exists so a
+// GUARD_CLOSE descriptor never leaks on an alias denial.
+void shdw_guarded_close_fd(int fd, const void *guard);
+// Exported double-underscore raw syscall stubs (libc_lowlevel.x). Fixed-ABI
+// entrypoints distinct from the public wrappers; the continuations keep the
+// stock kernel argument registers intact for callers that link or dlsym them.
+extern int (*original___open)(const char *path, int flags, int mode);
+extern int replaced___open(const char *path, int flags, int mode);
+extern int (*original___open_nocancel)(const char *path, int flags, int mode);
+extern int replaced___open_nocancel(const char *path, int flags, int mode);
+extern int (*original___openat)(int fd, const char *path, int flags, int mode);
+extern int replaced___openat(int fd, const char *path, int flags, int mode);
+extern int (*original___openat_nocancel)(int fd, const char *path, int flags,
+                                         int mode);
+extern int replaced___openat_nocancel(int fd, const char *path, int flags,
+                                      int mode);
+extern int (*original___open_dprotected_np)(const char *path, int flags,
+                                            int dpclass, int dpflags, int mode);
+extern int replaced___open_dprotected_np(const char *path, int flags,
+                                         int dpclass, int dpflags, int mode);
+extern int (*original___open_extended)(const char *path, int flags, uid_t uid,
+                                       gid_t gid, int mode, void *xsecurity);
+extern int replaced___open_extended(const char *path, int flags, uid_t uid,
+                                    gid_t gid, int mode, void *xsecurity);
+extern int (*original___stat_extended)(const char *path, void *buf,
+                                       void *xsecurity, void *xsecurity_size);
+extern int replaced___stat_extended(const char *path, void *buf,
+                                    void *xsecurity, void *xsecurity_size);
+extern int (*original___lstat_extended)(const char *path, void *buf,
+                                        void *xsecurity, void *xsecurity_size);
+extern int replaced___lstat_extended(const char *path, void *buf,
+                                     void *xsecurity, void *xsecurity_size);
+extern int (*original___stat64_extended)(const char *path, void *buf,
+                                         void *xsecurity,
+                                         void *xsecurity_size);
+extern int replaced___stat64_extended(const char *path, void *buf,
+                                      void *xsecurity, void *xsecurity_size);
+extern int (*original___lstat64_extended)(const char *path, void *buf,
+                                          void *xsecurity,
+                                          void *xsecurity_size);
+extern int replaced___lstat64_extended(const char *path, void *buf,
+                                       void *xsecurity,
+                                       void *xsecurity_size);
+extern int (*original___getattrlist)(const char *path,
+                                     struct attrlist *attrList, void *attrBuf,
+                                     size_t attrBufSize,
+                                     unsigned long options);
+extern int replaced___getattrlist(const char *path, struct attrlist *attrList,
+                                  void *attrBuf, size_t attrBufSize,
+                                  unsigned long options);
 extern int (*original_stat64)(const char *pathname, shdw_stat64_t *buf);
 extern int replaced_stat64(const char *pathname, shdw_stat64_t *buf);
 extern int (*original_lstat64)(const char *pathname, shdw_stat64_t *buf);
@@ -759,6 +840,9 @@ extern int replaced_ioctl(int fd, unsigned long request, ...);
 // callers — the GOT-vs-dlsym comparison then agrees. Each returns the
 // replacement only when that hook actually installed (original != NULL), so
 // runtime-conditional symbols that are absent on a given OS stay absent.
+void *shdw_sym_policy_lookup_cfbookmark(const char *name);
+void *shdw_sym_policy_lookup_cfenumerator(const char *name);
+void *shdw_sym_policy_lookup_cfreachable(const char *name);
 void *shdw_sym_policy_lookup_libc(const char *name);
 void *shdw_sym_policy_lookup_mach(const char *name);
 void *shdw_sym_policy_lookup_sandbox(const char *name);

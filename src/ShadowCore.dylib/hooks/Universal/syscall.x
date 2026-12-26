@@ -116,6 +116,11 @@ static size_t shdw_jit_page_round_size(size_t size) {
 static int shdw_raw_root_statfs(struct statfs* root) {
     return (int)original_syscall(SYS_statfs64, "/", root);
 }
+// Guarded open raw family: a hidden/ruleset-restricted path is forwarded as
+// "" so the kernel's guard validation (O_CLOEXEC/guardflags/guard copyin)
+// runs first and the absent-path result stays identical. Set by the external
+// dispatch case and consumed by the two forwarders below.
+static __thread const char* shdw_raw_guarded_path_override = NULL;
 
 static long shdw_fwd_P1(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
@@ -234,6 +239,50 @@ static long shdw_fwd_OPENDP(int number, va_list args) {
     }
 
     return original_syscall(number, (const char *) a1, (int) a2, (int) a3, (int) a4);
+}
+
+// guarded_open_np(path, guard, guardflags, flags, mode?)
+static long shdw_fwd_GUARDEDOPEN(int number, va_list args) {
+    intptr_t a1 = va_arg(args, intptr_t);
+    intptr_t a2 = va_arg(args, intptr_t);
+    intptr_t a3 = va_arg(args, intptr_t);
+    intptr_t a4 = va_arg(args, intptr_t);
+    const char* path = (const char *) a1;
+    const char* override = shdw_raw_guarded_path_override;
+    shdw_raw_guarded_path_override = NULL;
+    if(override) {
+        path = override;
+    }
+
+    if(((int) a4) & O_CREAT) {
+        intptr_t a5 = va_arg(args, intptr_t);
+        return original_syscall(number, path, (const void *) a2, (unsigned int) a3, (int) a4, (mode_t) a5);
+    }
+
+    return original_syscall(number, path, (const void *) a2, (unsigned int) a3, (int) a4);
+}
+
+// guarded_open_dprotected_np(path, guard, guardflags, flags, dpclass, dpflags, mode?)
+static long shdw_fwd_GUARDEDOPENDP(int number, va_list args) {
+    intptr_t a1 = va_arg(args, intptr_t);
+    intptr_t a2 = va_arg(args, intptr_t);
+    intptr_t a3 = va_arg(args, intptr_t);
+    intptr_t a4 = va_arg(args, intptr_t);
+    intptr_t a5 = va_arg(args, intptr_t);
+    intptr_t a6 = va_arg(args, intptr_t);
+    const char* path = (const char *) a1;
+    const char* override = shdw_raw_guarded_path_override;
+    shdw_raw_guarded_path_override = NULL;
+    if(override) {
+        path = override;
+    }
+
+    if(((int) a4) & O_CREAT) {
+        intptr_t a7 = va_arg(args, intptr_t);
+        return original_syscall(number, path, (const void *) a2, (unsigned int) a3, (int) a4, (int) a5, (int) a6, (mode_t) a7);
+    }
+
+    return original_syscall(number, path, (const void *) a2, (unsigned int) a3, (int) a4, (int) a5, (int) a6);
 }
 
 static long shdw_fwd_GETATTRLISTAT(int number, va_list args) {
@@ -598,6 +647,10 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
     BOOL pi_region_path = NO;
     BOOL pi_vnodepath = NO;
 
+    // Raw guarded open policy args (hoisted; the guard id closes a
+    // VERIFY-after-use denied guarded descriptor).
+    const void* go_guard = NULL;
+
     // Raw statfs64 single-mount policy args.
     const char* sfs_path = NULL;
     struct statfs* sfs_buf = NULL;
@@ -676,6 +729,23 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 if(shdw_at_path_denied(dirfd, pathname)) {
                     va_end(inspect);
                     return -1;  // errno set by the helper
+                }
+            } break;
+
+            // guarded_open_np / guarded_open_dprotected_np: same
+            // external-hidden/ruleset predicate pair as every other raw path
+            // lane. The hidden spelling is forwarded as "" (see the
+            // forwarders) so kernel guard validation still decides its own
+            // errors first.
+            case SHADW_RAW_CAT_GUARDEDOPEN: {
+                const char* pathname = va_arg(inspect, const char *);
+                go_guard = (const void *) va_arg(inspect, intptr_t);
+                (void) va_arg(inspect, intptr_t);  // guardflags
+                int flags = (int) va_arg(inspect, intptr_t);
+                if(pathname && (((flags & O_CREAT) && shdw_detector_c_write_path_denied(pathname)) ||
+                    shdw_path_is_external_hidden(pathname) ||
+                    [_shadow isCPathRestricted:pathname])) {
+                    shdw_raw_guarded_path_override = "";
                 }
             } break;
 
@@ -1198,7 +1268,11 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
         // pre-check-only windows — noted as a residual.)
         if(shdw_raw_returns_fd(number) && result >= 0 &&
            shdw_fd_names_hidden((int)result)) {
-            close((int)result);
+            if(cat == SHADW_RAW_CAT_GUARDEDOPEN) {
+                shdw_guarded_close_fd((int)result, go_guard);
+            } else {
+                close((int)result);
+            }
             errno = ENOENT;
             return -1;
         }
@@ -1416,6 +1490,7 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
 
             case SHADW_RAW_CAT_NONE:
             case SHADW_RAW_CAT_PATH:
+            case SHADW_RAW_CAT_GUARDEDOPEN:
             case SHADW_RAW_CAT_PATH3I:
             case SHADW_RAW_CAT_PATHMD:
             case SHADW_RAW_CAT_PATHOFF:

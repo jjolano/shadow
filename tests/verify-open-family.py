@@ -22,7 +22,7 @@ rules = "\n".join(brace_body(policy, signature) for signature in (
     "int shdw_fd_admit(",
 ))
 hooks = lowlevel[anchor(lowlevel, "int (*original_open)(const char *pathname"):
-                 anchor(lowlevel, "void shdw_universal_low_level_c(")]
+                 anchor(lowlevel, "// Guarded open family:")]
 hooks += "\n".join(brace_body(libc, f"static {kind} (*original_{name})")
                    for kind, name in (("int", "creat"), ("FILE*", "fopen"), ("FILE*", "freopen")))
 hooks = re.sub(anchor_pattern("[_shadow isCPathRestricted:") + r"\s*(\w+)\s*\]", r"is_restricted(\1)", hooks)

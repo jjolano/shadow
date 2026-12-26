@@ -1551,6 +1551,11 @@ static void replaced_dyld_process_info_release(struct _dyld_process_info* info);
 static void replaced_dyld_objc_notify_register(_dyld_objc_notify_mapped mapped, _dyld_objc_notify_init init, _dyld_objc_notify_unmapped unmapped);
 static void replaced_objc_addLoadImageFunc(void (*func)(const struct mach_header* mh));
 
+// CFBundle symbol-resolution wrappers (see the section below).
+static void* replaced_CFBundleGetDataPointerForName(CFBundleRef bundle, CFStringRef symbolName);
+static void* replaced_CFBundleGetFunctionPointerForName(CFBundleRef bundle, CFStringRef functionName);
+static void replaced_CFBundleGetFunctionPointersForNames(CFBundleRef bundle, CFArrayRef functionNames, void* ftbl[]);
+
 // Legacy NS* lookup family (macOS-era exports, resolved by name at install).
 static const struct mach_header* replaced_NSAddImage(const char* image_name, uint32_t options);
 static void* replaced_NSLookupSymbolInImage(const struct mach_header* image, const char* symbolName, uint32_t options);
@@ -1560,6 +1565,9 @@ static int replaced_NSCreateObjectFileImageFromFile(const char* pathName, void* 
 // Sorted by name (strcmp order) for bsearch — keep it sorted when adding
 // entries, or lookups silently miss.
 static const shdw_sym_policy_entry_t shdw_sym_policy_table[] = {
+    { "CFBundleGetDataPointerForName", (void *)&replaced_CFBundleGetDataPointerForName },
+    { "CFBundleGetFunctionPointerForName", (void *)&replaced_CFBundleGetFunctionPointerForName },
+    { "CFBundleGetFunctionPointersForNames", (void *)&replaced_CFBundleGetFunctionPointersForNames },
     { "NSAddImage", (void *)&replaced_NSAddImage },
     { "NSCreateObjectFileImageFromFile", (void *)&replaced_NSCreateObjectFileImageFromFile },
     { "NSLookupSymbolInImage", (void *)&replaced_NSLookupSymbolInImage },
@@ -1715,6 +1723,15 @@ static void* replaced_dlsym(void* handle, const char* symbol) {
         shdw_sym_policy_entry_t* entry = bsearch(&key, shdw_sym_policy_table, SHADOW_SYM_POLICY_COUNT, sizeof(shdw_sym_policy_entry_t), shdw_sym_policy_compare);
 
         if(entry) {
+            // Never invent an export the process doesn't have: stock dlsym
+            // answers NULL for an absent name (the legacy
+            // __API_UNAVAILABLE(ios) NS* lookup APIs, for example). Publish
+            // the replacement only when the system symbol actually resolves;
+            // the failed probe leaves libdyld's own "symbol not found" error
+            // in place for dlerror.
+            if(original_dlsym && !original_dlsym(RTLD_DEFAULT, symbol)) {
+                return NULL;
+            }
             return entry->replacement;
         }
 
@@ -1722,7 +1739,16 @@ static void* replaced_dlsym(void* handle, const char* symbol) {
         // tables (replacements stay static to their files). Consult them so
         // every fishhook-rebound export resolves to its replacement — the
         // GOT-vs-dlsym comparison then agrees for those symbols too.
-        void* extra = shdw_sym_policy_lookup_libc(symbol);
+        void* extra = shdw_sym_policy_lookup_cfbookmark(symbol);
+        if(!extra) {
+            extra = shdw_sym_policy_lookup_cfreachable(symbol);
+        }
+        if(!extra) {
+            extra = shdw_sym_policy_lookup_cfenumerator(symbol);
+        }
+        if(!extra) {
+            extra = shdw_sym_policy_lookup_libc(symbol);
+        }
         if(!extra) {
             extra = shdw_sym_policy_lookup_syscall(symbol);
         }
@@ -1881,9 +1907,10 @@ static int replaced_dladdr(const void* addr, Dl_info* info) {
 // & co. are GOT-style lookups a detector can use to obtain the un-hooked
 // original of a fishhook-rebound export — the same bypass the dlsym policy
 // table closes, reachable through CoreFoundation instead. Policy: a protected
-// bundle path denies outright; a returned address in a protected image is
-// NULL; a requested symbol name that matches a hooked system API resolves to
-// Shadow's replacement. Installed with the symbol-lookup group.
+// bundle path denies outright; a lookup the bundle can't satisfy stays NULL;
+// a resolved symbol name that matches a hooked system API resolves to
+// Shadow's replacement; any other address in a protected image is NULL.
+// Installed with the symbol-lookup group.
 
 static BOOL shdw_cfbundle_denied(CFBundleRef bundle) {
     if(!bundle) {
@@ -1900,7 +1927,9 @@ static BOOL shdw_cfbundle_denied(CFBundleRef bundle) {
     BOOL denied = NO;
 
     if(CFURLGetFileSystemRepresentation(url, true, (UInt8 *)buf, sizeof(buf))) {
-        denied = [_shadow isProtectedImagePath:@(buf)];
+        @autoreleasepool {
+            denied = [_shadow isProtectedImagePath:@(buf)];
+        }
     }
 
     CFRelease(url);
@@ -1908,23 +1937,41 @@ static BOOL shdw_cfbundle_denied(CFBundleRef bundle) {
 }
 
 static void* shdw_cfbundle_attributed(void* addr, CFStringRef symbolName) {
-    if(addr && shdw_addr_is_restricted(addr)) {
+    // Substitution never invents a symbol: stock answers NULL for a name the
+    // bundle doesn't export.
+    if(!addr) {
         return NULL;
     }
 
+    // Names first: CF's own ForNames/dlsym calls can already have produced a
+    // replacement, which lives in a restricted image.
     if(symbolName) {
         char name[256];
 
         if(CFStringGetCString(symbolName, name, sizeof(name), kCFStringEncodingUTF8)) {
             for(size_t i = 0; i < SHADOW_SYM_POLICY_COUNT; i++) {
                 if(strcmp(name, shdw_sym_policy_table[i].name) == 0) {
+                    // Same existence gate as replaced_dlsym: an export the
+                    // process doesn't have keeps the bundle's own answer.
+                    if(original_dlsym && !original_dlsym(RTLD_DEFAULT, name)) {
+                        break;
+                    }
                     return shdw_sym_policy_table[i].replacement;
                 }
             }
 
             // Same per-file fallback as replaced_dlsym: fishhook-rebound
             // libc/mach/sandbox/mem exports resolve to their replacements.
-            void* extra = shdw_sym_policy_lookup_libc(name);
+            void* extra = shdw_sym_policy_lookup_cfbookmark(name);
+            if(!extra) {
+                extra = shdw_sym_policy_lookup_cfreachable(name);
+            }
+            if(!extra) {
+                extra = shdw_sym_policy_lookup_cfenumerator(name);
+            }
+            if(!extra) {
+                extra = shdw_sym_policy_lookup_libc(name);
+            }
             if(!extra) {
                 extra = shdw_sym_policy_lookup_syscall(name);
             }
@@ -1951,7 +1998,7 @@ static void* shdw_cfbundle_attributed(void* addr, CFStringRef symbolName) {
         }
     }
 
-    return addr;
+    return shdw_addr_is_restricted(addr) ? NULL : addr;
 }
 
 static void* (*original_CFBundleGetFunctionPointerForName)(CFBundleRef bundle, CFStringRef functionName);
@@ -3183,15 +3230,45 @@ void shdw_universal_dynamic_libraries_extra(SHDWHookSession* hooks) {
     }
 }
 
+static void shdw_install_cfbundle_hook(SHDWHookSession* hooks, NSString* symbol,
+                                       void* replacement, void** original) {
+    void* target = dlsym(RTLD_DEFAULT, symbol.UTF8String);
+
+    if(!target) {
+        return;
+    }
+
+    BOOL entrypointInstalled = [hooks hookFunction:target withReplacement:replacement outOldPtr:original];
+
+    // Shared-cache callers keep direct imports, so rebind them too. A partly
+    // applied entrypoint attempt can leave a live continuation in the cell:
+    // never let the rebind overwrite it.
+    [hooks hookRebindSymbol:symbol
+            withReplacement:replacement
+                  outOldPtr:(entrypointInstalled || *original) ? NULL : original];
+
+    if(!*original) {
+        *original = target;
+    }
+
+    SHDWRememberHookedIMPRemap(replacement, target);
+}
+
 void shdw_universal_symlookup(SHDWHookSession* hooks) {
     if(![hooks hookFunction:dlsym withReplacement:replaced_dlsym outOldPtr:(void **) &original_dlsym]) {
         [hooks hookRebindSymbol:@"dlsym" withReplacement:replaced_dlsym outOldPtr:(void **) &original_dlsym];
     }
 
     // CFBundle symbol-resolution wrappers.
-    [hooks hookFunction:CFBundleGetFunctionPointerForName withReplacement:replaced_CFBundleGetFunctionPointerForName outOldPtr:(void **) &original_CFBundleGetFunctionPointerForName];
-    [hooks hookFunction:CFBundleGetFunctionPointersForNames withReplacement:replaced_CFBundleGetFunctionPointersForNames outOldPtr:(void **) &original_CFBundleGetFunctionPointersForNames];
-    [hooks hookFunction:CFBundleGetDataPointerForName withReplacement:replaced_CFBundleGetDataPointerForName outOldPtr:(void **) &original_CFBundleGetDataPointerForName];
+    shdw_install_cfbundle_hook(hooks, @"CFBundleGetFunctionPointerForName",
+                               replaced_CFBundleGetFunctionPointerForName,
+                               (void **) &original_CFBundleGetFunctionPointerForName);
+    shdw_install_cfbundle_hook(hooks, @"CFBundleGetFunctionPointersForNames",
+                               replaced_CFBundleGetFunctionPointersForNames,
+                               (void **) &original_CFBundleGetFunctionPointersForNames);
+    shdw_install_cfbundle_hook(hooks, @"CFBundleGetDataPointerForName",
+                               replaced_CFBundleGetDataPointerForName,
+                               (void **) &original_CFBundleGetDataPointerForName);
 }
 
 void shdw_universal_symaddrlookup(SHDWHookSession* hooks) {

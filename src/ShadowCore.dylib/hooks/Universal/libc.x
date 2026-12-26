@@ -3578,6 +3578,27 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "open_dprotected_np",     (void*)&replaced_open_dprotected_np,       (void**)&original_open_dprotected_np,       LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "openat_dprotected_np",   (void*)&replaced_openat_dprotected_np,     (void**)&original_openat_dprotected_np,     LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "openat_authenticated_np",(void*)&replaced_openat_authenticated_np,  (void**)&original_openat_authenticated_np,  LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
+    { "guarded_open_np",        (void*)&replaced_guarded_open_np,        (void**)&original_guarded_open_np,        LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
+    { "__guarded_open_np",      (void*)&replaced___guarded_open_np,      (void**)&original___guarded_open_np,      LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "guarded_open_dprotected_np",(void*)&replaced_guarded_open_dprotected_np,(void**)&original_guarded_open_dprotected_np,LOW,  0, SHDW_HOOK_FALLBACK_REBIND},
+    { "__guarded_open_dprotected_np",(void*)&replaced___guarded_open_dprotected_np,(void**)&original___guarded_open_dprotected_np,LOW,  LOW, SHDW_HOOK_FALLBACK_REBIND},
+    // Exported double-underscore raw syscall stubs: distinct shared-cache
+    // entrypoints resolved by dlsym and linked imports. Fixed-ABI wrappers
+    // share the public path/write policy; LOW verify skips the single-
+    // underscore dladdr identity check that rejects the double-underscore
+    // export names, and the rebind fallback keeps iOS-15 import slots on the
+    // replacement when an inline entry patch is refused.
+    { "__open",                 (void*)&replaced___open,                  (void**)&original___open,                   LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__open_nocancel",        (void*)&replaced___open_nocancel,         (void**)&original___open_nocancel,          LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__openat",               (void*)&replaced___openat,                (void**)&original___openat,                 LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__openat_nocancel",      (void*)&replaced___openat_nocancel,       (void**)&original___openat_nocancel,        LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__open_dprotected_np",   (void*)&replaced___open_dprotected_np,    (void**)&original___open_dprotected_np,     LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__open_extended",        (void*)&replaced___open_extended,         (void**)&original___open_extended,          LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__stat_extended",        (void*)&replaced___stat_extended,         (void**)&original___stat_extended,          LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__lstat_extended",       (void*)&replaced___lstat_extended,        (void**)&original___lstat_extended,         LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__stat64_extended",      (void*)&replaced___stat64_extended,       (void**)&original___stat64_extended,        LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__lstat64_extended",     (void*)&replaced___lstat64_extended,      (void**)&original___lstat64_extended,       LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__getattrlist",          (void*)&replaced___getattrlist,           (void**)&original___getattrlist,            LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "stat64",                 (void*)&replaced_stat64,                   (void**)&original_stat64,                   LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "lstat64",                (void*)&replaced_lstat64,                  (void**)&original_lstat64,                  LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "fstat64",                (void*)&replaced_fstat64,                  (void**)&original_fstat64,                  LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
@@ -3744,6 +3765,25 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
                     ? (void *)*original_accessx_np : target;
             }
             continue;
+        }
+        // getattrlist and __getattrlist are the same shared-cache stub on
+        // iOS 15 (dlsym aliases the two names). When the public row already
+        // installed, never patch the same prologue twice: rebind the
+        // double-underscore import sites and chain through the public
+        // continuation, with the stock address recorded for dladdr.
+        if(strcmp(d->symbol, "__getattrlist") == 0 &&
+           original_getattrlist && *original_getattrlist) {
+            void* pub = dlsym(RTLD_DEFAULT, "getattrlist");
+            if(pub && pub == target) {
+                if(d->original) {
+                    *d->original = *original_getattrlist;
+                }
+                [hooks hookRebindSymbol:@"__getattrlist"
+                        withReplacement:d->replacement
+                               outOldPtr:NULL];
+                SHDWRememberHookedIMPRemap(d->replacement, target);
+                continue;
+            }
         }
         if(shdw_libc_realpath_alias_duplicate(d, target)) {
             [hooks hookRebindSymbol:[NSString stringWithUTF8String:d->symbol]
