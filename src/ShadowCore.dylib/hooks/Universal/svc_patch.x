@@ -304,7 +304,7 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
     }
 
     if(cat == SHADW_RAW_CAT_DIRENT) {
-        // Inline getdirentries64 bypasses the syscall(2) and libc filters.
+        // Inline getdirentries(64) bypasses the syscall(2) and libc filters.
         // Emulate it from ShadowCore (the internal caller gate forwards) and
         // compact restricted entries with the shared dirent filter, retrying
         // whole-filtered batches, then return the kernel-shaped result through
@@ -314,14 +314,15 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         size_t nbytes = (size_t)a2;
         off_t* basep = saved ? (off_t*)(uintptr_t)saved[17] : NULL;
         int caller_errno = errno;
-        long result = syscall(SYS_getdirentries64, fd, buf, nbytes, basep);
+        long result = syscall((int)sysno, fd, buf, nbytes, basep);
         int result_errno = errno;
 
         if(result > 0 && buf) {
             char dir[PATH_MAX];
             if(fcntl(fd, F_GETPATH, dir) != -1) {
                 for(;;) {
-                    long filtered = shdw_dirents_filtered(buf, result, dir);
+                    long filtered = shdw_dirents_filtered(buf, result, dir,
+                                                          sysno == SYS_getdirentries);
                     if(filtered > 0) {
                         result = filtered;
                         break;
@@ -329,8 +330,7 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
                     if(result <= 0) {
                         break;
                     }
-                    result = syscall(SYS_getdirentries64, fd, buf, nbytes,
-                                     basep);
+                    result = syscall((int)sysno, fd, buf, nbytes, basep);
                     result_errno = errno;
                     if(result <= 0) {
                         break;

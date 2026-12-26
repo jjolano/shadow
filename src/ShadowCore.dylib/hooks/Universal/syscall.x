@@ -525,11 +525,22 @@ static BOOL shdw_raw_returns_fd(int number) {
     }
 }
 
-// Raw getdirentries64 result filter: compacts restricted entries out of the
-// caller's buffer. The kernel packs dirent64 records d_reclen-aligned
-// (struct dirent is the dirent64 layout on arm64), so removing an entry
-// memmoves the tail down by its d_reclen — record alignment and each
-// survivor's d_seekoff stay intact. Returns the adjusted byte count; a
+// getdirentries(2) (SYS_getdirentries) packs this 32-bit-inode record, not
+// the struct dirent layout getdirentries64 returns.
+struct shdw_dirent32 {
+    uint32_t d_ino;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    uint8_t d_namlen;
+    char d_name[];
+};
+
+// Raw getdirentries/getdirentries64 result filter: compacts restricted
+// entries out of the caller's buffer. The kernel packs records
+// d_reclen-aligned (`legacy` selects the getdirentries layout; struct dirent
+// is the dirent64 one), so removing an entry memmoves the tail down by its
+// d_reclen — record alignment and each survivor's d_seekoff stay intact.
+// Returns the adjusted byte count; a
 // fully-filtered batch reports 0, and both callers retry the next kernel
 // batch rather than treating that removable subset as end-of-directory. The
 // caller's *basep is left untouched: it records the offset where the batch
@@ -537,32 +548,35 @@ static BOOL shdw_raw_returns_fd(int number) {
 // removed entries are simply never revisited. Reachable only from the
 // external-caller-gated after-success path in shdw_syscall_dispatch — the
 // classification is decided there, never re-read here.
-long shdw_dirents_filtered(char* buf, long count, const char* dir) {
+long shdw_dirents_filtered(char* buf, long count, const char* dir, BOOL legacy) {
     char joined[PATH_MAX * 2];
     long in = 0;
     long out = 0;
 
     while(in < count) {
-        struct dirent* de = (struct dirent *) (buf + in);
+        const struct dirent* de = (const struct dirent *) (buf + in);
+        const struct shdw_dirent32* de32 = (const struct shdw_dirent32 *) (buf + in);
+        uint16_t reclen = legacy ? de32->d_reclen : de->d_reclen;
+        const char* name = legacy ? de32->d_name : de->d_name;
 
-        if(de->d_reclen == 0 || in + de->d_reclen > count) {
+        if(reclen == 0 || in + reclen > count) {
             break;  // malformed tail: keep it rather than mis-walk
         }
 
-        int n = snprintf(joined, sizeof(joined), "%s/%s", dir, de->d_name);
-        BOOL restricted = shdw_dir_leaf_external_hidden(dir, de->d_name)
+        int n = snprintf(joined, sizeof(joined), "%s/%s", dir, name);
+        BOOL restricted = shdw_dir_leaf_external_hidden(dir, name)
             || (n > 0 && n < (int) sizeof(joined)
                 && ([_shadow isCPathRestricted:joined] || shdw_path_is_external_hidden(joined)));
 
         if(!restricted) {
             if(out != in) {
-                memmove(buf + out, buf + in, de->d_reclen);
+                memmove(buf + out, buf + in, reclen);
             }
 
-            out += de->d_reclen;
+            out += reclen;
         }
 
-        in += de->d_reclen;
+        in += reclen;
     }
 
     return out;
@@ -870,8 +884,9 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
             } break;
 
             case SHADW_RAW_CAT_SYMLINKAT: {
-                const char* target = va_arg(inspect, const char *);
-                int dstfd = (int) va_arg(inspect, intptr_t);
+                (void) va_arg(inspect, const char *);  // target
+                // symlink(2) shares this case: (target, link), no dirfd slot.
+                int dstfd = number == SYS_symlink ? AT_FDCWD : (int) va_arg(inspect, intptr_t);
                 const char* dst = va_arg(inspect, const char *);
 
                 // Link LOCATION only (dst via dirfd): same single-path AT
@@ -879,7 +894,6 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 // ENOENT). The TARGET needs no raw check: a symlink target need
                 // not exist, so hidden-vs-absent targets succeed identically —
                 // no natural split to close.
-                (void)target;
                 if(shdw_at_path_denied(dstfd, dst)) {
                     va_end(inspect);
                     return -1;
@@ -1311,7 +1325,7 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 break;
 
             case SHADW_RAW_CAT_DIRENT: {
-                // Raw getdirentries64: compact restricted entries out of the
+                // Raw getdirentries(64): compact restricted entries out of the
                 // result buffer (after success, external callers only). An fd
                 // whose path cannot be resolved passes through unfiltered —
                 // fail-open, the libc readdir path still filters.
@@ -1321,7 +1335,7 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                     if(fcntl(gd_fd, F_GETPATH, dir) != -1) {
                         long saved_errno = errno;
                         for(;;) {
-                            long filtered = shdw_dirents_filtered(gd_buf, result, dir);
+                            long filtered = shdw_dirents_filtered(gd_buf, result, dir, number == SYS_getdirentries);
                             if(filtered > 0) {
                                 result = filtered;
                                 errno = saved_errno;

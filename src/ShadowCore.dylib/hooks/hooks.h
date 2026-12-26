@@ -11,6 +11,7 @@
 #import <ftw.h>
 #import <glob.h>
 #import <ifaddrs.h>
+#import <removefile.h>
 #import <mach-o/dyld.h>
 #import <mach-o/dyld_images.h>
 #import <mach-o/nlist.h>
@@ -381,7 +382,8 @@ static inline BOOL shdw_addr_is_restricted(const void *addr) {
 // image callbacks.
 void shdw_own_ranges_refresh(void);
 
-long shdw_dirents_filtered(char *buf, long count, const char *dir);
+// `legacy` selects the getdirentries(2) 32-bit-inode record layout.
+long shdw_dirents_filtered(char *buf, long count, const char *dir, BOOL legacy);
 BOOL shdw_fd_visible_path_restricted(int fd);
 
 // Contiguous mapping run of one image ([min segment vmaddr, run end) + slide,
@@ -460,7 +462,7 @@ typedef enum {
   SHADW_RAW_CAT_AT,        // dirfd-aware *at inspection
   SHADW_RAW_CAT_SYSCTL,    // KERN_PROC/KERN_PROCARGS2 policy
   SHADW_RAW_CAT_CSOPS,     // MARKKILL pre-reject + after-success
-  SHADW_RAW_CAT_DIRENT,    // raw getdirentries64 after-success filter
+  SHADW_RAW_CAT_DIRENT,    // raw getdirentries(64) after-success filter
   SHADW_RAW_CAT_FDXATTR,   // fd-based xattr inspection
   SHADW_RAW_CAT_PATH3I,    // (path, uid/gid/int, ...) mutators: chown/lchown
   SHADW_RAW_CAT_PATHMD,    // (path, mode, dev) mutators: mknod
@@ -474,7 +476,7 @@ typedef enum {
   SHADW_RAW_CAT_CLONEAT,   // (dirfd, path, dirfd, path, ...) clone: clonefileat
   SHADW_RAW_CAT_FDPATH,    // (fd, dirfd, path, ...) clone: fclonefileat
   SHADW_RAW_CAT_SYMLINKAT, // (path, dirfd, path) link: symlinkat (location via
-                           // dirfd)
+                           // dirfd); also symlink (path, path)
   SHADW_RAW_CAT_KILL,      // kill(pid, sig) liveness probe (ESRCH)
   SHADW_RAW_CAT_KEVENT,    // kevent EVFILT_PROC liveness probe (ESRCH)
   SHADW_RAW_CAT_KEVENT64,  // kevent64 EVFILT_PROC liveness probe (ESRCH)
@@ -747,6 +749,12 @@ extern int (*original___mkdir_extended)(const char *path, uid_t uid,
                                         gid_t gid, int mode, void *xsecurity);
 extern int replaced___mkdir_extended(const char *path, uid_t uid, gid_t gid,
                                      int mode, void *xsecurity);
+extern int (*original___mkfifo_extended)(const char *path, uid_t uid,
+                                         gid_t gid, int mode, void *xsecurity);
+extern int replaced___mkfifo_extended(const char *path, uid_t uid, gid_t gid,
+                                      int mode, void *xsecurity);
+extern int (*original___lchown)(const char *path, uid_t uid, gid_t gid);
+extern int replaced___lchown(const char *path, uid_t uid, gid_t gid);
 extern int (*original___setattrlist)(const char *path,
                                      struct attrlist *attrList, void *attrBuf,
                                      size_t attrBufSize,
@@ -772,6 +780,16 @@ extern int (*original___unlink)(const char *path);
 extern int replaced___unlink(const char *path);
 extern int (*original___unlinkat)(int fd, const char *path, int flag);
 extern int replaced___unlinkat(int fd, const char *path, int flag);
+extern int (*original_removefile)(const char *path, removefile_state_t state,
+                                  removefile_flags_t flags);
+extern int replaced_removefile(const char *path, removefile_state_t state,
+                               removefile_flags_t flags);
+extern int (*original_removefileat)(int fd, const char *path,
+                                    removefile_state_t state,
+                                    removefile_flags_t flags);
+extern int replaced_removefileat(int fd, const char *path,
+                                 removefile_state_t state,
+                                 removefile_flags_t flags);
 extern int (*original_stat64)(const char *pathname, shdw_stat64_t *buf);
 extern int replaced_stat64(const char *pathname, shdw_stat64_t *buf);
 extern int (*original_lstat64)(const char *pathname, shdw_stat64_t *buf);

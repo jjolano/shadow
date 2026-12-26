@@ -35,6 +35,7 @@ SHADW_RAWSYSCALL(SYS_access, PATH, P2I, 1, 0)
 SHADW_RAWSYSCALL(SYS_execve, PATH, EXECVE, 1, 0)
 SHADW_RAWSYSCALL(SYS_chroot, PATH, P1, 0, 0)
 SHADW_RAWSYSCALL(SYS_rmdir, PATH, P1, 0, 0)
+SHADW_RAWSYSCALL(SYS_unlink, PATH, P1, 0, 0)
 SHADW_RAWSYSCALL(SYS_mkdir, PATH, P2I, 0, 0)
 SHADW_RAWSYSCALL(SYS_chmod, PATH, P2I, 0, 0)
 SHADW_RAWSYSCALL(SYS_chown, PATH3I, PATH3I, 0, 0)
@@ -47,10 +48,11 @@ SHADW_RAWSYSCALL(SYS_chflags, PATH, P2I, 0, 0)
 SHADW_RAWSYSCALL(SYS_fchmod, FDMODE, FDMODE, 0, 0)
 SHADW_RAWSYSCALL(SYS_fchown, FDUIDGID, FDUIDGID, 0, 0)
 SHADW_RAWSYSCALL(SYS_chmod_extended, PATH, XATTR5, 0, 0)
-// mkdir_extended(path, uid, gid, mode, xsecurity): same five-argument
-// extended-mutator shape as chmod_extended. Unconditional number 292 on
-// every lane SDK.
+// mkdir_extended/mkfifo_extended(path, uid, gid, mode, xsecurity): same
+// five-argument extended-mutator shape as chmod_extended. Unconditional
+// numbers 292/291 on every lane SDK.
 SHADW_RAWSYSCALL(SYS_mkdir_extended, PATH, XATTR5, 0, 0)
+SHADW_RAWSYSCALL(SYS_mkfifo_extended, PATH, XATTR5, 0, 0)
 SHADW_RAWSYSCALL(SYS_copyfile, COPYFILE, PATHPATH, 0, 0)
 SHADW_RAWSYSCALL(SYS_clonefileat, CLONEAT, CLONEAT, 0, 0)
 SHADW_RAWSYSCALL(SYS_fclonefileat, FDPATH, FDPATH, 0, 0)
@@ -102,6 +104,9 @@ SHADW_RAWSYSCALL(SYS_kevent64, KEVENT64, KEVENT64, 0, 0)
 SHADW_RAWSYSCALL(SYS_csops, CSOPS, CSOPS, 0, 0)
 SHADW_RAWSYSCALL(SYS_sysctl, SYSCTL, SYSCTL, 0, 0)
 SHADW_RAWSYSCALL(SYS_getdirentries64, DIRENT, GETDIRENTRIES, 0, 0)
+// Legacy getdirentries: same slots as getdirentries64, but the kernel packs
+// 32-bit-inode records.
+SHADW_RAWSYSCALL(SYS_getdirentries, DIRENT, GETDIRENTRIES, 0, 0)
 // getfsstat(buf, bufsize, flags): the raw mount-array syscalls the libc
 // getfsstat/getmntinfo wrappers filter. Without these entries the raw call is
 // passthrough and leaks the mounts the wrappers remove. After-success
@@ -160,6 +165,8 @@ SHADW_RAWSYSCALL(SYS_unlinkat, AT, ATMODE, 0, 0)
 SHADW_RAWSYSCALL(SYS_mkdirat, AT, ATMODE, 0, 0)
 SHADW_RAWSYSCALL(SYS_renameat, RENAMEAT, RENAMEAT, 0, 0)
 SHADW_RAWSYSCALL(SYS_symlinkat, SYMLINKAT, SYMLINKAT, 0, 0)
+// symlink(target, link): the same link-LOCATION verdict without a dirfd slot.
+SHADW_RAWSYSCALL(SYS_symlink, SYMLINKAT, LINK, 0, 0)
 // renameatx_np (Round 23): the *at sibling of renamex_np — same RENAMEAT
 // two-pair dirfd verdict as renameat, 5-arg shape like clonefileat.
 // Unconditional: the number exists on every lane SDK.

@@ -197,7 +197,7 @@ DIR* replaced___opendir2(const char* pathname, int flags) {
     if(ext && shdw_path_is_main_bundle_exempt(pathname)) {
         return original___opendir2(pathname, flags);
     }
-    if(!ext || ![_shadow isCPathRestricted:pathname]) {
+    if(!ext || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
         DIR* dp = original___opendir2(pathname, flags);
         return ext ? shdw_dir_admit(dp) : dp;
     }
@@ -222,7 +222,7 @@ DIR* replaced_opendir(const char* pathname) {
     if(ext && shdw_path_is_main_bundle_exempt(pathname)) {
         return original_opendir(pathname);
     }
-    if(!ext || ![_shadow isCPathRestricted:pathname]) {
+    if(!ext || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
         DIR* dp = original_opendir(pathname);
         return ext ? shdw_dir_admit(dp) : dp;
     }
@@ -747,6 +747,20 @@ int replaced___mkdir_extended(const char* path, uid_t uid, gid_t gid, int mode, 
     return original___mkdir_extended(submit, uid, gid, mode, xsecurity);
 }
 
+int (*original___mkfifo_extended)(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity);
+int replaced___mkfifo_extended(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    return original___mkfifo_extended(submit, uid, gid, mode, xsecurity);
+}
+
+int (*original___lchown)(const char* path, uid_t uid, gid_t gid);
+int replaced___lchown(const char* path, uid_t uid, gid_t gid) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    return original___lchown(submit, uid, gid);
+}
+
 int (*original___setattrlist)(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options);
 int replaced___setattrlist(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options) {
     BOOL ext = isCallerExternal();
@@ -827,6 +841,24 @@ int replaced___unlinkat(int fd, const char* path, int flag) {
     BOOL ext = isCallerExternal();
     const char* submit = shdw_stub_at_path_denied(fd, path, ext) ? "" : path;
     return original___unlinkat(fd, submit, flag);
+}
+
+int (*original_removefile)(const char* path, removefile_state_t state, removefile_flags_t flags);
+int replaced_removefile(const char* path, removefile_state_t state, removefile_flags_t flags) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    return original_removefile(submit, state, flags);
+}
+
+int (*original_removefileat)(int fd, const char* path, removefile_state_t state, removefile_flags_t flags);
+int replaced_removefileat(int fd, const char* path, removefile_state_t state, removefile_flags_t flags) {
+    BOOL ext = isCallerExternal();
+    if(shdw_stub_at_path_denied(fd, path, ext)) {
+        // Never removefileat(fd, ""): libremovefile joins it to "<dir>/" and
+        // would delete the directory behind fd.
+        return original_removefile("", state, flags);
+    }
+    return original_removefileat(fd, path, state, flags);
 }
 
 void shdw_universal_low_level_c(SHDWHookSession* hooks) {

@@ -160,20 +160,31 @@ if ! printf '%s\n' "$svc_rewrite" | grep -q 'RawSyscalls.def' ||
     fail "svc rewrite eligibility is not def-derived or lost its O_CREAT gate"
 fi
 
-# Extended mutator raw shapes: chmod_extended/mkdir_extended carry five
-# arguments (path, uid, gid, mode, xsecurity) and inline svc guarded-open /
-# getdirentries64 must stay covered through the saved-slot trampoline paths.
+# Extended mutator raw shapes: chmod_extended/mkdir_extended/mkfifo_extended
+# carry five arguments (path, uid, gid, mode, xsecurity) and inline svc
+# guarded-open / getdirentries(64) must stay covered through the saved-slot
+# trampoline paths.
 if ! grep -Fq 'SHADW_RAWSYSCALL(SYS_chmod_extended, PATH, XATTR5, 0, 0)' "$DEF" ||
    ! grep -Fq 'SHADW_RAWSYSCALL(SYS_mkdir_extended, PATH, XATTR5, 0, 0)' "$DEF" ||
+   ! grep -Fq 'SHADW_RAWSYSCALL(SYS_mkfifo_extended, PATH, XATTR5, 0, 0)' "$DEF" ||
    ! grep -Fq 'SHDW_FWD_5(XATTR5, const char *, uid_t, gid_t, int, void *)' "$SYSCALL"; then
     fail "extended mutation syscalls lost their five-argument shape"
 fi
 if ! grep -Fq 'if(cat == SHADW_RAW_CAT_GUARDEDOPEN)' "$svc" ||
    ! grep -Fq 'saved[18] = (uint64_t)(uintptr_t)"";' "$svc" ||
    ! grep -Fq 'if(cat == SHADW_RAW_CAT_DIRENT)' "$svc" ||
-   ! grep -Fq 'syscall(SYS_getdirentries64' "$svc" ||
-   ! grep -Fq 'shdw_dirents_filtered(buf, result, dir)' "$svc"; then
+   ! grep -Fq 'syscall((int)sysno, fd, buf, nbytes, basep)' "$svc" ||
+   ! grep -Fq 'sysno == SYS_getdirentries);' "$svc"; then
     fail "inline svc guarded-open/dirent paths are incomplete"
+fi
+# Raw entry mutators and legacy enumeration: symlink must stay on the
+# link-location category (CAT PATH would judge the target), and getdirentries
+# must be filtered with its 32-bit-inode record layout.
+for row in 'SYS_unlink, PATH, P1' 'SYS_symlink, SYMLINKAT, LINK' 'SYS_getdirentries, DIRENT, GETDIRENTRIES'; do
+    grep -Fq "SHADW_RAWSYSCALL($row, 0, 0)" "$DEF" || fail "raw syscall row missing: $row"
+done
+if ! grep -Fq 'number == SYS_getdirentries);' "$SYSCALL"; then
+    fail "raw getdirentries lost its legacy record layout selection"
 fi
 if ! grep -Fq 'SHDWRebindClassicBindSlots' "$LIBC" ||
    ! grep -Fq 'shdw_classic_bind_iterate' "$HOOKDIR/Universal/RebindRepair.x" ||
@@ -280,7 +291,7 @@ awk -v libc="$LIBC" '
 # Exported libSystem mutation stubs must stay LOW rows with required-export
 # verification and the iOS-15 rebind fallback (fixed-ABI replacements live in
 # libc_lowlevel.x, so the shared libc symbol policy exposes them automatically).
-for sym in __chmod __chmod_extended __mkdir_extended __setattrlist __pthread_chdir __rename __renameat __renameatx_np __rmdir __unlink __unlinkat; do
+for sym in __chmod __chmod_extended __mkdir_extended __mkfifo_extended __lchown __setattrlist __pthread_chdir __rename __renameat __renameatx_np __rmdir __unlink __unlinkat removefile; do
     line=$(grep -E "^[[:space:]]*\\{ \"$sym\"," "$LIBC" | head -1)
     if [ -z "$line" ] ||
        ! printf '%s\n' "$line" | grep -Eq 'LOW,[[:space:]]+LOW,[[:space:]]+SHDW_HOOK_FALLBACK_REBIND'; then

@@ -3385,7 +3385,7 @@ static int replaced_getdirentries64(int fd, char* buf, int nbytes, long* basep) 
         }
 
         for(;;) {
-            int filtered = (int) shdw_dirents_filtered(buf, result, dir);
+            int filtered = (int) shdw_dirents_filtered(buf, result, dir, NO);
             errno = result_errno;
             if(filtered > 0) {
                 return filtered;
@@ -3573,8 +3573,8 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "openx_np",               (void*)&replaced_openx_np,                 (void**)&original_openx_np,                 LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "open$NOCANCEL",          (void*)&replaced_open_dollar_nocancel,     (void**)&original_open_dollar_nocancel,     LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "openat$NOCANCEL",        (void*)&replaced_openat_dollar_nocancel,   (void**)&original_openat_dollar_nocancel,   LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
-    { "opendir",                (void*)&replaced_opendir,                  (void**)&original_opendir,                  LOW,    LOW },
-    { "__opendir2",             (void*)&replaced___opendir2,               (void**)&original___opendir2,               LOW,    LOW },
+    { "opendir",                (void*)&replaced_opendir,                  (void**)&original_opendir,                  LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__opendir2",             (void*)&replaced___opendir2,               (void**)&original___opendir2,               LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "open_dprotected_np",     (void*)&replaced_open_dprotected_np,       (void**)&original_open_dprotected_np,       LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "openat_dprotected_np",   (void*)&replaced_openat_dprotected_np,     (void**)&original_openat_dprotected_np,     LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "openat_authenticated_np",(void*)&replaced_openat_authenticated_np,  (void**)&original_openat_authenticated_np,  LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
@@ -3606,6 +3606,8 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "__chmod",                (void*)&replaced___chmod,                 (void**)&original___chmod,                  LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__chmod_extended",       (void*)&replaced___chmod_extended,        (void**)&original___chmod_extended,         LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__mkdir_extended",       (void*)&replaced___mkdir_extended,        (void**)&original___mkdir_extended,         LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__mkfifo_extended",      (void*)&replaced___mkfifo_extended,       (void**)&original___mkfifo_extended,        LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__lchown",               (void*)&replaced___lchown,                (void**)&original___lchown,                 LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__setattrlist",          (void*)&replaced___setattrlist,           (void**)&original___setattrlist,            LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__pthread_chdir",        (void*)&replaced___pthread_chdir,         (void**)&original___pthread_chdir,          LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__rename",               (void*)&replaced___rename,                (void**)&original___rename,                 LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
@@ -3614,6 +3616,11 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "__rmdir",                (void*)&replaced___rmdir,                 (void**)&original___rmdir,                  LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__unlink",               (void*)&replaced___unlink,                (void**)&original___unlink,                 LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__unlinkat",             (void*)&replaced___unlinkat,              (void**)&original___unlinkat,               LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    // libremovefile's public entrypoints share the stub policy. removefile
+    // precedes removefileat (its continuation is used by both); removefileat
+    // is absent on older releases.
+    { "removefile",             (void*)&replaced_removefile,              (void**)&original_removefile,               LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "removefileat",           (void*)&replaced_removefileat,            (void**)&original_removefileat,             LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "stat64",                 (void*)&replaced_stat64,                   (void**)&original_stat64,                   LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "lstat64",                (void*)&replaced_lstat64,                  (void**)&original_lstat64,                  LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "fstat64",                (void*)&replaced_fstat64,                  (void**)&original_fstat64,                  LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
@@ -3863,33 +3870,15 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
             shdw_libc_rebind_classic_slots(d);
         } else {
             BOOL installed = [hooks hookFunction:target withReplacement:d->replacement outOldPtr:d->original];
-            // iOS 15's shared-cache directory entrypoints can be too short or
-            // unaligned for a safe entry patch. Rebind their existing imports
-            // instead; this leaves the target text untouched and still covers
-            // detector call sites already loaded in the process.
-            if(!installed && group == SHADW_HOOK_GROUP_LOWLEVEL &&
-               (strcmp(d->symbol, "opendir") == 0 || strcmp(d->symbol, "__opendir2") == 0)) {
-                installed = [hooks hookRebindSymbol:[NSString stringWithUTF8String:d->symbol]
-                                     withReplacement:d->replacement
-                                            outOldPtr:d->original];
 
-                if(!installed && strcmp(d->symbol, "__opendir2") == 0) {
-                    // No existing import is present in some callers, while
-                    // HookKit safely refuses this shared-cache entrypoint's
-                    // unaligned text patch. Keep its verified address as the
-                    // continuation so dlsym callers still enter the filter.
-                    *d->original = target;
-                    installed = YES;
-                }
-            }
-
-            // Same iOS-15 shared-cache constraint for the open/stat64 point-lookup
-            // entrypoints: when the inline patch is refused the symbol is left
-            // unhooked, so an absolute open()/openat() or *at stat resolves what
-            // every rebind-lane probe hides. Rebind the existing imports (the
-            // lane the metadata hooks prove works here) and keep the verified
-            // export as the continuation so both direct-branch and dlsym callers
-            // route through the filter.
+            // iOS 15's shared-cache open/opendir/stat64 entrypoints can be too
+            // short or unaligned for a safe entry patch: when it is refused the
+            // symbol is left unhooked, so an absolute open()/opendir() or *at
+            // stat resolves what every rebind-lane probe hides. Rebind the
+            // existing imports and saved bind slots, and keep the verified
+            // export as the continuation (also when no import exists yet) so
+            // direct-branch, saved-pointer and dlsym callers route through the
+            // filter.
             if(!installed && d->original && group == SHADW_HOOK_GROUP_LOWLEVEL &&
                (d->flags & SHDW_HOOK_FALLBACK_REBIND)) {
                 [hooks hookRebindSymbol:[NSString stringWithUTF8String:d->symbol]

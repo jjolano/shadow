@@ -55,6 +55,7 @@ static int calls, admits, closed, last_mode, creat_calls, last_dirfd;
 static bool under(const char* path, const char* root) { return path && !strncmp(path, root, strlen(root)); }
 static bool is_restricted(const char* path) { return under(path, "/restricted"); }
 static bool shdw_path_is_external_hidden_lexical(const char* path) { return under(path, "/hidden"); }
+static bool shdw_path_is_external_hidden(const char* path) { return under(path, "/hidden"); }
 static bool shdw_path_is_main_bundle_exempt(const char* path) { return under(path, "/bundle"); }
 static bool shdw_detector_c_write_path_denied(const char* path) { return under(path, "/nowrite"); }
 static const char* shdw_libc_try_rewrite(const char* path) { (void)path; return "/absent"; }
@@ -143,8 +144,8 @@ static const struct { const char* name; lane_fn call; int does; } lanes[] = {
     { "openat_dprotected_np", l_openat_dp, AT | MODE | WRITE | BUNDLE | HIDDEN },
     { "openat_authenticated_np", l_openat_auth, AT | MODE | WRITE | BUNDLE | HIDDEN },
     { "creat", l_creat, 0 },
-    { "opendir", l_opendir, BUNDLE },
-    { "__opendir2", l_opendir2, BUNDLE },
+    { "opendir", l_opendir, BUNDLE | HIDDEN },
+    { "__opendir2", l_opendir2, BUNDLE | HIDDEN },
     { "fopen", l_fopen, BUNDLE | HIDDEN },
     { "freopen", l_freopen, BUNDLE | HIDDEN },
 };
