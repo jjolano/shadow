@@ -388,6 +388,7 @@ static long shdw_fwd_SYSCTL(int number, va_list args) {
 }
 
 SHDW_FWD_4(XATTR4, const char *, void *, void *, size_t)
+SHDW_FWD_5(XATTR5, const char *, uid_t, gid_t, int, void *)
 
 // access_extended: (entries, size_t, results, uid_t) — a binary buffer,
 // NOT a path string. Forward the slots untouched; the dispatch walks the
@@ -1568,6 +1569,33 @@ shdw_replaced___syscall_dispatch(int number, ...) {
     va_end(args);
 
     return result;
+}
+
+// Inline-svc bridge: an external inline svc site whose category is not one
+// of svc_patch.x's special-cased shapes is forwarded through the same raw
+// dispatch as syscall(2)/__syscall(2), so every RawSyscalls.def category
+// (proc_info, getattrlistbulk, getfsstat, kill, csops, sysctl, rename/xattr
+// families, ...) inherits its shared policy and after-success filters.
+static long shdw_svc_forward_va(int number, int *out_errno, ...) {
+    va_list args;
+    va_start(args, out_errno);
+    int caller_errno = errno;
+    long result = shdw_syscall_dispatch(number, YES, args);
+    int result_errno = errno;
+    va_end(args);
+    errno = caller_errno;
+    if(out_errno) {
+        *out_errno = (result == -1 && result_errno) ? result_errno : 0;
+    }
+    return result;
+}
+
+long shdw_svc_raw_forward(int number, uint64_t a0, uint64_t a1, uint64_t a2,
+                          uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+                          uint64_t a7, int *out_errno) {
+    return shdw_svc_forward_va(number, out_errno, (intptr_t)a0, (intptr_t)a1,
+                               (intptr_t)a2, (intptr_t)a3, (intptr_t)a4,
+                               (intptr_t)a5, (intptr_t)a6, (intptr_t)a7);
 }
 
 #if defined(__arm64e__)

@@ -9,8 +9,10 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "../src/ShadowCore.dylib/hooks/Universal/rebind_slots.h"
+#include "../src/ShadowCore.dylib/hooks/Universal/classic_bind_slots.h"
 
 #define STRESS_THREADS 8
 #define STRESS_ITERS 25000
@@ -18,6 +20,30 @@
 static shdw_rebind_slots_t gStress;
 static pthread_mutex_t gStressLock = PTHREAD_MUTEX_INITIALIZER;
 static uintptr_t gStressCell[STRESS_THREADS];
+typedef struct {
+    const char *symbol;
+    size_t len;
+    uintptr_t address;
+    int64_t addend;
+} shdw_test_bind_hit_t;
+
+typedef struct {
+    shdw_test_bind_hit_t hits[8];
+    size_t count;
+} shdw_test_bind_visit_t;
+
+static void shdw_test_record_bind(void *ctx, const char *symbol, size_t len,
+                                  uintptr_t address, int64_t addend) {
+    shdw_test_bind_visit_t *visit = ctx;
+    if (visit->count < 8) {
+        visit->hits[visit->count].symbol = symbol;
+        visit->hits[visit->count].len = len;
+        visit->hits[visit->count].address = address;
+        visit->hits[visit->count].addend = addend;
+    }
+    visit->count++;
+}
+
 static uintptr_t gStressRepl[STRESS_THREADS];
 
 static void *stress_worker(void *arg) {
@@ -166,6 +192,74 @@ int main(void) {
         for (int i = 0; i < STRESS_THREADS; i++)
             assert(gStressCell[i] == 0 || gStressCell[i] == gStressRepl[i]);
         assert(gStress.count <= SHDW_REBIND_SLOTS_MAX);
+    }
+
+    // Classic LC_DYLD_INFO bind streams carry generic saved-pointer binds in
+    // __DATA_CONST,__const that the indirect-symbol sections do not enumerate.
+    // Walk one synthetic stream through the pure-C parser.
+    {
+        shdw_test_bind_visit_t visit;
+        memset(&visit, 0, sizeof(visit));
+        static const uint8_t stream[] = {
+            0x11,                         // SET_DYLIB_ORDINAL_IMM 1
+            0x71, 0x20,                   // SEGMENT 1, OFFSET 0x20
+            0x40, '_', 'a', 'c', 'c', 'e', 's', 's', 0,
+            0x90,                         // DO_BIND at +0x20, step +8
+            0x40, '_', 's', 't', 'a', 't', 0,
+            0xA0, 0x10,                   // DO_BIND_ADD_ADDR_ULEB at +0x28, +8+0x10
+            0xB2,                         // DO_BIND_ADD_ADDR_IMM_SCALED at +0x40, +8+16
+            0x00,                         // DONE
+        };
+        static const shdw_classic_segment_t segments[2] = {
+            { 0x0, 0x1000 },
+            { 0x1000, 0x1000 },
+        };
+        shdw_classic_bind_iterate(stream, sizeof(stream), segments, 2,
+                                  0x2000, shdw_test_record_bind, &visit);
+        assert(visit.count == 3);
+        assert(visit.hits[0].len == 7 && visit.hits[0].address == 0x3020 && visit.hits[0].addend == 0);
+        assert(memcmp(visit.hits[0].symbol, "_access", 7) == 0);
+        assert(visit.hits[1].len == 5 && visit.hits[1].address == 0x3028);
+        assert(memcmp(visit.hits[1].symbol, "_stat", 5) == 0);
+        assert(visit.hits[2].address == 0x3040);
+
+        // ULEB-times-skipping and malformed termination.
+        static const uint8_t skip_stream[] = {
+            0x71, 0x00,                   // SEGMENT 1, OFFSET 0
+            0x40, '_', 'x', 0,
+            0xC0, 0x02, 0x08,             // DO_BIND x2 skipping 8 bytes
+            0x00,
+        };
+        visit.count = 0;
+        shdw_classic_bind_iterate(skip_stream, sizeof(skip_stream), segments, 2,
+                                  0x2000, shdw_test_record_bind, &visit);
+        assert(visit.count == 2);
+        assert(visit.hits[0].address == 0x3000 && visit.hits[1].address == 0x3010);
+
+        // Signed ADD_ADDR_ULEB: a two's-complement negative delta walks back
+        // within the segment (the real classic streams encode these as large
+        // ULEB values); the walk must wrap instead of stopping.
+        static const uint8_t back_stream[] = {
+            0x71, 0x40,                   // SEGMENT 1, OFFSET 0x40
+            0x40, '_', 'a', 0,
+            0x90,                         // bind at +0x40, off -> +0x48
+            0x80, 0xd0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0x01,                         // ADD_ADDR_ULEB -0x30 -> off 0x18
+            0x90,                         // bind at +0x18 after wrapping back
+            0x00,
+        };
+        visit.count = 0;
+        shdw_classic_bind_iterate(back_stream, sizeof(back_stream), segments, 2,
+                                  0x2000, shdw_test_record_bind, &visit);
+        assert(visit.count == 2);
+        assert(visit.hits[0].address == 0x3040);
+        assert(visit.hits[1].address == 0x3018);
+
+        visit.count = 0;
+        static const uint8_t truncated[] = { 0x40, '_', 'x' };
+        shdw_classic_bind_iterate(truncated, sizeof(truncated), segments, 2,
+                                  0x2000, shdw_test_record_bind, &visit);
+        assert(visit.count == 0);
     }
 
     printf("rebind-repair: ok\n");

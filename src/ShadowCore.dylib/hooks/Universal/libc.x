@@ -3599,6 +3599,21 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "__stat64_extended",      (void*)&replaced___stat64_extended,       (void**)&original___stat64_extended,        LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__lstat64_extended",     (void*)&replaced___lstat64_extended,      (void**)&original___lstat64_extended,       LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__getattrlist",          (void*)&replaced___getattrlist,           (void**)&original___getattrlist,            LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    // Exported libSystem mutation stubs: shared-cache entrypoints distinct
+    // from the public wrappers. Each submits "" for an external hidden or
+    // ruleset-restricted path so the kernel's own argument validation and
+    // absent-path errno stay identical; benign paths forward untouched.
+    { "__chmod",                (void*)&replaced___chmod,                 (void**)&original___chmod,                  LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__chmod_extended",       (void*)&replaced___chmod_extended,        (void**)&original___chmod_extended,         LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__mkdir_extended",       (void*)&replaced___mkdir_extended,        (void**)&original___mkdir_extended,         LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__setattrlist",          (void*)&replaced___setattrlist,           (void**)&original___setattrlist,            LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__pthread_chdir",        (void*)&replaced___pthread_chdir,         (void**)&original___pthread_chdir,          LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__rename",               (void*)&replaced___rename,                (void**)&original___rename,                 LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__renameat",             (void*)&replaced___renameat,              (void**)&original___renameat,               LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__renameatx_np",         (void*)&replaced___renameatx_np,          (void**)&original___renameatx_np,           LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__rmdir",                (void*)&replaced___rmdir,                 (void**)&original___rmdir,                  LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__unlink",               (void*)&replaced___unlink,                (void**)&original___unlink,                 LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__unlinkat",             (void*)&replaced___unlinkat,              (void**)&original___unlinkat,               LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "stat64",                 (void*)&replaced_stat64,                   (void**)&original_stat64,                   LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "lstat64",                (void*)&replaced_lstat64,                  (void**)&original_lstat64,                  LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "fstat64",                (void*)&replaced_fstat64,                  (void**)&original_fstat64,                  LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
@@ -3679,6 +3694,18 @@ static void shdw_libc_rebind_proclist(SHDWHookSession* hooks,
     if(*d->original == NULL) {
         *d->original = target;
     }
+}
+
+// HookKit's classic-image rebind walks only indirect symbol-pointer sections
+// (__la_symbol_ptr/__got); a saved file-scope pointer lives in a generic bind
+// (__DATA_CONST,__const) and keeps the original address. After any rebind
+// lane installs a symbol, rewrite those bind slots too so address-of-import
+// callers route to the same replacement as dlsym and direct calls.
+static void shdw_libc_rebind_classic_slots(const shdw_hook_desc_t* d) {
+    if(!d || !d->original || !d->replacement || !*d->original) {
+        return;
+    }
+    SHDWRebindClassicBindSlots(d->symbol, d->replacement, *d->original);
 }
 
 // realpath's 64-bit entrypoint is the __DARWIN_EXTSN alias (the SDK maps
@@ -3764,6 +3791,7 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
                 *d->original = *original_accessx_np
                     ? (void *)*original_accessx_np : target;
             }
+            shdw_libc_rebind_classic_slots(d);
             continue;
         }
         // getattrlist and __getattrlist are the same shared-cache stub on
@@ -3782,6 +3810,7 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
                         withReplacement:d->replacement
                                outOldPtr:NULL];
                 SHDWRememberHookedIMPRemap(d->replacement, target);
+                shdw_libc_rebind_classic_slots(d);
                 continue;
             }
         }
@@ -3792,21 +3821,36 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
             if(d->original) {
                 *d->original = *original_realpath ? (void*)*original_realpath : target;
             }
+            shdw_libc_rebind_classic_slots(d);
             continue;
         }
 
-        // The narrow metadata feature avoids the full filesystem installer
-        // on iOS 15 and uses only the path-query hooks it exercises.
-        // and keeps every public libc prologue untouched; its Foundation
-        // symlink path is covered by the narrow NSFileManager group.
-        if(group == SHADW_HOOK_GROUP_FEATURE_METADATA) {
-            [hooks hookRebindSymbol:[NSString stringWithUTF8String:d->symbol]
-                    withReplacement:d->replacement
-                           outOldPtr:d->original];
         // fopen's shared-cache entrypoint is not relocatable on iOS 15;
         // rebind its imports instead of leaving the detector surface open.
-        } else if(strcmp(d->symbol, "fopen") == 0) {
+        if(strcmp(d->symbol, "fopen") == 0) {
             [hooks hookRebindSymbol:@"fopen" withReplacement:d->replacement outOldPtr:d->original];
+            if(d->original && *d->original == NULL) {
+                *d->original = target;
+            }
+            shdw_libc_rebind_classic_slots(d);
+        // The narrow metadata feature (the adapter's path-query subset):
+        // try the entrypoint hook first so a saved pointer to the exported
+        // function also routes through the replacement; when iOS 15 refuses
+        // the shared-cache prologue, fall back to import rebinding and the
+        // classic bind-slot walk.
+        } else if(group == SHADW_HOOK_GROUP_FEATURE_METADATA) {
+            BOOL installed = [hooks hookFunction:target
+                                 withReplacement:d->replacement
+                                        outOldPtr:d->original];
+            if(!installed) {
+                [hooks hookRebindSymbol:[NSString stringWithUTF8String:d->symbol]
+                        withReplacement:d->replacement
+                               outOldPtr:d->original];
+            }
+            if(d->original && *d->original == NULL) {
+                *d->original = target;
+            }
+            shdw_libc_rebind_classic_slots(d);
         // getppid's shared-cache text cannot receive an inline patch on iOS 15.
         // Keep its untouched export as the continuation before HookKit can
         // publish a rebind or journal a late-image replay.
@@ -3816,6 +3860,7 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
                 *d->original = target;
             }
             [hooks hookRebindSymbol:@"getppid" withReplacement:d->replacement outOldPtr:NULL];
+            shdw_libc_rebind_classic_slots(d);
         } else {
             BOOL installed = [hooks hookFunction:target withReplacement:d->replacement outOldPtr:d->original];
             // iOS 15's shared-cache directory entrypoints can be too short or
@@ -3853,6 +3898,7 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
                 if(*d->original == NULL) {
                     *d->original = target;
                 }
+                shdw_libc_rebind_classic_slots(d);
                 installed = YES;
             }
 
@@ -3873,6 +3919,7 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
                 if(*d->original == NULL) {
                     *d->original = target;
                 }
+                shdw_libc_rebind_classic_slots(d);
                 installed = YES;
             }
 
@@ -3894,6 +3941,7 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
                 if(d->original && *d->original == NULL) {
                     *d->original = target;
                 }
+                shdw_libc_rebind_classic_slots(d);
                 installed = YES;
             }
 
@@ -3905,6 +3953,7 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
             // dlsym callers route through the filter.
             if(!installed && d->original) {
                 shdw_libc_rebind_proclist(hooks, d, group, target);
+                shdw_libc_rebind_classic_slots(d);
                 installed = YES;
             }
             (void)installed;

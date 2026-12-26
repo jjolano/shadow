@@ -160,6 +160,27 @@ if ! printf '%s\n' "$svc_rewrite" | grep -q 'RawSyscalls.def' ||
     fail "svc rewrite eligibility is not def-derived or lost its O_CREAT gate"
 fi
 
+# Extended mutator raw shapes: chmod_extended/mkdir_extended carry five
+# arguments (path, uid, gid, mode, xsecurity) and inline svc guarded-open /
+# getdirentries64 must stay covered through the saved-slot trampoline paths.
+if ! grep -Fq 'SHADW_RAWSYSCALL(SYS_chmod_extended, PATH, XATTR5, 0, 0)' "$DEF" ||
+   ! grep -Fq 'SHADW_RAWSYSCALL(SYS_mkdir_extended, PATH, XATTR5, 0, 0)' "$DEF" ||
+   ! grep -Fq 'SHDW_FWD_5(XATTR5, const char *, uid_t, gid_t, int, void *)' "$SYSCALL"; then
+    fail "extended mutation syscalls lost their five-argument shape"
+fi
+if ! grep -Fq 'if(cat == SHADW_RAW_CAT_GUARDEDOPEN)' "$svc" ||
+   ! grep -Fq 'saved[18] = (uint64_t)(uintptr_t)"";' "$svc" ||
+   ! grep -Fq 'if(cat == SHADW_RAW_CAT_DIRENT)' "$svc" ||
+   ! grep -Fq 'syscall(SYS_getdirentries64' "$svc" ||
+   ! grep -Fq 'shdw_dirents_filtered(buf, result, dir)' "$svc"; then
+    fail "inline svc guarded-open/dirent paths are incomplete"
+fi
+if ! grep -Fq 'SHDWRebindClassicBindSlots' "$LIBC" ||
+   ! grep -Fq 'shdw_classic_bind_iterate' "$HOOKDIR/Universal/RebindRepair.x" ||
+   ! grep -Fq '#import "classic_bind_slots.h"' "$HOOKDIR/Universal/RebindRepair.x"; then
+    fail "classic saved-pointer bind-slot coverage is missing"
+fi
+
 # the intercepted membership table and both naked trampolines must derive
 # from the def
 awk -v def="$DEF" -v syscall="$SYSCALL" '
@@ -255,5 +276,19 @@ awk -v libc="$LIBC" '
         printf "libc hooks: %d descriptors; every required hook installed/verified/exposed\n", n
     }
 ' || rc=1
+
+# Exported libSystem mutation stubs must stay LOW rows with required-export
+# verification and the iOS-15 rebind fallback (fixed-ABI replacements live in
+# libc_lowlevel.x, so the shared libc symbol policy exposes them automatically).
+for sym in __chmod __chmod_extended __mkdir_extended __setattrlist __pthread_chdir __rename __renameat __renameatx_np __rmdir __unlink __unlinkat; do
+    line=$(grep -E "^[[:space:]]*\\{ \"$sym\"," "$LIBC" | head -1)
+    if [ -z "$line" ] ||
+       ! printf '%s\n' "$line" | grep -Eq 'LOW,[[:space:]]+LOW,[[:space:]]+SHDW_HOOK_FALLBACK_REBIND'; then
+        fail "mutation stub descriptor $sym must be LOW install/verify with rebind fallback"
+    fi
+    if ! grep -Eq "^int replaced_$sym\\(" "$HOOKDIR/Universal/libc_lowlevel.x"; then
+        fail "mutation stub replacement $sym missing from libc_lowlevel.x"
+    fi
+done
 
 exit $rc

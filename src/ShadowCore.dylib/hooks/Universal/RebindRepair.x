@@ -1,7 +1,10 @@
 #import "UniversalHooks.h"
 #import "../HookCoordinator.h"
+#import "classic_bind_slots.h"
 
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/mach.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -65,6 +68,237 @@ void SHDWRebindJournalNote(const char* symbolName, void* replacement, void** ori
     __atomic_store_n(&gSHDWRebindSpecCount, count + 1, __ATOMIC_RELEASE);
 }
 
+// --- Classic LC_DYLD_INFO bind slots -------------------------------------
+// HookKit's classic-image rebind walk only visits indirect-symbol pointer
+// sections (__la_symbol_ptr / __got). A saved function pointer initialized at
+// file scope is a generic bind in __DATA_CONST,__const; those slots keep the
+// pre-rebind address unless we walk the bind stream ourselves. This is the
+// fallback lane for symbols whose shared-cache entrypoint cannot be
+// inline-patched.
+
+static BOOL shdw_rebind_symbol_matches(const char* symbol, size_t length,
+                                       const char* wanted) {
+    if(!symbol || !wanted) {
+        return NO;
+    }
+    size_t n = strlen(wanted);
+    if(length == n && memcmp(symbol, wanted, n) == 0) {
+        return YES;
+    }
+    return length == n + 1 && symbol[0] == '_' &&
+           memcmp(symbol + 1, wanted, n) == 0;
+}
+
+static BOOL shdw_rebind_prepare_slot_write(uintptr_t address,
+                                           uintptr_t *page_start,
+                                           uintptr_t *page_span,
+                                           vm_prot_t *restore_prot) {
+    if(!address || (address & (sizeof(uintptr_t) - 1))) {
+        return NO;
+    }
+    vm_size_t page = vm_page_size;
+    if(page < 4096) {
+        page = 4096;
+    }
+    uintptr_t start = address & ~(uintptr_t)(page - 1);
+    uintptr_t end = address + sizeof(uintptr_t);
+    uintptr_t span = ((end - start) + page - 1) & ~(uintptr_t)(page - 1);
+
+    vm_prot_t original_prot = VM_PROT_READ;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+    vm_address_t region = (vm_address_t)start;
+    vm_size_t region_size = 0;
+    mach_port_t object_name = MACH_PORT_NULL;
+    if(vm_region_64(mach_task_self(), &region, &region_size,
+                    VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                    &info_count, &object_name) == KERN_SUCCESS) {
+        original_prot = info.protection;
+    }
+    if(object_name != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), object_name);
+    }
+
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)start,
+                                  (vm_size_t)span, FALSE,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if(kr != KERN_SUCCESS) {
+        kr = vm_protect(mach_task_self(), (vm_address_t)start,
+                        (vm_size_t)span, FALSE,
+                        VM_PROT_READ | VM_PROT_WRITE);
+    }
+    if(kr != KERN_SUCCESS) {
+        return NO;
+    }
+    *page_start = start;
+    *page_span = span;
+    *restore_prot = original_prot;
+    return YES;
+}
+
+static void shdw_rebind_write_pointer_slot(uintptr_t address,
+                                           uintptr_t expected,
+                                           uintptr_t replacement) {
+    uintptr_t start = 0;
+    uintptr_t span = 0;
+    vm_prot_t original_prot = VM_PROT_READ;
+    if(!shdw_rebind_prepare_slot_write(address, &start, &span,
+                                       &original_prot)) {
+        return;
+    }
+    if(__atomic_load_n((uintptr_t*)address, __ATOMIC_ACQUIRE) == expected) {
+        __atomic_store_n((uintptr_t*)address, replacement, __ATOMIC_RELEASE);
+    }
+    vm_protect(mach_task_self(), (vm_address_t)start, (vm_size_t)span,
+               FALSE, original_prot);
+    if(__atomic_load_n((uintptr_t*)address, __ATOMIC_ACQUIRE) == replacement) {
+        SHDWRememberBoundSlot(address, replacement);
+    }
+}
+
+// Repair one journaled slot with the same page-protection handling as the
+// install-time writer: __DATA_CONST,__const slots stay read-only at rest, so
+// a raw atomic store would fault when an undo attempt is repaired.
+uint32_t SHDWRebindRepairOneSlot(uintptr_t address, uintptr_t expected) {
+    if(!address || !expected) {
+        return 0;
+    }
+    uintptr_t start = 0;
+    uintptr_t span = 0;
+    vm_prot_t original_prot = VM_PROT_READ;
+    if(!shdw_rebind_prepare_slot_write(address, &start, &span,
+                                       &original_prot)) {
+        return 0;
+    }
+    uint32_t repaired = 0;
+    if(__atomic_load_n((uintptr_t*)address, __ATOMIC_ACQUIRE) != expected) {
+        __atomic_store_n((uintptr_t*)address, expected, __ATOMIC_RELEASE);
+        repaired = __atomic_load_n((uintptr_t*)address, __ATOMIC_ACQUIRE) ==
+                           expected
+                       ? 1
+                       : 0;
+    }
+    vm_protect(mach_task_self(), (vm_address_t)start, (vm_size_t)span,
+               FALSE, original_prot);
+    return repaired;
+}
+
+typedef struct {
+    const char* wanted;
+    const void* original;
+    void* replacement;
+} shdw_classic_slot_ctx_t;
+
+static void shdw_classic_slot_visit(void* opaque, const char* symbol,
+                                    size_t symbol_len, uintptr_t address,
+                                    int64_t addend) {
+    shdw_classic_slot_ctx_t* ctx = opaque;
+    if(!ctx || addend != 0 ||
+       !shdw_rebind_symbol_matches(symbol, symbol_len, ctx->wanted)) {
+        return;
+    }
+    shdw_rebind_write_pointer_slot(address, (uintptr_t)ctx->original,
+                                   (uintptr_t)ctx->replacement);
+}
+
+static void shdw_rebind_classic_image(const struct mach_header* header,
+                                      intptr_t slide, const char* symbol,
+                                      void* replacement, const void* original) {
+    if(!header || header->magic != MH_MAGIC_64 || !symbol || !*symbol ||
+       !replacement || !original || replacement == original) {
+        return;
+    }
+    const struct mach_header_64* mh = (const struct mach_header_64*)header;
+    const struct load_command* lc =
+        (const struct load_command*)((const char*)mh + sizeof(*mh));
+    shdw_classic_segment_t segments[64];
+    size_t segment_count = 0;
+    const struct segment_command_64* linkedit = NULL;
+    uint32_t bind_off = 0;
+    uint32_t bind_size = 0;
+
+    for(uint32_t i = 0; i < mh->ncmds; i++) {
+        if(lc->cmdsize < sizeof(*lc)) {
+            return;
+        }
+        if(lc->cmd == LC_SEGMENT_64 &&
+           lc->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64* segment =
+                (const struct segment_command_64*)lc;
+            if(segment_count >= sizeof(segments) / sizeof(segments[0])) {
+                return;
+            }
+            segments[segment_count].vmaddr = segment->vmaddr;
+            segments[segment_count].vmsize = segment->vmsize;
+            segment_count++;
+            if(strncmp(segment->segname, "__LINKEDIT", 10) == 0) {
+                linkedit = segment;
+            }
+        } else if((lc->cmd == LC_DYLD_INFO_ONLY || lc->cmd == LC_DYLD_INFO) &&
+                  lc->cmdsize >= sizeof(struct dyld_info_command)) {
+            const struct dyld_info_command* info =
+                (const struct dyld_info_command*)lc;
+            bind_off = info->bind_off;
+            bind_size = info->bind_size;
+        }
+        lc = (const struct load_command*)((const char*)lc + lc->cmdsize);
+    }
+
+    if(!linkedit || !bind_off || !bind_size ||
+       bind_off < linkedit->fileoff ||
+       (uint64_t)(bind_off - linkedit->fileoff) + bind_size >
+           linkedit->filesize) {
+        return;
+    }
+    const uint8_t* bind =
+        (const uint8_t*)(uintptr_t)((uint64_t)linkedit->vmaddr +
+                                    (uint64_t)(intptr_t)slide +
+                                    (uint64_t)(bind_off - linkedit->fileoff));
+    shdw_classic_slot_ctx_t ctx = {
+        .wanted = symbol,
+        .original = original,
+        .replacement = replacement,
+    };
+    shdw_classic_bind_iterate(bind, bind_size, segments, segment_count,
+                              (uintptr_t)slide, shdw_classic_slot_visit, &ctx);
+}
+
+void SHDWRebindClassicBindSlots(const char* symbolName, void* replacement,
+                                const void* original) {
+    if(!symbolName || !symbolName[0] || !replacement || !original ||
+       replacement == original) {
+        return;
+    }
+    uint32_t count = _dyld_image_count();
+    for(uint32_t i = 0; i < count; i++) {
+        const struct mach_header* header = _dyld_get_image_header(i);
+        if(!header || header->magic != MH_MAGIC_64) {
+            continue;
+        }
+        shdw_rebind_classic_image(header, _dyld_get_image_vmaddr_slide(i),
+                                  symbolName, replacement, original);
+    }
+}
+
+static void shdw_rebind_classic_image_header(const void* imageHeader,
+                                             const char* symbolName,
+                                             void* replacement,
+                                             const void* original) {
+    if(!imageHeader || !symbolName || !symbolName[0] || !replacement ||
+       !original) {
+        return;
+    }
+    uint32_t count = _dyld_image_count();
+    for(uint32_t i = 0; i < count; i++) {
+        if(_dyld_get_image_header(i) == (const struct mach_header*)imageHeader) {
+            shdw_rebind_classic_image((const struct mach_header*)imageHeader,
+                                      _dyld_get_image_vmaddr_slide(i),
+                                      symbolName, replacement, original);
+            return;
+        }
+    }
+}
+
 // Scoped replay of one journal entry. Failures are routine (the image does
 // not import the symbol) and stay silent; the global verify pass already
 // covers install-time failures. When no install has established an original,
@@ -83,6 +317,10 @@ static void shdw_rebind_replay_one(SHDWHookSession* session,
                      outOldPtr:(cell && *cell == NULL) ? cell : NULL
                  inCallerImage:imageHeader
                        journal:NO];
+    if(cell && *cell) {
+        shdw_rebind_classic_image_header(imageHeader, spec->name,
+                                         spec->replacement, *cell);
+    }
 }
 
 // Exported (like the header declares): late-image validation and the

@@ -46,7 +46,11 @@ SHADW_RAWSYSCALL(SYS_ftruncate, FDOFF, FDOFF, 0, 0)
 SHADW_RAWSYSCALL(SYS_chflags, PATH, P2I, 0, 0)
 SHADW_RAWSYSCALL(SYS_fchmod, FDMODE, FDMODE, 0, 0)
 SHADW_RAWSYSCALL(SYS_fchown, FDUIDGID, FDUIDGID, 0, 0)
-SHADW_RAWSYSCALL(SYS_chmod_extended, PATH, XATTR4, 0, 0)
+SHADW_RAWSYSCALL(SYS_chmod_extended, PATH, XATTR5, 0, 0)
+// mkdir_extended(path, uid, gid, mode, xsecurity): same five-argument
+// extended-mutator shape as chmod_extended. Unconditional number 292 on
+// every lane SDK.
+SHADW_RAWSYSCALL(SYS_mkdir_extended, PATH, XATTR5, 0, 0)
 SHADW_RAWSYSCALL(SYS_copyfile, COPYFILE, PATHPATH, 0, 0)
 SHADW_RAWSYSCALL(SYS_clonefileat, CLONEAT, CLONEAT, 0, 0)
 SHADW_RAWSYSCALL(SYS_fclonefileat, FDPATH, FDPATH, 0, 0)

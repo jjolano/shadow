@@ -712,6 +712,123 @@ int replaced___getattrlist(const char* path, struct attrlist* attrList, void* at
     return original___getattrlist(path, attrList, attrBuf, attrBufSize, options);
 }
 
+// Exported libSystem mutation stubs. These are fixed-ABI shared-cache
+// entrypoints (distinct from the public wrappers): denied external hidden or
+// ruleset-restricted spellings are submitted as "" so the kernel validates
+// the other arguments (mode/uid/gid/xsecurity/attrlist) first and answers the
+// absent-path shape. Benign paths forward untouched.
+static const char* shdw_stub_mutation_submit_path(const char* path, BOOL ext) {
+    if(!ext || !path || !path[0]) {
+        return path;
+    }
+    BOOL denied = shdw_path_is_external_hidden(path) ||
+                  [_shadow isCPathRestricted:path];
+    return denied ? "" : path;
+}
+
+int (*original___chmod)(const char* path, mode_t mode);
+int replaced___chmod(const char* path, mode_t mode) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    return original___chmod(submit, mode);
+}
+
+int (*original___chmod_extended)(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity);
+int replaced___chmod_extended(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    return original___chmod_extended(submit, uid, gid, mode, xsecurity);
+}
+
+int (*original___mkdir_extended)(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity);
+int replaced___mkdir_extended(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    return original___mkdir_extended(submit, uid, gid, mode, xsecurity);
+}
+
+int (*original___setattrlist)(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options);
+int replaced___setattrlist(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    return original___setattrlist(submit, attrList, attrBuf, attrBufSize, options);
+}
+
+int (*original___pthread_chdir)(const char* path);
+int replaced___pthread_chdir(const char* path) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    return original___pthread_chdir(submit);
+}
+
+static BOOL shdw_stub_at_path_denied(int dirfd, const char* path, BOOL ext) {
+    return ext && path && path[0] && shdw_at_path_denied(dirfd, path);
+}
+
+int (*original___rename)(const char* from, const char* to);
+int replaced___rename(const char* from, const char* to) {
+    BOOL ext = isCallerExternal();
+    const char* submitFrom = shdw_stub_mutation_submit_path(from, ext);
+    const char* submitTo = shdw_stub_mutation_submit_path(to, ext);
+    if(ext && to && to[0] && shdw_detector_c_write_path_denied(to)) {
+        submitTo = "";
+    }
+    return original___rename(submitFrom, submitTo);
+}
+
+int (*original___renameat)(int fromfd, const char* from, int tofd,
+                           const char* to);
+int replaced___renameat(int fromfd, const char* from, int tofd,
+                        const char* to) {
+    BOOL ext = isCallerExternal();
+    const char* submitFrom = shdw_stub_at_path_denied(fromfd, from, ext)
+                                 ? ""
+                                 : from;
+    const char* submitTo =
+        (shdw_stub_at_path_denied(tofd, to, ext) ||
+         (ext && to && to[0] && shdw_detector_c_write_path_at_denied(tofd, to)))
+            ? ""
+            : to;
+    return original___renameat(fromfd, submitFrom, tofd, submitTo);
+}
+
+int (*original___renameatx_np)(int fromfd, const char* from, int tofd,
+                               const char* to, unsigned int flags);
+int replaced___renameatx_np(int fromfd, const char* from, int tofd,
+                            const char* to, unsigned int flags) {
+    BOOL ext = isCallerExternal();
+    const char* submitFrom = shdw_stub_at_path_denied(fromfd, from, ext)
+                                 ? ""
+                                 : from;
+    const char* submitTo =
+        (shdw_stub_at_path_denied(tofd, to, ext) ||
+         (ext && to && to[0] && shdw_detector_c_write_path_at_denied(tofd, to)))
+            ? ""
+            : to;
+    return original___renameatx_np(fromfd, submitFrom, tofd, submitTo, flags);
+}
+
+int (*original___rmdir)(const char* path);
+int replaced___rmdir(const char* path) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    return original___rmdir(submit);
+}
+
+int (*original___unlink)(const char* path);
+int replaced___unlink(const char* path) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    return original___unlink(submit);
+}
+
+int (*original___unlinkat)(int fd, const char* path, int flag);
+int replaced___unlinkat(int fd, const char* path, int flag) {
+    BOOL ext = isCallerExternal();
+    const char* submit = shdw_stub_at_path_denied(fd, path, ext) ? "" : path;
+    return original___unlinkat(fd, submit, flag);
+}
+
 void shdw_universal_low_level_c(SHDWHookSession* hooks) {
     shdw_libc_install_group(hooks, SHADW_HOOK_GROUP_LOWLEVEL);
 }

@@ -84,6 +84,19 @@ FOUNDATION_EXPORT BOOL SHDWRangeOverlapsProtectedImportSlots(uintptr_t address,
 FOUNDATION_EXPORT void SHDWRebindJournalNote(const char *symbolName,
                                              void *replacement,
                                              void **originalCell);
+// Record a slot Shadow rewrote outside HookKit's rebind artifact sink (the
+// classic LC_DYLD_INFO fallback), so repair restores it after an undo.
+FOUNDATION_EXPORT void SHDWRememberBoundSlot(uintptr_t start,
+                                             uintptr_t expected);
+// Rebind generic classic-bind saved-pointer slots (__DATA_CONST,__const) that
+// HookKit's indirect-symbol-section walk misses.
+FOUNDATION_EXPORT void SHDWRebindClassicBindSlots(const char *symbolName,
+                                                  void *replacement,
+                                                  const void *original);
+// Protection-aware repair of one journaled slot (read-only classic bind
+// pages); returns 1 if the expected pointer was restored.
+FOUNDATION_EXPORT uint32_t SHDWRebindRepairOneSlot(uintptr_t address,
+                                                   uintptr_t expected);
 // Check-then-store repair over all journaled slots; returns repaired count.
 FOUNDATION_EXPORT uint32_t SHDWRebindRepairSlots(void);
 // HookKit replay of the spec journal scoped to one image header (late-loaded

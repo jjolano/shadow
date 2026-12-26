@@ -281,6 +281,72 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         return -1;
     }
 
+    if(cat == SHADW_RAW_CAT_GUARDEDOPEN) {
+        // Inline svc guarded_open_np/dprotected: same external-hidden,
+        // ruleset and O_CREAT write policy as the syscall(2) forwarders.
+        // Submit "" through the saved x0 slot so the kernel's guard argument
+        // validation still runs first and the absent-path error shape holds.
+        const char* path = (const char*)a0;
+        if(!path || !path[0]) {
+            return 0;
+        }
+        int flags = saved ? (int)saved[17] : 0;
+        if(((flags & O_CREAT) && shdw_detector_c_write_path_denied(path)) ||
+           shdw_path_is_external_hidden(path) ||
+           [_shadow isCPathRestricted:path]) {
+            if(!saved) {
+                return ENOENT;
+            }
+            saved[18] = (uint64_t)(uintptr_t)"";
+            return 0;
+        }
+        return 0;
+    }
+
+    if(cat == SHADW_RAW_CAT_DIRENT) {
+        // Inline getdirentries64 bypasses the syscall(2) and libc filters.
+        // Emulate it from ShadowCore (the internal caller gate forwards) and
+        // compact restricted entries with the shared dirent filter, retrying
+        // whole-filtered batches, then return the kernel-shaped result through
+        // the trampoline's raw-result slot (carry clear, x0 = result).
+        int fd = (int)a0;
+        char* buf = (char*)a1;
+        size_t nbytes = (size_t)a2;
+        off_t* basep = saved ? (off_t*)(uintptr_t)saved[17] : NULL;
+        int caller_errno = errno;
+        long result = syscall(SYS_getdirentries64, fd, buf, nbytes, basep);
+        int result_errno = errno;
+
+        if(result > 0 && buf) {
+            char dir[PATH_MAX];
+            if(fcntl(fd, F_GETPATH, dir) != -1) {
+                for(;;) {
+                    long filtered = shdw_dirents_filtered(buf, result, dir);
+                    if(filtered > 0) {
+                        result = filtered;
+                        break;
+                    }
+                    if(result <= 0) {
+                        break;
+                    }
+                    result = syscall(SYS_getdirentries64, fd, buf, nbytes,
+                                     basep);
+                    result_errno = errno;
+                    if(result <= 0) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        errno = caller_errno;
+        if(result < 0 || !saved) {
+            return result_errno ? result_errno : EIO;
+        }
+        saved[18] = (uint64_t)result;
+        return -2;
+    }
+
 
     if(cat == SHADW_RAW_CAT_PATH) {
         const char* path = (const char*)a0;
@@ -393,7 +459,25 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         return 0;
     }
 
-    return 0;
+    // Every other RawSyscalls.def category (kill, csops, sysctl, proc_info,
+    // getattrlistbulk, getfsstat/statfs, rename/link/xattr/fd families, ...)
+    // shares the raw syscall dispatch's policy and after-success filters.
+    // Route the external inline call through it so no category falls through
+    // to an unchecked original svc.
+    if(cat == SHADW_RAW_CAT_NONE || !saved) {
+        return 0;
+    }
+    int forward_errno = 0;
+    long forwarded = shdw_svc_raw_forward((int)sysno, (uint64_t)a0,
+                                          (uint64_t)a1, (uint64_t)a2,
+                                          saved[17], saved[14], saved[15],
+                                          saved[12], saved[13],
+                                          &forward_errno);
+    if(forwarded == -1 && forward_errno) {
+        return forward_errno;
+    }
+    saved[18] = (uint64_t)forwarded;
+    return -2;
 }
 
 // --- Naked trampolines ------------------------------------------------------

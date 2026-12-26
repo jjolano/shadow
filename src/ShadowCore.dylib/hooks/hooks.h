@@ -496,6 +496,12 @@ typedef enum {
 } shdw_raw_syscall_category_t;
 
 shdw_raw_syscall_category_t shdw_raw_syscall_category(int number);
+// Forward an external raw-svc call through the shared syscall dispatch so
+// inline svc sites inherit every raw category's policy/filters. Returns the
+// syscall result; out_errno receives the errno for a -1 failure (0 otherwise).
+long shdw_svc_raw_forward(int number, uint64_t a0, uint64_t a1, uint64_t a2,
+                          uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+                          uint64_t a7, int *out_errno);
 
 // Shared mount-array sanitizer (defined in hooks/Universal/libc.x): removes
 // hidden mounts, compacts survivors in place, returns the filtered count. The
@@ -731,6 +737,41 @@ extern int (*original___getattrlist)(const char *path,
 extern int replaced___getattrlist(const char *path, struct attrlist *attrList,
                                   void *attrBuf, size_t attrBufSize,
                                   unsigned long options);
+extern int (*original___chmod)(const char *path, mode_t mode);
+extern int replaced___chmod(const char *path, mode_t mode);
+extern int (*original___chmod_extended)(const char *path, uid_t uid,
+                                        gid_t gid, int mode, void *xsecurity);
+extern int replaced___chmod_extended(const char *path, uid_t uid, gid_t gid,
+                                     int mode, void *xsecurity);
+extern int (*original___mkdir_extended)(const char *path, uid_t uid,
+                                        gid_t gid, int mode, void *xsecurity);
+extern int replaced___mkdir_extended(const char *path, uid_t uid, gid_t gid,
+                                     int mode, void *xsecurity);
+extern int (*original___setattrlist)(const char *path,
+                                     struct attrlist *attrList, void *attrBuf,
+                                     size_t attrBufSize,
+                                     unsigned long options);
+extern int replaced___setattrlist(const char *path, struct attrlist *attrList,
+                                  void *attrBuf, size_t attrBufSize,
+                                  unsigned long options);
+extern int (*original___pthread_chdir)(const char *path);
+extern int replaced___pthread_chdir(const char *path);
+extern int (*original___rename)(const char *from, const char *to);
+extern int replaced___rename(const char *from, const char *to);
+extern int (*original___renameat)(int fromfd, const char *from, int tofd,
+                                  const char *to);
+extern int replaced___renameat(int fromfd, const char *from, int tofd,
+                               const char *to);
+extern int (*original___renameatx_np)(int fromfd, const char *from, int tofd,
+                                      const char *to, unsigned int flags);
+extern int replaced___renameatx_np(int fromfd, const char *from, int tofd,
+                                   const char *to, unsigned int flags);
+extern int (*original___rmdir)(const char *path);
+extern int replaced___rmdir(const char *path);
+extern int (*original___unlink)(const char *path);
+extern int replaced___unlink(const char *path);
+extern int (*original___unlinkat)(int fd, const char *path, int flag);
+extern int replaced___unlinkat(int fd, const char *path, int flag);
 extern int (*original_stat64)(const char *pathname, shdw_stat64_t *buf);
 extern int replaced_stat64(const char *pathname, shdw_stat64_t *buf);
 extern int (*original_lstat64)(const char *pathname, shdw_stat64_t *buf);
