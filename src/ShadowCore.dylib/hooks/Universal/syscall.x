@@ -30,6 +30,9 @@ static BOOL shdw_csops_apply_after_success(unsigned int ops, void* useraddr, siz
 // every syscall of that shape (the open-family bodies read the mode arg
 // only when O_CREAT is set).
 static long (*original_syscall)(int number, ...);
+static int (*original___sysctl)(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
+static int (*original_sysctlbyname)(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
+static int (*original___sysctlbyname)(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
 
 #if defined(__arm64__)
 static int (*original_mprotect)(void *, size_t, int);
@@ -1672,6 +1675,10 @@ static __attribute__((naked, used)) long replaced___syscall(int number, ...) {
     );
 }
 
+static int replaced_sysctlbyname(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
+static int replaced___sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
+static int replaced___sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
+
 void *shdw_sym_policy_lookup_syscall(const char *name) {
     if(!name) {
         return NULL;
@@ -1679,6 +1686,15 @@ void *shdw_sym_policy_lookup_syscall(const char *name) {
 
     if(strcmp(name, "syscall") == 0) {
         return original_syscall ? (void *)replaced_syscall : NULL;
+    }
+    if(strcmp(name, "sysctlbyname") == 0) {
+        return original_sysctlbyname ? (void *)replaced_sysctlbyname : NULL;
+    }
+    if(strcmp(name, "__sysctlbyname") == 0) {
+        return original___sysctlbyname ? (void *)replaced___sysctlbyname : NULL;
+    }
+    if(strcmp(name, "__sysctl") == 0) {
+        return original___sysctl ? (void *)replaced___sysctl : NULL;
     }
     if(strcmp(name, "__syscall") == 0) {
         if(original___syscall) {
@@ -1881,22 +1897,69 @@ static int replaced_csops_audittoken(pid_t pid, unsigned int ops, void* useraddr
     return ret;
 }
 
-// --- sysctlbyname/__sysctlbyname: kern.proc.* routed through the same
-// filtering as the sysctl hooks, via the shared policy
+// --- sysctlbyname/__sysctlbyname/__sysctl: kern.proc.* routed through the
+// same filtering as the sysctl hooks, via the shared policy
 // (policy/ProcessPolicy.m): "kern.proc.all" answers the filtered process
 // list (same two-phase enumeration), and a KERN_PROC_PID query for self has
-// its tracing flags cleared after a successful original call. ---
+// its tracing flags cleared after a successful original call.
+//
+// The public sysctlbyname export is NUL-terminated (5 args); the private
+// __sysctlbyname export carries an explicit name length (6 args:
+// name, namelen, oldp, oldlenp, newp, newlen). One length-bounded policy
+// body serves both; each lane keeps its own continuation ABI. ---
 
-static int shdw_sysctlbyname_policy(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen, int (*original)(const char*, void*, size_t*, void*, size_t)) {
+typedef int (*shdw_sysctlbyname_orig_fn)(const char* name, size_t namelen,
+                                         void* oldp, size_t* oldlenp,
+                                         void* newp, size_t newlen);
+
+static BOOL shdw_sysctlbyname_name_is(const char* name, size_t namelen, const char* literal) {
+    if(!name || !literal) {
+        return NO;
+    }
+    size_t len = strlen(literal);
+    return namelen == len && memcmp(name, literal, len) == 0;
+}
+
+static BOOL shdw_sysctlbyname_pid_after(const char* name, size_t namelen,
+                                        const char* prefix, pid_t* outPid) {
+    size_t plen = prefix ? strlen(prefix) : 0;
+    if(!name || !prefix || namelen < plen || memcmp(name, prefix, plen) != 0) {
+        return NO;
+    }
+    size_t digits = namelen - plen;
+    char buf[16];
+    if(digits >= sizeof(buf)) {
+        digits = sizeof(buf) - 1;
+    }
+    memcpy(buf, name + plen, digits);
+    buf[digits] = '\0';
+    if(outPid) {
+        *outPid = (pid_t) atoi(buf);
+    }
+    return YES;
+}
+
+static int shdw_sysctlbyname_policy(const char* name, size_t namelen,
+                                    void* oldp, size_t* oldlenp, void* newp,
+                                    size_t newlen, shdw_sysctlbyname_orig_fn original) {
+    // Compare only the caller-supplied name span; the private export's
+    // buffer is not required to be NUL-terminated.
+    size_t compareLen = 0;
+    if(name) {
+        while(compareLen < namelen && name[compareLen]) {
+            compareLen++;
+        }
+    }
+
     if(isCallerExternal() && name) {
         // kern.bootargs: answered directly (empty string, stock semantics)
         // — see shdw_bootargs_filtered. Setting boot args (newp) passes
         // through.
-        if(strcmp(name, "kern.bootargs") == 0 && newp == NULL) {
+        if(shdw_sysctlbyname_name_is(name, compareLen, "kern.bootargs") && newp == NULL) {
             return shdw_bootargs_filtered(oldp, oldlenp);
         }
 
-        if(strcmp(name, "kern.proc.all") == 0 && newp == NULL && oldlenp != NULL) {
+        if(shdw_sysctlbyname_name_is(name, compareLen, "kern.proc.all") && newp == NULL && oldlenp != NULL) {
             // The shared list filter takes a MIB; "kern.proc.all" is the
             // KERN_PROC_ALL selector. The original calls below re-enter the
             // (possibly __syscall-delegating) dispatch, hence reentrant=YES.
@@ -1905,10 +1968,9 @@ static int shdw_sysctlbyname_policy(const char* name, void* oldp, size_t* oldlen
         }
 
         static const char procPidPrefix[] = "kern.proc.pid.";
+        pid_t pid = 0;
 
-        if(strncmp(name, procPidPrefix, sizeof(procPidPrefix) - 1) == 0) {
-            pid_t pid = (pid_t) atoi(name + sizeof(procPidPrefix) - 1);
-
+        if(shdw_sysctlbyname_pid_after(name, compareLen, procPidPrefix, &pid)) {
             if(pid != getpid()) {
                 // Same dead shape as the MIB path: stock never errors here.
                 if(shdw_pid_restricted_uncached(pid)) {
@@ -1920,10 +1982,10 @@ static int shdw_sysctlbyname_policy(const char* name, void* oldp, size_t* oldlen
                     return 0;
                 }
 
-                return original(name, oldp, oldlenp, newp, newlen);
+                return original(name, namelen, oldp, oldlenp, newp, newlen);
             }
 
-            int ret = original(name, oldp, oldlenp, newp, newlen);
+            int ret = original(name, namelen, oldp, oldlenp, newp, newlen);
 
             // Remove trace flags from our own process record — only on
             // valid success and only when the buffer carries the record.
@@ -1936,27 +1998,19 @@ static int shdw_sysctlbyname_policy(const char* name, void* oldp, size_t* oldlen
 
         static const char procargs2Prefix[] = "kern.procargs2.";
         static const char procargsPrefix[] = "kern.procargs.";
-        const char* procargsPid = NULL;
 
-        if(strncmp(name, procargs2Prefix, sizeof(procargs2Prefix) - 1) == 0) {
-            procargsPid = name + sizeof(procargs2Prefix) - 1;
-        } else if(strncmp(name, procargsPrefix, sizeof(procargsPrefix) - 1) == 0) {
-            procargsPid = name + sizeof(procargsPrefix) - 1;
-        }
-
-        if(procargsPid) {
-            pid_t pid = (pid_t) atoi(procargsPid);
-
+        if(shdw_sysctlbyname_pid_after(name, compareLen, procargs2Prefix, &pid) ||
+           shdw_sysctlbyname_pid_after(name, compareLen, procargsPrefix, &pid)) {
             if(pid != getpid()) {
                 if(shdw_pid_restricted_uncached(pid)) {
                     errno = ENOENT;
                     return -1;
                 }
 
-                return original(name, oldp, oldlenp, newp, newlen);
+                return original(name, namelen, oldp, oldlenp, newp, newlen);
             }
 
-            int ret = original(name, oldp, oldlenp, newp, newlen);
+            int ret = original(name, namelen, oldp, oldlenp, newp, newlen);
 
             // Own payload: rebuild to agree with the filtered argv/env views.
             if(ret == 0 && oldp && oldlenp && *oldlenp > (size_t) sizeof(int)) {
@@ -1967,17 +2021,34 @@ static int shdw_sysctlbyname_policy(const char* name, void* oldp, size_t* oldlen
         }
     }
 
-    return original(name, oldp, oldlenp, newp, newlen);
+    return original(name, namelen, oldp, oldlenp, newp, newlen);
 }
 
-static int (*original_sysctlbyname)(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
+static int shdw_sysctlbyname_public_original(const char* name, size_t namelen,
+                                             void* oldp, size_t* oldlenp,
+                                             void* newp, size_t newlen) {
+    (void) namelen;
+    return original_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+}
+
 static int replaced_sysctlbyname(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
-    return shdw_sysctlbyname_policy(name, oldp, oldlenp, newp, newlen, original_sysctlbyname);
+    size_t namelen = 0;
+    if(name) {
+        while(name[namelen]) {
+            namelen++;
+        }
+    }
+    return shdw_sysctlbyname_policy(name, namelen, oldp, oldlenp, newp, newlen,
+                                    shdw_sysctlbyname_public_original);
 }
 
-static int (*original___sysctlbyname)(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
-static int replaced___sysctlbyname(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
-    return shdw_sysctlbyname_policy(name, oldp, oldlenp, newp, newlen, original___sysctlbyname);
+static int replaced___sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
+    return shdw_sysctlbyname_policy(name, namelen, oldp, oldlenp, newp, newlen,
+                                    original___sysctlbyname);
+}
+
+static int replaced___sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
+    return shdw_sysctl_mib_policy(original___sysctl, name, namelen, oldp, oldlenp, newp, newlen);
 }
 
 // --- _NSGetEnviron: returns the ADDRESS of the caller's environ variable.
@@ -2271,6 +2342,86 @@ static int replaced___mprotect(void *address, size_t size, int prot) {
 #endif
 
 // syscall/__syscall/csops are hooked on a REBIND-ONLY lane, not `hooks`.
+static BOOL shdw_sysctl_exports_installed = NO;
+
+// Public sysctlbyname plus the private six-argument __sysctlbyname/__sysctl
+// exports: fixed-ABI raw syscall surfaces that bypass the inline sysctl hook
+// on every non-rebindable call lane. Resolve the stock export first and wire
+// each replacement's continuation before rebinding: the rebind plan is
+// original-agnostic (HK_ORIGINAL_NONE) so mixed lazy/GOT sites still bind,
+// and the dlsym policy can answer even when no loaded image imports the
+// symbol yet. Classic LC_DYLD_INFO bind slots get the same pass.
+void shdw_universal_sysctl_exports_install(SHDWHookSession* hooks) {
+    if(shdw_sysctl_exports_installed) {
+        return;
+    }
+    shdw_sysctl_exports_installed = YES;
+
+    void* sym = shdw_resolve_libsystem("_sysctlbyname");
+    if(sym && !original_sysctlbyname) {
+        original_sysctlbyname = (int (*)(const char*, void*, size_t*, void*, size_t)) sym;
+    }
+    if(original_sysctlbyname) {
+        [hooks hookRebindSymbol:@"sysctlbyname"
+                withReplacement:(void *)replaced_sysctlbyname
+                       outOldPtr:NULL];
+        SHDWRebindClassicBindSlots("sysctlbyname",
+                                   (void *)replaced_sysctlbyname,
+                                   (void *)original_sysctlbyname);
+    }
+
+    sym = shdw_resolve_libsystem("___sysctlbyname");
+    if(sym && !original___sysctlbyname) {
+        original___sysctlbyname = (int (*)(const char*, size_t, void*, size_t*, void*, size_t)) sym;
+    }
+    if(original___sysctlbyname) {
+        [hooks hookRebindSymbol:@"__sysctlbyname"
+                withReplacement:(void *)replaced___sysctlbyname
+                       outOldPtr:NULL];
+        SHDWRebindClassicBindSlots("__sysctlbyname",
+                                   (void *)replaced___sysctlbyname,
+                                   (void *)original___sysctlbyname);
+    }
+
+    sym = shdw_resolve_libsystem("___sysctl");
+    if(sym && !original___sysctl) {
+        original___sysctl = (int (*)(int*, u_int, void*, size_t*, void*, size_t)) sym;
+    }
+    if(original___sysctl) {
+        [hooks hookRebindSymbol:@"__sysctl"
+                withReplacement:(void *)replaced___sysctl
+                       outOldPtr:NULL];
+        SHDWRebindClassicBindSlots("__sysctl",
+                                   (void *)replaced___sysctl,
+                                   (void *)original___sysctl);
+    }
+}
+
+void shdw_universal_syscall_exports_rebind_image(SHDWHookSession* hooks,
+                                                 const void* imageHeader) {
+    if(!hooks || !imageHeader) {
+        return;
+    }
+    if(original_sysctlbyname) {
+        [hooks hookRebindSymbol:@"sysctlbyname"
+                withReplacement:(void *)replaced_sysctlbyname
+                       outOldPtr:NULL
+                 inCallerImage:imageHeader];
+    }
+    if(original___sysctlbyname) {
+        [hooks hookRebindSymbol:@"__sysctlbyname"
+                withReplacement:(void *)replaced___sysctlbyname
+                       outOldPtr:NULL
+                 inCallerImage:imageHeader];
+    }
+    if(original___sysctl) {
+        [hooks hookRebindSymbol:@"__sysctl"
+                withReplacement:(void *)replaced___sysctl
+                       outOldPtr:NULL
+                 inCallerImage:imageHeader];
+    }
+}
+
 void shdw_universal_syscall(SHDWHookSession* hooks) {
     void* sym_syscall = shdw_resolve_libsystem("_syscall");
     if(sym_syscall) {
@@ -2296,18 +2447,11 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         }
     }
 
+    // Sibling sysctl exports are rebind-lane only (prologue-clean surface).
+    shdw_universal_sysctl_exports_install(hooks);
+
     // Misc sibling surfaces: runtime-resolved, skipped cleanly when absent.
-    void* sym_misc = shdw_resolve_libsystem("_sysctlbyname");
-    if(sym_misc) {
-        [hooks hookRebindSymbol:@"_sysctlbyname" withReplacement:replaced_sysctlbyname outOldPtr:(void **) &original_sysctlbyname];
-    }
-
-    sym_misc = shdw_resolve_libsystem("___sysctlbyname");
-    if(sym_misc) {
-        [hooks hookRebindSymbol:@"___sysctlbyname" withReplacement:replaced___sysctlbyname outOldPtr:(void **) &original___sysctlbyname];
-    }
-
-    sym_misc = shdw_resolve_libsystem("_csops_audittoken");
+    void* sym_misc = shdw_resolve_libsystem("_csops_audittoken");
     if(sym_misc) {
         [hooks hookRebindSymbol:@"_csops_audittoken" withReplacement:replaced_csops_audittoken outOldPtr:(void **) &original_csops_audittoken];
     }

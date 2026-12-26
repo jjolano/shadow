@@ -21,6 +21,7 @@
 #import <fts.h>
 #import <ftw.h>
 #import <pthread.h>
+#import <utime.h>
 
 static int (*original_access)(const char* pathname, int mode);
 // Objects hidden identically from every external API surface
@@ -1838,6 +1839,37 @@ static FILE* replaced_fopen(const char* pathname, const char* mode) {
     return NULL;
 }
 
+// fopen's 64-bit SDK spelling maps to fopen$DARWIN_EXTSN. Same policy body
+// as the legacy export with its own continuation cell; the install loop
+// rebinds imports (like fopen) because the shared-cache entrypoint is not
+// relocatable on iOS 15.
+static FILE* (*original_fopen_extsn)(const char* pathname, const char* mode);
+static FILE* replaced_fopen_extsn(const char* pathname, const char* mode) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(pathname, "fopen", ext);
+
+    if(ext && shdw_path_is_main_bundle_exempt(pathname)) {
+        return original_fopen_extsn(pathname, mode);
+    }
+    if(ext && shdw_path_is_external_hidden_lexical(pathname)) {
+        errno = ENOENT;
+        return NULL;
+    }
+    if(!ext || ![_shadow isCPathRestricted:pathname]) {
+        FILE* fp = original_fopen_extsn(pathname, mode);
+        // Verify-after-use (alias TOCTOU): the handed-out FILE decides.
+        if(fp && ext && shdw_fd_names_hidden(fileno(fp))) {
+            fclose(fp);
+            errno = ENOENT;
+            return NULL;
+        }
+        return fp;
+    }
+
+    errno = ENOENT;
+    return NULL;
+}
+
 static FILE* (*original_freopen)(const char* pathname, const char* mode, FILE* stream);
 static FILE* replaced_freopen(const char* pathname, const char* mode, FILE* stream) {
     BOOL ext = isCallerExternal();
@@ -2941,6 +2973,32 @@ static int replaced_chmodx_np(const char* pathname, filesec_t fsec) {
     return original_chmodx_np(pathname, fsec);
 }
 
+static int (*original_mkdirx_np)(const char* pathname, filesec_t fsec);
+static int replaced_mkdirx_np(const char* pathname, filesec_t fsec) {
+    BOOL ext = isCallerExternal();
+    if(!ext || shdw_path_is_main_bundle_exempt(pathname)) {
+        return original_mkdirx_np(pathname, fsec);
+    }
+    if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
+        errno = ENOENT;
+        return -1;
+    }
+    return original_mkdirx_np(pathname, fsec);
+}
+
+static int (*original_mkfifox_np)(const char* pathname, filesec_t fsec);
+static int replaced_mkfifox_np(const char* pathname, filesec_t fsec) {
+    BOOL ext = isCallerExternal();
+    if(!ext || shdw_path_is_main_bundle_exempt(pathname)) {
+        return original_mkfifox_np(pathname, fsec);
+    }
+    if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
+        errno = ENOENT;
+        return -1;
+    }
+    return original_mkfifox_np(pathname, fsec);
+}
+
 static int (*original_chmod)(const char* pathname, mode_t mode);
 static int replaced_chmod(const char* pathname, mode_t mode) {
     if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
@@ -3354,6 +3412,16 @@ static int replaced_utimes(const char* pathname, const struct timeval times[2]) 
     return -1;
 }
 
+static int (*original_utime)(const char* pathname, const struct utimbuf* times);
+static int replaced_utime(const char* pathname, const struct utimbuf* times) {
+    if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
+        return original_utime(pathname, times);
+    }
+
+    errno = ENOENT;
+    return -1;
+}
+
 static int (*original_futimes)(int fd, const struct timeval times[2]);
 static int replaced_futimes(int fd, const struct timeval times[2]) {
     if(!isCallerExternal()) {
@@ -3444,6 +3512,8 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "accessx_np",             (void*)&replaced_accessx_np,               (void**)&original_accessx_np,               LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "__access_extended",      (void*)&replaced_access_extended,          (void**)&original_access_extended,          LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "chmodx_np",              (void*)&replaced_chmodx_np,                (void**)&original_chmodx_np,                LIBC,   0, SHDW_HOOK_FALLBACK_REBIND},
+    { "mkdirx_np",              (void*)&replaced_mkdirx_np,                (void**)&original_mkdirx_np,                LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
+    { "mkfifox_np",             (void*)&replaced_mkfifox_np,               (void**)&original_mkfifox_np,               LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "chdir",                  (void*)&replaced_chdir,                    (void**)&original_chdir,                    LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "chroot",                 (void*)&replaced_chroot,                   (void**)&original_chroot,                   LIBC,   LIBC },
     { "exchangedata",             (void*)&replaced_exchangedata,             (void**)&original_exchangedata,             LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
@@ -3459,6 +3529,7 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "readdir",                (void*)&replaced_readdir,                  (void**)&original_readdir,                  LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "__getdirentries64",      (void*)&replaced_getdirentries64,           (void**)&original_getdirentries64,           LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "fopen",                  (void*)&replaced_fopen,                    (void**)&original_fopen,                    METADATA, METADATA },
+    { "fopen$DARWIN_EXTSN",     (void*)&replaced_fopen_extsn,              (void**)&original_fopen_extsn,              METADATA, METADATA },
     { "freopen",                (void*)&replaced_freopen,                  (void**)&original_freopen,                  LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "realpath",               (void*)&replaced_realpath,                 (void**)&original_realpath,                 LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     // 64-bit callers bind the __DARWIN_EXTSN alias: the SDK maps realpath()
@@ -3502,6 +3573,7 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "pathconf",               (void*)&replaced_pathconf,                 (void**)&original_pathconf,                 LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "fpathconf",              (void*)&replaced_fpathconf,                (void**)&original_fpathconf,                LIBC,   LIBC },
     { "utimes",                 (void*)&replaced_utimes,                   (void**)&original_utimes,                   LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
+    { "utime",                  (void*)&replaced_utime,                    (void**)&original_utime,                    LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "futimes",                (void*)&replaced_futimes,                  (void**)&original_futimes,                  LIBC,   LIBC },
     { "fchdir",                 (void*)&replaced_fchdir,                   (void**)&original_fchdir,                   LIBC,   LIBC },
     // Phase 1 mutators: plain-path deny ENOENT (rmdir contract), fd deny
@@ -3839,6 +3911,13 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
             if(d->original && *d->original == NULL) {
                 *d->original = target;
             }
+            shdw_libc_rebind_classic_slots(d);
+        // Same rebind-only shared-cache lane for the 64-bit SDK alias.
+        } else if(strcmp(d->symbol, "fopen$DARWIN_EXTSN") == 0) {
+            if(d->original && *d->original == NULL) {
+                *d->original = target;
+            }
+            [hooks hookRebindSymbol:@"fopen$DARWIN_EXTSN" withReplacement:d->replacement outOldPtr:NULL];
             shdw_libc_rebind_classic_slots(d);
         // The narrow metadata feature (the adapter's path-query subset):
         // try the entrypoint hook first so a saved pointer to the exported

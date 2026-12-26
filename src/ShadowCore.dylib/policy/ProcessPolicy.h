@@ -52,6 +52,14 @@ typedef int (*shdw_sysctl_proc_fn)(int *name, u_int namelen, void *oldp,
 // install by the libc hook layer so policy has no hook-symbol dependency.
 void shdw_process_policy_set_sysctl(shdw_sysctl_proc_fn sysctl);
 
+// Body shared by the public sysctl export and the private six-argument
+// __sysctl export: bootargs answer, per-pid restricted dead shape, filtered
+// KERN_PROC list enumeration, self trace/ppid sanitization and self
+// KERN_PROCARGS2 rebuild. `orig` is the caller's own continuation.
+int shdw_sysctl_mib_policy(shdw_sysctl_proc_fn orig, int *name, u_int namelen,
+                           void *oldp, size_t *oldlenp, void *newp,
+                           size_t newlen);
+
 // Filtered KERN_PROC list enumeration (ALL/PGRP/TTY/UID/RUID): two-phase
 // size/full query with one churn retry, restricted processes removed, self
 // trace flags cleared. The supplied MIB (selector value and argument) is

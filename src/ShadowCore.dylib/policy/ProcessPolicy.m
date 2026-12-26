@@ -5,6 +5,7 @@
 // parameter so the per-surface semantics are unchanged).
 
 #import "ProcessPolicy.h"
+#import "EnvironmentPolicy.h"
 
 #import "../HookRuntime.h"
 
@@ -22,6 +23,73 @@ static shdw_sysctl_proc_fn shdw_policy_original_sysctl;
 
 void shdw_process_policy_set_sysctl(shdw_sysctl_proc_fn sysctl) {
   shdw_policy_original_sysctl = sysctl;
+}
+
+int shdw_sysctl_mib_policy(shdw_sysctl_proc_fn orig, int *name, u_int namelen,
+                           void *oldp, size_t *oldlenp, void *newp,
+                           size_t newlen) {
+  if (name == NULL || namelen == 0) {
+    return orig(name, namelen, oldp, oldlenp, newp, newlen);
+  }
+
+  shdw_proc_mib_kind_t kind = shdw_proc_mib_kind(name, namelen);
+
+  // kern.bootargs: answered directly (empty string, stock semantics) —
+  // see shdw_bootargs_filtered. Setting boot args (newp) passes through.
+  if (kind == SHADW_PROC_MIB_BOOTARGS && newp == NULL) {
+    return shdw_bootargs_filtered(oldp, oldlenp);
+  }
+
+  // Per-pid query of a filtered daemon answers the stock dead shape
+  // (rc=0, *oldlenp=0): stock never errors here.
+  if (kind == SHADW_PROC_MIB_PID_OTHER) {
+    if (shdw_pid_is_restricted(name[3])) {
+      if (!oldlenp) {
+        errno = EFAULT;
+        return -1;
+      }
+      *oldlenp = 0;
+      return 0;
+    }
+  } else if (kind == SHADW_PROC_MIB_ARGS2_OTHER ||
+             kind == SHADW_PROC_MIB_ARGS_OTHER) {
+    if (shdw_pid_is_restricted(name[2])) {
+      errno = (kind == SHADW_PROC_MIB_ARGS2_OTHER) ? EINVAL : ENOENT;
+      return -1;
+    }
+  }
+
+  int ret;
+
+  if (kind == SHADW_PROC_MIB_LIST && newp == NULL && oldlenp != NULL) {
+    // Filtered KERN_PROC list enumeration: restricted processes removed,
+    // self trace flags cleared, stock size semantics preserved, and the
+    // caller's selector arguments honoured (the filter snapshots and uses
+    // the supplied MIB for every original call). The libc/export original
+    // calls cannot re-enter the raw-syscall dispatch, so no in-progress
+    // guard (reentrant = NO).
+    ret = shdw_proc_list_filtered(orig, name, namelen, oldp, oldlenp, NO);
+  } else {
+    ret = orig(name, namelen, oldp, oldlenp, newp, newlen);
+  }
+
+  // Remove trace flags from our own process record — only on valid success
+  // and only when the caller's buffer actually carries the record.
+  if (ret == 0 && kind == SHADW_PROC_MIB_PID_SELF && oldp && oldlenp &&
+      *oldlenp >= sizeof(struct kinfo_proc)) {
+    shdw_proc_sanitize_self_record((struct kinfo_proc *)oldp);
+  }
+
+  // Own KERN_PROCARGS(2): the kernel payload is the raw launch argv/envp;
+  // rebuild it to agree with the filtered NSProcessInfo/getenv views.
+  if (ret == 0 &&
+      (kind == SHADW_PROC_MIB_ARGS2_SELF ||
+       kind == SHADW_PROC_MIB_ARGS_SELF) &&
+      oldp && oldlenp && *oldlenp > (size_t)sizeof(int)) {
+    shdw_procargs2_filter(oldp, oldlenp);
+  }
+
+  return ret;
 }
 
 // libproc.h isn't shipped in the theos SDK; declare the symbols we need

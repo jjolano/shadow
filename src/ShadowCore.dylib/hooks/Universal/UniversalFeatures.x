@@ -6,6 +6,7 @@ void SHDWRequestUniversalFeatures(SHDWUniversalFeatures features,
     if(features & SHDWUniversalFeatureImageRebinding) {
         shdw_universal_rebind_image(hooks, imageHeader);
         shdw_universal_antidebugging_rebind_image(hooks, imageHeader);
+        shdw_universal_syscall_exports_rebind_image(hooks, imageHeader);
         shdw_universal_objc_rebind_image(hooks, imageHeader);
         shdw_universal_objc_methodimpl_rebind_image(hooks, imageHeader);
     }

@@ -53,6 +53,11 @@ void shdw_universal_rebind_image(SHDWHookSession *hooks,
                                  const void *imageHeader);
 void shdw_universal_antidebugging_rebind_image(SHDWHookSession *hooks,
                                                const void *imageHeader);
+// Rebind-lane sysctl exports (public sysctlbyname + private __sysctlbyname /
+// __sysctl); installed idempotently by the syscall and antidebugging groups.
+void shdw_universal_sysctl_exports_install(SHDWHookSession *hooks);
+void shdw_universal_syscall_exports_rebind_image(SHDWHookSession *hooks,
+                                                 const void *imageHeader);
 // Image-scoped ObjC-introspection rebinds for late-loaded detector frameworks.
 void shdw_universal_objc_rebind_image(SHDWHookSession *hooks,
                                       const void *imageHeader);
