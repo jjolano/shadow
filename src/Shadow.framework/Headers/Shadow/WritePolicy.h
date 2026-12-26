@@ -34,10 +34,10 @@ SHDWDetectorWritePathDenied(NSString *path, BOOL enabled, BOOL hasAppSandbox,
     return NO;
   }
 
-  // Detector runners write their evidence under Documents; that subtree is
-  // test support, not app behavior.
+  // Verification bundles write their evidence and fixtures under Documents;
+  // that subtree is test support, not app behavior.
   NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
-  if (SHDWIsDetectorTestBundleID(bundleID) &&
+  if (SHDWIsVerificationBundleID(bundleID) &&
       SHDWPathIsWithin(path, @"/var/mobile/Documents/ShadowDetectorTests")) {
     return NO;
   }
