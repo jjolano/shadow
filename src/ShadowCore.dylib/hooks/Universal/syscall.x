@@ -749,6 +749,35 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
             case SHADW_RAW_CAT_AT: {
                 int dirfd = (int) va_arg(inspect, intptr_t);
                 const char* pathname = va_arg(inspect, const char *);
+                BOOL creates = NO;
+#ifdef SYS_mkfifoat
+                creates |= number == SYS_mkfifoat;
+#endif
+#ifdef SYS_mknodat
+                creates |= number == SYS_mknodat;
+#endif
+                BOOL opens = number == SYS_openat || number == SYS_openat_nocancel;
+                int oflags = 0;
+                if(opens) {
+                    oflags = (int)va_arg(inspect, intptr_t);
+                    creates = (oflags & O_CREAT) != 0;
+                }
+                int length = creates ? shdw_at_create_path_length(dirfd, pathname) : 0;
+                if(length < 0 && opens) {
+                    mode_t mode = (mode_t)va_arg(inspect, intptr_t);
+                    va_end(inspect);
+                    return original_syscall(number, pathname[0] == '/' ? AT_FDCWD : dirfd, "", oflags, mode);
+                }
+#ifdef SYS_mknodat
+                if(length < 0 && number == SYS_mknodat) {
+                    mode_t mode = (mode_t)va_arg(inspect, intptr_t);
+                    dev_t dev = (dev_t)va_arg(inspect, intptr_t);
+                    va_end(inspect);
+                    return original_syscall(number, pathname && pathname[0] == '/' ? AT_FDCWD : dirfd, "", mode, dev);
+                }
+#endif
+                if(length < 0) { errno = ENOENT; va_end(inspect); return -1; }
+                if(length > 0) break;
 
                 // Same dirfd-aware path policy as the libc.x *at hooks (shared
                 // policy/PathPolicy.m). mkdirat preserves the kernel's
@@ -776,9 +805,11 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 go_guard = (const void *) va_arg(inspect, intptr_t);
                 (void) va_arg(inspect, intptr_t);  // guardflags
                 int flags = (int) va_arg(inspect, intptr_t);
-                if(pathname && (((flags & O_CREAT) && shdw_detector_c_write_path_denied(pathname)) ||
+                int length = (flags & O_CREAT) ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
+                if(pathname && (length < 0 || (!length &&
+                   (((flags & O_CREAT) && shdw_detector_c_write_path_denied(pathname)) ||
                     shdw_path_is_external_hidden(pathname) ||
-                    [_shadow isCPathRestricted:pathname])) {
+                    [_shadow isCPathRestricted:pathname])))) {
                     shdw_raw_guarded_path_override = "";
                 }
             } break;
@@ -790,6 +821,14 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
             case SHADW_RAW_CAT_PATHOFF: {
                 const char* pathname = va_arg(inspect, const char *);
 
+                int length = number == SYS_mknod ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
+                if(length < 0) {
+                    mode_t mode = (mode_t)va_arg(inspect, intptr_t);
+                    dev_t dev = (dev_t)va_arg(inspect, intptr_t);
+                    va_end(inspect);
+                    return original_syscall(number, "", mode, dev);
+                }
+                if(length > 0) break;
                 if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
                     errno = ENOENT;
                     va_end(inspect);
@@ -805,8 +844,18 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 const char* from = va_arg(inspect, const char *);
                 const char* to = va_arg(inspect, const char *);
 
-                if((from && (shdw_path_is_external_hidden(from) || [_shadow isCPathRestricted:from])) ||
-                   (to && (shdw_path_is_external_hidden(to) || [_shadow isCPathRestricted:to]))) {
+                if(from && (shdw_path_is_external_hidden(from) || [_shadow isCPathRestricted:from])) {
+                    errno = ENOENT;
+                    va_end(inspect);
+                    return -1;
+                }
+                int length = number == SYS_link ? shdw_at_create_path_length(AT_FDCWD, to) : 0;
+                if(length < 0) {
+                    va_end(inspect);
+                    return original_syscall(number, from, "");
+                }
+                if(!length && to &&
+                   (shdw_path_is_external_hidden(to) || [_shadow isCPathRestricted:to])) {
                     errno = ENOENT;
                     va_end(inspect);
                     return -1;
@@ -836,7 +885,18 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 int dstfd = (int) va_arg(inspect, intptr_t);
                 const char* dst = va_arg(inspect, const char *);
 
-                if(shdw_at_path_denied(srcfd, src) || shdw_at_path_denied(dstfd, dst)) {
+                if(shdw_at_path_denied(srcfd, src)) {
+                    va_end(inspect);
+                    return -1;
+                }
+                int length = shdw_at_create_path_length(dstfd, dst);
+                if(length < 0) {
+                    uint32_t flags = (uint32_t)va_arg(inspect, intptr_t);
+                    va_end(inspect);
+                    return original_syscall(number, srcfd, src,
+                        dst && dst[0] == '/' ? AT_FDCWD : dstfd, "", flags);
+                }
+                if(!length && shdw_at_path_denied(dstfd, dst)) {
                     va_end(inspect);
                     return -1;
                 }
@@ -896,7 +956,14 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                     va_end(inspect);
                     return -1;
                 }
-                if(shdw_at_path_denied(dstfd, dst)) {
+                int length = shdw_at_create_path_length(dstfd, dst);
+                if(length < 0) {
+                    uint32_t flags = (uint32_t)va_arg(inspect, intptr_t);
+                    va_end(inspect);
+                    return original_syscall(number, srcfd,
+                        dst && dst[0] == '/' ? AT_FDCWD : dstfd, "", flags);
+                }
+                if(!length && shdw_at_path_denied(dstfd, dst)) {
                     va_end(inspect);
                     return -1;
                 }
@@ -1227,6 +1294,36 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
 
             case SHADW_RAW_CAT_PATH: {
                 const char* pathname = va_arg(inspect, const char *);
+                BOOL creates = number == SYS_mkfifo;
+                int flags = 0;
+                if(number == SYS_open || number == SYS_open_nocancel ||
+                   number == SYS_open_extended || number == SYS_open_dprotected_np) {
+                    flags = (int)va_arg(inspect, intptr_t);
+                    creates = (flags & O_CREAT) != 0;
+                }
+                int length = creates ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
+                if(length < 0 && (number == SYS_open || number == SYS_open_nocancel)) {
+                    mode_t mode = (mode_t)va_arg(inspect, intptr_t);
+                    va_end(inspect);
+                    return original_syscall(number, "", flags, mode);
+                }
+                if(length < 0 && number == SYS_open_dprotected_np) {
+                    int dpclass = (int)va_arg(inspect, intptr_t);
+                    int dpflags = (int)va_arg(inspect, intptr_t);
+                    mode_t mode = (mode_t)va_arg(inspect, intptr_t);
+                    va_end(inspect);
+                    return original_syscall(number, "", flags, dpclass, dpflags, mode);
+                }
+                if(length < 0 && number == SYS_open_extended) {
+                    uid_t uid = (uid_t)va_arg(inspect, intptr_t);
+                    gid_t gid = (gid_t)va_arg(inspect, intptr_t);
+                    int mode = (int)va_arg(inspect, intptr_t);
+                    void *security = va_arg(inspect, void *);
+                    va_end(inspect);
+                    return original_syscall(number, "", flags, uid, gid, mode, security);
+                }
+                if(length < 0) { errno = ENOENT; va_end(inspect); return -1; }
+                if(length > 0) break;
 
                 if(number == SYS_mkdir_extended || number == SYS_mkfifo_extended) {
                     if(shdw_at_path_create_denied(AT_FDCWD, pathname)) {

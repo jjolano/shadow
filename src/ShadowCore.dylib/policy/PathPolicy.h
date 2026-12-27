@@ -46,6 +46,11 @@ shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd, const char *path,
 // when the query must be denied (errno = ENOENT already set).
 BOOL shdw_at_path_denied(int dirfd, const char *pathname);
 
+// Overlong create operands must reach the kernel for its validation order.
+BOOL shdw_create_path_overlong(const char *pathname);
+// -1: hidden non-directory ancestor, 1: forward overlong operand, 0: normal policy.
+int shdw_at_create_path_length(int dirfd, const char *pathname);
+
 // Create destinations also hide a hidden non-directory intermediate parent.
 BOOL shdw_at_path_create_denied(int dirfd, const char *pathname);
 BOOL shdw_at_path_create_denied_nofollow(int dirfd, const char *pathname);

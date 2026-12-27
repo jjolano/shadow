@@ -11,6 +11,7 @@
 #import <limits.h>
 #import <mach/mach.h>
 #import <mach/vm_map.h>
+#import <pthread.h>
 #import <stdatomic.h>
 #import <stdint.h>
 #import <stdlib.h>
@@ -1323,12 +1324,63 @@ int shdw_symlink_target_error(const char *target) {
   return result;
 }
 
+BOOL shdw_create_path_overlong(const char *pathname) {
+  if (!pathname)
+    return NO;
+  size_t units = 0;
+  unsigned remaining = 0, scalar = 0, minimum = 0;
+  BOOL valid = YES;
+  for (size_t i = 0; i < PATH_MAX; i++) {
+    unsigned char c = (unsigned char)pathname[i];
+    if (c == '/' || !c) {
+      if (valid && !remaining && units > NAME_MAX)
+        return YES;
+      if (!c)
+        return NO;
+      units = 0;
+      remaining = 0;
+      valid = YES;
+    } else if (!valid) {
+      continue;
+    } else if (remaining) {
+      if ((c & 0xc0) != 0x80) {
+        valid = NO;
+      } else {
+        scalar = (scalar << 6) | (c & 0x3f);
+        if (--remaining == 0) {
+          if (scalar < minimum || scalar > 0x10ffff ||
+              (scalar >= 0xd800 && scalar <= 0xdfff))
+            valid = NO;
+          else
+            units += scalar > 0xffff ? 2 : 1;
+        }
+      }
+    } else if (c < 0x80) {
+      units++;
+    } else if (c >= 0xc2 && c <= 0xf4) {
+      remaining = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+      minimum = remaining == 1 ? 0x80 : remaining == 2 ? 0x800 : 0x10000;
+      scalar = c & (remaining == 1 ? 0x1f : remaining == 2 ? 0x0f : 0x07);
+    } else {
+      valid = NO;
+    }
+  }
+  return YES;
+}
+
 static BOOL shdw_at_path_create_denied_impl(int dirfd, const char *pathname,
                                             BOOL nofollow) {
-  if (!pathname || !pathname[0] || strnlen(pathname, PATH_MAX) == PATH_MAX)
+  if (!pathname || !pathname[0])
     return NO;
-  if (nofollow ? shdw_at_path_denied_nofollow_positive(dirfd, pathname)
-               : shdw_at_path_denied(dirfd, pathname))
+  BOOL overlong = shdw_create_path_overlong(pathname);
+  // copyinstr validates a PATH_MAX operand before any traversal. For a
+  // shorter operand, a hidden non-directory prefix may stop traversal before
+  // the overlong component, and still needs the absent-path denial.
+  if (overlong && strnlen(pathname, PATH_MAX) == PATH_MAX)
+    return NO;
+  if (!overlong &&
+      (nofollow ? shdw_at_path_denied_nofollow_positive(dirfd, pathname)
+                : shdw_at_path_denied(dirfd, pathname)))
     return YES;
   if (shdw_at_path_bundle_exempt(dirfd, pathname))
     return NO;
@@ -1381,6 +1433,23 @@ BOOL shdw_at_path_create_denied(int dirfd, const char *pathname) {
 
 BOOL shdw_at_path_create_denied_nofollow(int dirfd, const char *pathname) {
   return shdw_at_path_create_denied_impl(dirfd, pathname, YES);
+}
+
+int shdw_at_create_path_length(int dirfd, const char *pathname) {
+  if (!shdw_create_path_overlong(pathname))
+    return 0;
+  if (strnlen(pathname, PATH_MAX) == PATH_MAX)
+    return 1;
+  // The ancestor probe can enter cancellation points (including open) even
+  // for a nocancel caller. Restore the original state without testing a
+  // pending deferred cancellation.
+  int cancel_state;
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+  int result = shdw_at_path_create_denied_impl(dirfd, pathname, NO) ? -1 : 1;
+  int saved_errno = errno;
+  pthread_setcancelstate(cancel_state, NULL);
+  errno = saved_errno;
+  return result;
 }
 
 BOOL shdw_at_path_denied_nofollow_positive(int dirfd, const char *pathname) {

@@ -291,7 +291,9 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
             return 0;
         }
         int flags = saved ? (int)saved[17] : 0;
-        if(((flags & O_CREAT) && shdw_detector_c_write_path_denied(path)) ||
+        int length = (flags & O_CREAT) ? shdw_at_create_path_length(AT_FDCWD, path) : 0;
+        if(length > 0) return 0;
+        if(length < 0 || ((flags & O_CREAT) && shdw_detector_c_write_path_denied(path)) ||
            shdw_path_is_external_hidden(path) ||
            [_shadow isCPathRestricted:path]) {
             if(!saved) {
@@ -361,6 +363,19 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
             shdw_detector_detected("svc");
         }
 
+        BOOL creates = (int)sysno == SYS_mkfifo;
+        if((int)sysno == SYS_open || (int)sysno == SYS_open_nocancel ||
+           (int)sysno == SYS_open_extended || (int)sysno == SYS_open_dprotected_np)
+            creates = ((int)a1 & O_CREAT) != 0;
+        int length = creates ? shdw_at_create_path_length(AT_FDCWD, path) : 0;
+        // Absent operand: the kernel still validates arguments before lookup.
+        if(length < 0 && saved) {
+            saved[18] = (uint64_t)(uintptr_t)"";
+            return 0;
+        }
+        if(length < 0) return ENOENT;
+        if(length > 0) return 0;
+
         // Same predicate PAIR as the libc/syscall(2) path hooks: the ruleset
         // AND the external-hidden set. A raw svc lookup must not expose an
         // object the wrappers report absent.
@@ -409,6 +424,24 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         if(shdw_is_jb_probe(path)) {
             shdw_detector_detected("svc");
         }
+
+        BOOL creates = NO;
+#ifdef SYS_mkfifoat
+        creates |= (int)sysno == SYS_mkfifoat;
+#endif
+#ifdef SYS_mknodat
+        creates |= (int)sysno == SYS_mknodat;
+#endif
+        if((int)sysno == SYS_openat || (int)sysno == SYS_openat_nocancel)
+            creates = ((int)a2 & O_CREAT) != 0;
+        int length = creates ? shdw_at_create_path_length((int)a0, path) : 0;
+        if(length < 0 && saved) {
+            if(path[0] == '/') saved[18] = (uint64_t)(int64_t)AT_FDCWD;
+            saved[19] = (uint64_t)(uintptr_t)"";
+            return 0;
+        }
+        if(length < 0) return ENOENT;
+        if(length > 0) return 0;
 
         // Same dirfd-aware policy as the syscall(2) dispatch (sets errno on
         // denial; the trampoline ignores errno and synthesizes the raw

@@ -393,7 +393,9 @@ static int replaced_chroot(const char* pathname) {
 static int (*original_creat)(const char* pathname, mode_t mode);
 static int replaced_creat(const char* pathname, mode_t mode) {
     BOOL ext = isCallerExternal();
-    if(!ext || ![_shadow isCPathRestricted:pathname]) {
+    int length = ext ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
+    if(length < 0) { errno = ENOENT; return -1; }
+    if(!ext || length > 0 || ![_shadow isCPathRestricted:pathname]) {
         int fd = original_creat(pathname, mode);
         // Verify-after-use (alias TOCTOU): the handed-out fd decides.
         return ext ? shdw_fd_admit(fd) : fd;
@@ -1833,6 +1835,10 @@ static FILE* (*original_fopen)(const char* pathname, const char* mode);
 static FILE* replaced_fopen(const char* pathname, const char* mode) {
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(pathname, "fopen", ext);
+    int length = ext && mode && (mode[0] == 'w' || mode[0] == 'a')
+        ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
+    // Absent operand: libc still validates the mode before the lookup.
+    if(length) return original_fopen(length < 0 ? "" : pathname, mode);
 
     if(ext && shdw_path_is_main_bundle_exempt(pathname)) {
         return original_fopen(pathname, mode);
@@ -1864,6 +1870,9 @@ static FILE* (*original_fopen_extsn)(const char* pathname, const char* mode);
 static FILE* replaced_fopen_extsn(const char* pathname, const char* mode) {
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(pathname, "fopen", ext);
+    int length = ext && mode && (mode[0] == 'w' || mode[0] == 'a')
+        ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
+    if(length) return original_fopen_extsn(length < 0 ? "" : pathname, mode);
 
     if(ext && shdw_path_is_main_bundle_exempt(pathname)) {
         return original_fopen_extsn(pathname, mode);
@@ -1890,6 +1899,10 @@ static FILE* replaced_fopen_extsn(const char* pathname, const char* mode) {
 static FILE* (*original_freopen)(const char* pathname, const char* mode, FILE* stream);
 static FILE* replaced_freopen(const char* pathname, const char* mode, FILE* stream) {
     BOOL ext = isCallerExternal();
+    int length = ext && mode && (mode[0] == 'w' || mode[0] == 'a')
+        ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
+    if(length < 0) return original_freopen("", mode, stream);
+    if(length > 0) return original_freopen(pathname, mode, stream);
     if(ext && shdw_path_is_main_bundle_exempt(pathname)) {
         return original_freopen(pathname, mode, stream);
     }
@@ -2606,8 +2619,7 @@ static int shdw_symlink_policy_errno(int dirfd, const char* path) {
 
 static int (*original_symlink)(const char* path1, const char* path2);
 static int replaced_symlink(const char* path1, const char* path2) {
-    if(!isCallerExternal() || shdw_symlink_target_error(path1) ||
-       (path2 && strnlen(path2, PATH_MAX) == PATH_MAX)) {
+    if(!isCallerExternal() || shdw_symlink_target_error(path1)) {
         return original_symlink(path1, path2);
     }
 
@@ -2615,6 +2627,8 @@ static int replaced_symlink(const char* path1, const char* path2) {
         errno = shdw_at_path_mkdir_denied_errno(AT_FDCWD, path2);
         return -1;
     }
+    if(shdw_create_path_overlong(path2))
+        return original_symlink(path1, path2);
 
     // Check both the link location (path2) and the link TARGET (path1):
     // detection code can create a symlink pointing at a restricted path.
@@ -2662,9 +2676,15 @@ static int replaced_link(const char* path1, const char* path2) {
         return original_link(path1, path2);
     }
 
-    if(shdw_detector_c_write_path_denied(path2) ||
-       shdw_path_is_external_hidden(path1) || shdw_path_is_external_hidden(path2) ||
-       [_shadow isCPathRestricted:path1] || [_shadow isCPathRestricted:path2]) {
+    if(shdw_path_is_external_hidden(path1) || [_shadow isCPathRestricted:path1]) {
+        errno = ENOENT;
+        return -1;
+    }
+    int length = shdw_at_create_path_length(AT_FDCWD, path2);
+    if(length < 0) return original_link(path1, "");
+    if(!length &&
+       (shdw_detector_c_write_path_denied(path2) ||
+        shdw_path_is_external_hidden(path2) || [_shadow isCPathRestricted:path2])) {
         errno = ENOENT;
         return -1;
     }
@@ -2748,13 +2768,16 @@ static int replaced_linkat(int dirfd1, const char* path1, int dirfd2, const char
         return original_linkat(dirfd1, path1, dirfd2, path2, flags);
     }
 
-    if(path2 && path2[0] == '/' && shdw_detector_c_write_path_denied(path2)) {
-        errno = ENOENT;
+    // Classify the source before allowing the kernel to validate the destination.
+    if(shdw_at_path_denied(dirfd1, path1))
         return -1;
-    }
-
-    // Both path arguments are resolved against their own dirfd.
-    if(shdw_at_path_denied(dirfd1, path1) || shdw_at_path_denied(dirfd2, path2)) {
+    int length = shdw_at_create_path_length(dirfd2, path2);
+    if(length < 0)
+        return original_linkat(dirfd1, path1, path2 && path2[0] == '/' ? AT_FDCWD : dirfd2, "", flags);
+    if(!length &&
+       ((path2 && path2[0] == '/' && shdw_detector_c_write_path_denied(path2)) ||
+        shdw_at_path_denied(dirfd2, path2))) {
+        errno = ENOENT;
         return -1;
     }
 
@@ -2763,8 +2786,7 @@ static int replaced_linkat(int dirfd1, const char* path1, int dirfd2, const char
 
 static int (*original_symlinkat)(const char* path1, int dirfd, const char* path2);
 static int replaced_symlinkat(const char* path1, int dirfd, const char* path2) {
-    if(!isCallerExternal() || shdw_symlink_target_error(path1) ||
-       (path2 && strnlen(path2, PATH_MAX) == PATH_MAX)) {
+    if(!isCallerExternal() || shdw_symlink_target_error(path1)) {
         return original_symlinkat(path1, dirfd, path2);
     }
 
@@ -2773,6 +2795,8 @@ static int replaced_symlinkat(const char* path1, int dirfd, const char* path2) {
         errno = shdw_at_path_mkdir_denied_errno(dirfd, path2);
         return -1;
     }
+    if(shdw_create_path_overlong(path2))
+        return original_symlinkat(path1, dirfd, path2);
 
     // Link TARGET (path1): a relative target resolves against the directory
     // containing the link, so classify the joined path, not the raw string.
@@ -2923,7 +2947,9 @@ static int replaced_mkfifoat(int dirfd, const char* path, mode_t mode) {
         return original_mkfifoat(dirfd, path, mode);
     }
 
-    if(shdw_at_path_denied(dirfd, path)) {
+    int length = shdw_at_create_path_length(dirfd, path);
+    if(length < 0 || (!length && shdw_at_path_denied(dirfd, path))) {
+        errno = ENOENT;
         return -1;
     }
 
@@ -2936,7 +2962,10 @@ static int replaced_mknodat(int dirfd, const char* path, mode_t mode, dev_t dev)
         return original_mknodat(dirfd, path, mode, dev);
     }
 
-    if(shdw_at_path_denied(dirfd, path)) {
+    int length = shdw_at_create_path_length(dirfd, path);
+    if(length < 0)
+        return original_mknodat(path && path[0] == '/' ? AT_FDCWD : dirfd, "", mode, dev);
+    if(!length && shdw_at_path_denied(dirfd, path)) {
         return -1;
     }
 
@@ -3122,7 +3151,10 @@ static int replaced_fchown(int fd, uid_t owner, gid_t group) {
 
 static int (*original_mknod)(const char* pathname, mode_t mode, dev_t dev);
 static int replaced_mknod(const char* pathname, mode_t mode, dev_t dev) {
-    if(!isCallerExternal() || ![_shadow isCPathRestricted:pathname]) {
+    BOOL ext = isCallerExternal();
+    int length = ext ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
+    if(length < 0) return original_mknod("", mode, dev);
+    if(!ext || length > 0 || ![_shadow isCPathRestricted:pathname]) {
         return original_mknod(pathname, mode, dev);
     }
 
@@ -3132,7 +3164,10 @@ static int replaced_mknod(const char* pathname, mode_t mode, dev_t dev) {
 
 static int (*original_mkfifo)(const char* pathname, mode_t mode);
 static int replaced_mkfifo(const char* pathname, mode_t mode) {
-    if(!isCallerExternal() || ![_shadow isCPathRestricted:pathname]) {
+    BOOL ext = isCallerExternal();
+    int length = ext ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
+    if(length < 0) { errno = ENOENT; return -1; }
+    if(!ext || length > 0 || ![_shadow isCPathRestricted:pathname]) {
         return original_mkfifo(pathname, mode);
     }
 
@@ -3380,8 +3415,14 @@ static int replaced_clonefile(const char* src, const char* dst, uint32_t flags) 
     // Both halves (following — a clone materialises the source target, so an
     // alias names its target here): closes the EXDEV/ENOENT oracle the kernel
     // reports when a hidden clone reaches it (hidden EXDEV vs absent ENOENT).
-    if((src && (shdw_path_is_external_hidden(src) || [_shadow isCPathRestricted:src])) ||
-       (dst && (shdw_path_is_external_hidden(dst) || [_shadow isCPathRestricted:dst]))) {
+    if(src && (shdw_path_is_external_hidden(src) || [_shadow isCPathRestricted:src])) {
+        errno = ENOENT;
+        return -1;
+    }
+    int length = shdw_at_create_path_length(AT_FDCWD, dst);
+    if(length < 0) return original_clonefile(src, "", flags);
+    if(!length && dst &&
+       (shdw_path_is_external_hidden(dst) || [_shadow isCPathRestricted:dst])) {
         errno = ENOENT;
         return -1;
     }
@@ -3396,7 +3437,12 @@ static int replaced_clonefileat(int src_dirfd, const char* src, int dst_dirfd, c
     }
 
     // Both path arguments are resolved against their own dirfd (linkat pattern).
-    if(shdw_at_path_denied(src_dirfd, src) || shdw_at_path_denied(dst_dirfd, dst)) {
+    if(shdw_at_path_denied(src_dirfd, src))
+        return -1;
+    int length = shdw_at_create_path_length(dst_dirfd, dst);
+    if(length < 0)
+        return original_clonefileat(src_dirfd, src, dst && dst[0] == '/' ? AT_FDCWD : dst_dirfd, "", flags);
+    if(!length && shdw_at_path_denied(dst_dirfd, dst)) {
         return -1;
     }
 
@@ -3414,7 +3460,10 @@ static int replaced_fclonefileat(int srcfd, int dst_dirfd, const char* dst, uint
         return -1;
     }
 
-    if(shdw_at_path_denied(dst_dirfd, dst)) {
+    int length = shdw_at_create_path_length(dst_dirfd, dst);
+    if(length < 0)
+        return original_fclonefileat(srcfd, dst && dst[0] == '/' ? AT_FDCWD : dst_dirfd, "", flags);
+    if(!length && shdw_at_path_denied(dst_dirfd, dst)) {
         return -1;
     }
 

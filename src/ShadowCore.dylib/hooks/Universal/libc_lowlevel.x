@@ -24,6 +24,10 @@ int replaced_open(const char *pathname, int oflag, ...) {
         va_end(args);
     }
 
+    int length = ext && (oflag & O_CREAT) ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
+    // Absent operand: the kernel still validates open flags before lookup.
+    if(length) return original_open(length < 0 ? "" : pathname, oflag, mode);
+
     if(ext && (oflag & O_CREAT) && shdw_detector_c_write_path_denied(pathname)) {
         errno = ENOENT;
         return -1;
@@ -100,14 +104,25 @@ typedef enum {
     SHDW_OPEN_DENY,
 } shdw_open_verdict_t;
 
-static shdw_open_verdict_t shdw_openat_verdict(int dirfd, const char* pathname, int oflag) {
-    if((oflag & O_CREAT) && shdw_detector_c_write_path_denied(pathname)) {
-        return SHDW_OPEN_DENY;
-    }
-    if(shdw_at_path_bundle_exempt(dirfd, pathname)) {
+// A hidden ancestor before an overlong component forwards an absent operand, so
+// the kernel still validates open flags before lookup. An absolute operand
+// ignores dirfd, so its substitute must too.
+static shdw_open_verdict_t shdw_openat_verdict(int* dirfd, const char** pathname, int oflag) {
+    int length = (oflag & O_CREAT) ? shdw_at_create_path_length(*dirfd, *pathname) : 0;
+    if(length) {
+        if(length < 0) {
+            if((*pathname)[0] == '/') *dirfd = AT_FDCWD;
+            *pathname = "";
+        }
         return SHDW_OPEN_FORWARD;
     }
-    return shdw_at_path_denied(dirfd, pathname) ? SHDW_OPEN_DENY : SHDW_OPEN_VERIFY;
+    if((oflag & O_CREAT) && shdw_detector_c_write_path_denied(*pathname)) {
+        return SHDW_OPEN_DENY;
+    }
+    if(shdw_at_path_bundle_exempt(*dirfd, *pathname)) {
+        return SHDW_OPEN_FORWARD;
+    }
+    return shdw_at_path_denied(*dirfd, *pathname) ? SHDW_OPEN_DENY : SHDW_OPEN_VERIFY;
 }
 
 static int shdw_open_finish(shdw_open_verdict_t verdict, int fd) {
@@ -118,7 +133,7 @@ int replaced_openat(int dirfd, const char *pathname, int oflag, ...) {
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(pathname, "openat", ext);
     mode_t mode = SHDW_OPEN_MODE(oflag, oflag);
-    shdw_open_verdict_t verdict = ext ? shdw_openat_verdict(dirfd, pathname, oflag) : SHDW_OPEN_FORWARD;
+    shdw_open_verdict_t verdict = ext ? shdw_openat_verdict(&dirfd, &pathname, oflag) : SHDW_OPEN_FORWARD;
 
     if(verdict == SHDW_OPEN_DENY) {
         errno = ENOENT;
@@ -128,14 +143,19 @@ int replaced_openat(int dirfd, const char *pathname, int oflag, ...) {
     return shdw_open_finish(verdict, SHDW_OPEN_CALL(oflag, mode, original_openat, dirfd, pathname, oflag));
 }
 
-static shdw_open_verdict_t shdw_open_verdict(const char* pathname, int oflag) {
-    if((oflag & O_CREAT) && shdw_detector_c_write_path_denied(pathname)) {
-        return SHDW_OPEN_DENY;
-    }
-    if(shdw_path_is_main_bundle_exempt(pathname)) {
+static shdw_open_verdict_t shdw_open_verdict(const char** pathname, int oflag) {
+    int length = (oflag & O_CREAT) ? shdw_at_create_path_length(AT_FDCWD, *pathname) : 0;
+    if(length) {
+        if(length < 0) *pathname = "";
         return SHDW_OPEN_FORWARD;
     }
-    if(shdw_path_is_external_hidden_lexical(pathname) || [_shadow isCPathRestricted:pathname]) {
+    if((oflag & O_CREAT) && shdw_detector_c_write_path_denied(*pathname)) {
+        return SHDW_OPEN_DENY;
+    }
+    if(shdw_path_is_main_bundle_exempt(*pathname)) {
+        return SHDW_OPEN_FORWARD;
+    }
+    if(shdw_path_is_external_hidden_lexical(*pathname) || [_shadow isCPathRestricted:*pathname]) {
         return SHDW_OPEN_DENY;
     }
     return SHDW_OPEN_VERIFY;
@@ -143,7 +163,7 @@ static shdw_open_verdict_t shdw_open_verdict(const char* pathname, int oflag) {
 
 int (*original_openx_np)(const char *pathname, int oflag, filesec_t filesec);
 int replaced_openx_np(const char *pathname, int oflag, filesec_t filesec) {
-    shdw_open_verdict_t verdict = isCallerExternal() ? shdw_open_verdict(pathname, oflag) : SHDW_OPEN_FORWARD;
+    shdw_open_verdict_t verdict = isCallerExternal() ? shdw_open_verdict(&pathname, oflag) : SHDW_OPEN_FORWARD;
 
     if(verdict == SHDW_OPEN_DENY) {
         errno = ENOENT;
@@ -156,7 +176,7 @@ int replaced_openx_np(const char *pathname, int oflag, filesec_t filesec) {
 int (*original_openat_dollar_nocancel)(int dirfd, const char *pathname, int oflag, ...);
 int replaced_openat_dollar_nocancel(int dirfd, const char *pathname, int oflag, ...) {
     mode_t mode = SHDW_OPEN_MODE(oflag, oflag);
-    shdw_open_verdict_t verdict = isCallerExternal() ? shdw_openat_verdict(dirfd, pathname, oflag) : SHDW_OPEN_FORWARD;
+    shdw_open_verdict_t verdict = isCallerExternal() ? shdw_openat_verdict(&dirfd, &pathname, oflag) : SHDW_OPEN_FORWARD;
 
     if(verdict == SHDW_OPEN_DENY) {
         errno = ENOENT;
@@ -169,7 +189,7 @@ int replaced_openat_dollar_nocancel(int dirfd, const char *pathname, int oflag, 
 int (*original_open_dollar_nocancel)(const char *pathname, int oflag, ...);
 int replaced_open_dollar_nocancel(const char *pathname, int oflag, ...) {
     mode_t mode = SHDW_OPEN_MODE(oflag, oflag);
-    shdw_open_verdict_t verdict = isCallerExternal() ? shdw_open_verdict(pathname, oflag) : SHDW_OPEN_FORWARD;
+    shdw_open_verdict_t verdict = isCallerExternal() ? shdw_open_verdict(&pathname, oflag) : SHDW_OPEN_FORWARD;
 
     if(verdict == SHDW_OPEN_DENY) {
         errno = ENOENT;
@@ -271,7 +291,7 @@ int replaced_open_dprotected_np(const char* path, int flags, int class, int dpfl
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(path, "open_dprotected_np", ext);
     mode_t mode = SHDW_OPEN_MODE(dpflags, flags);
-    shdw_open_verdict_t verdict = ext ? shdw_open_verdict(path, flags) : SHDW_OPEN_FORWARD;
+    shdw_open_verdict_t verdict = ext ? shdw_open_verdict(&path, flags) : SHDW_OPEN_FORWARD;
 
     if(verdict == SHDW_OPEN_DENY) {
         errno = ENOENT;
@@ -286,7 +306,7 @@ int replaced_openat_dprotected_np(int dirfd, const char* path, int flags, int cl
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(path, "openat_dprotected_np", ext);
     mode_t mode = SHDW_OPEN_MODE(dpflags, flags);
-    shdw_open_verdict_t verdict = ext ? shdw_openat_verdict(dirfd, path, flags) : SHDW_OPEN_FORWARD;
+    shdw_open_verdict_t verdict = ext ? shdw_openat_verdict(&dirfd, &path, flags) : SHDW_OPEN_FORWARD;
 
     if(verdict == SHDW_OPEN_DENY) {
         errno = ENOENT;
@@ -301,7 +321,7 @@ int replaced_openat_authenticated_np(int dirfd, const char* path, struct ad_open
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(path, "openat_authenticated_np", ext);
     mode_t mode = SHDW_OPEN_MODE(flags, flags);
-    shdw_open_verdict_t verdict = ext ? shdw_openat_verdict(dirfd, path, flags) : SHDW_OPEN_FORWARD;
+    shdw_open_verdict_t verdict = ext ? shdw_openat_verdict(&dirfd, &path, flags) : SHDW_OPEN_FORWARD;
 
     if(verdict == SHDW_OPEN_DENY) {
         errno = ENOENT;
@@ -332,9 +352,9 @@ void shdw_guarded_close_fd(int fd, const void *guard) {
 
 static const char* shdw_guarded_open_submit_path(const char* path, int flags,
                                                  BOOL ext) {
-    if(!ext) {
-        return path;
-    }
+    if(!ext) return path;
+    int length = (flags & O_CREAT) ? shdw_at_create_path_length(AT_FDCWD, path) : 0;
+    if(length) return length < 0 ? "" : path;
 
     if(((flags & O_CREAT) && shdw_detector_c_write_path_denied(path)) ||
        (!shdw_path_is_main_bundle_exempt(path) &&
@@ -426,17 +446,18 @@ int replaced___guarded_open_dprotected_np(const char* path, const void* guard, u
 // cannot serve these syscall-register callers). Denied paths are submitted as
 // "" so kernel argument validation order and the absent-path error shape stay
 // identical to the public hooks.
+static BOOL shdw_stub_open_policy_denied(const char* path, int flags) {
+    return ((flags & O_CREAT) && shdw_detector_c_write_path_denied(path)) ||
+           (!shdw_path_is_main_bundle_exempt(path) &&
+            (shdw_path_is_external_hidden_lexical(path) || [_shadow isCPathRestricted:path]));
+}
+
 static const char* shdw_stub_open_submit_path(const char* path, int flags,
                                               BOOL ext) {
-    if(!ext) {
-        return path;
-    }
-    if(((flags & O_CREAT) && shdw_detector_c_write_path_denied(path)) ||
-       (!shdw_path_is_main_bundle_exempt(path) &&
-        (shdw_path_is_external_hidden_lexical(path) || [_shadow isCPathRestricted:path]))) {
-        return "";
-    }
-    return path;
+    if(!ext) return path;
+    int length = (flags & O_CREAT) ? shdw_at_create_path_length(AT_FDCWD, path) : 0;
+    if(length) return length < 0 ? "" : path;
+    return shdw_stub_open_policy_denied(path, flags) ? "" : path;
 }
 
 static BOOL shdw_stub_at_bundle_exempt(int dirfd, const char* path) {
@@ -457,9 +478,9 @@ static BOOL shdw_stub_at_bundle_exempt(int dirfd, const char* path) {
 
 static const char* shdw_stub_openat_submit_path(int dirfd, const char* path,
                                                 int flags, BOOL ext) {
-    if(!ext) {
-        return path;
-    }
+    if(!ext) return path;
+    int length = (flags & O_CREAT) ? shdw_at_create_path_length(dirfd, path) : 0;
+    if(length) return length < 0 ? "" : path;
     if((flags & O_CREAT) && shdw_detector_c_write_path_at_denied(dirfd, path)) {
         return "";
     }
@@ -542,12 +563,17 @@ int replaced___open_nocancel(const char* path, int flags, int mode) {
     return fd;
 }
 
+static int shdw_stub_openat_submit_fd(int fd, const char* path, const char* submit) {
+    return path && path[0] == '/' && submit && !submit[0] ? AT_FDCWD : fd;
+}
+
 int (*original___openat)(int fd, const char* path, int flags, int mode);
 int replaced___openat(int fd, const char* path, int flags, int mode) {
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(path, "openat", ext);
     const char* submit = shdw_stub_openat_submit_path(fd, path, flags, ext);
-    return shdw_stub_fd_finish(original___openat(fd, submit, flags, mode), ext);
+    return shdw_stub_fd_finish(original___openat(
+        shdw_stub_openat_submit_fd(fd, path, submit), submit, flags, mode), ext);
 }
 
 int (*original___openat_nocancel)(int fd, const char* path, int flags, int mode);
@@ -557,7 +583,12 @@ int replaced___openat_nocancel(int fd, const char* path, int flags, int mode) {
     SHADOW_TRIP(path, "openat", ext);
     const char* submit = path;
     char parent[PATH_MAX], joined[PATH_MAX * 2];
-    if(ext && path && path[0] == '/') {
+    int length = ext && (flags & O_CREAT) ? shdw_at_create_path_length(fd, path) : 0;
+    if(length < 0) {
+        submit = "";
+    } else if(length > 0) {
+        submit = path;
+    } else if(ext && path && path[0] == '/') {
         submit = shdw_stub_open_submit_path(path, flags, ext);
     } else if(ext && path && path[0]) {
         shdw_dirfd_status_t rel_status = shdw_resolve_relative_nocancel(fd, parent);
@@ -566,14 +597,15 @@ int replaced___openat_nocancel(int fd, const char* path, int flags, int mode) {
         } else if(rel_status == SHADW_DIRFD_OK) {
             int n = snprintf(joined, sizeof(joined), "%s/%s", parent, path);
             if(n <= 0 || n >= (int)sizeof(joined) ||
-               !shdw_stub_open_submit_path(joined, flags, ext)[0] ||
+               shdw_stub_open_policy_denied(joined, flags) ||
                (!shdw_path_is_main_bundle_exempt(joined) &&
                 shdw_dir_leaf_external_hidden(parent, path))) {
                 submit = "";
             }
         }
     }
-    int result = original___openat_nocancel(fd, submit, flags, mode);
+    int result = original___openat_nocancel(
+        shdw_stub_openat_submit_fd(fd, path, submit), submit, flags, mode);
     if(result >= 0 && ext && shdw_fd_names_hidden_nocancel(result)) {
         __close_nocancel(result);
         errno = ENOENT;
@@ -954,7 +986,7 @@ int replaced_open_with_subsystem(const char* pathname, int oflag) {
     }
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(pathname, "open", ext);
-    shdw_open_verdict_t verdict = ext ? shdw_open_verdict(pathname, oflag) : SHDW_OPEN_FORWARD;
+    shdw_open_verdict_t verdict = ext ? shdw_open_verdict(&pathname, oflag) : SHDW_OPEN_FORWARD;
     if(verdict == SHDW_OPEN_DENY) {
         errno = ENOENT;
         return -1;

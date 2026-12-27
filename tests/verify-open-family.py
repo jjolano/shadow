@@ -17,6 +17,7 @@ libc = (CORE / "hooks/Universal/libc.x").read_text()
 policy = (CORE / "policy/PathPolicy.m").read_text()
 
 rules = "\n".join(brace_body(policy, signature) for signature in (
+    "BOOL shdw_create_path_overlong(",
     "static BOOL shdw_at_join(",
     "BOOL shdw_at_path_bundle_exempt(",
     "int shdw_fd_admit(",
@@ -24,8 +25,15 @@ rules = "\n".join(brace_body(policy, signature) for signature in (
 hooks = lowlevel[anchor(lowlevel, "int (*original_open)(const char *pathname"):
                  anchor(lowlevel, "// Guarded open family:")]
 hooks += "\n".join(brace_body(libc, f"static {kind} (*original_{name})")
-                   for kind, name in (("int", "creat"), ("FILE*", "fopen"), ("FILE*", "freopen")))
-hooks = re.sub(anchor_pattern("[_shadow isCPathRestricted:") + r"\s*(\w+)\s*\]", r"is_restricted(\1)", hooks)
+                   for kind, name in (("int", "creat"), ("FILE*", "fopen"), ("FILE*", "freopen"),
+                                      ("int", "link"), ("int", "linkat"), ("int", "mknod"),
+                                      ("int", "mknodat"), ("int", "fclonefileat")))
+hooks += brace_body(lowlevel, "static int shdw_stub_openat_submit_fd(")
+hooks = re.sub(anchor_pattern("[_shadow isCPathRestricted:") + r"\s*(\*?\w+)\s*\]", r"is_restricted(\1)", hooks)
+stub_policy = brace_body(lowlevel, "static BOOL shdw_stub_open_policy_denied(")
+stub_policy = re.sub(anchor_pattern("[_shadow isCPathRestricted:") + r"\s*(\w+)\s*\]", r"is_restricted(\1)", stub_policy)
+create_policy = brace_body(policy, "static BOOL shdw_at_path_create_denied_impl(")
+create_length = brace_body(policy, "int shdw_at_create_path_length(")
 
 prefix = r'''
 #include <assert.h>
@@ -35,6 +43,7 @@ prefix = r'''
 #include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -76,6 +85,7 @@ static bool shdw_at_path_denied(int dirfd, const char* path) {
     return denied;
 }
 static bool shdw_fd_names_hidden(int fd) { admits++; return fd >= 0 && fd_hidden; }
+static bool shdw_fd_visible_path_restricted(int fd) { (void)fd; return false; }
 
 // Handles are fakes: every wrapper names descriptor 71.
 static int test_close(void) { closed++; return 0; }
@@ -92,6 +102,36 @@ int shdw_fstatat_filtered(int (*o)(int, const char*, struct stat*, int), int d, 
 struct ad_open_auth;
 '''
 
+create_fakes = r'''
+#define SHADOW_INTERNAL_SCOPE if(1)
+#define PTHREAD_CANCEL_DISABLE 1
+static int cancel_state, require_cancel_disabled;
+static int test_setcancelstate(int state, int *old) {
+    if(old) *old = cancel_state;
+    cancel_state = state;
+    return 0;
+}
+#define pthread_setcancelstate test_setcancelstate
+static size_t test_strlcpy(char *dst, const char *src, size_t size) {
+    size_t n = strlen(src);
+    if(size) { size_t copy = n < size - 1 ? n : size - 1; memcpy(dst, src, copy); dst[copy] = 0; }
+    return n;
+}
+#define strlcpy test_strlcpy
+static int create_stat(const char *path, struct stat *st) {
+    if(require_cancel_disabled) assert(cancel_state == PTHREAD_CANCEL_DISABLE);
+    memset(st, 0, sizeof(*st));
+    if(!strcmp(path, "/hidden") || !strcmp(path, "/ok")) st->st_mode = S_IFDIR;
+    else if(!strcmp(path, "/hidden/file") || !strcmp(path, "/ok/file")) st->st_mode = S_IFREG;
+    else { errno = ENOENT; return -1; }
+    return 0;
+}
+static BOOL shdw_path_is_external_hidden_metadata(const char *p) { return under(p, "/hidden"); }
+static BOOL shdw_path_ruleset_denied_nofollow(const char *p) { return is_restricted(p); }
+static BOOL shdw_at_path_denied_nofollow_positive(int d, const char *p) { return shdw_at_path_denied(d, p); }
+#define stat(...) create_stat(__VA_ARGS__)
+'''
+
 suffix = r'''
 static int answer(const char* path, int flags, va_list args) {
     calls++;
@@ -100,7 +140,8 @@ static int answer(const char* path, int flags, va_list args) {
         creat_calls++;
         last_mode = va_arg(args, int);
     }
-    if(!strcmp(path, "/absent")) { errno = ENOENT; return -1; }
+    if((flags & O_ACCMODE) == O_ACCMODE) { errno = EINVAL; return -1; }
+    if(!path[0] || !strcmp(path, "/absent")) { errno = ENOENT; return -1; }
     return 71;
 }
 #define ANSWER(last) va_list args; va_start(args, last); int fd = answer(path, flags, args); va_end(args); return fd
@@ -109,12 +150,43 @@ static int o_openat(int d, const char* path, int flags, ...) { last_dirfd = d; A
 static int o_dp(const char* path, int flags, int c, int dp, ...) { assert(c == 1 && dp == 2); ANSWER(dp); }
 static int o_atdp(int d, const char* path, int flags, int c, int dp, ...) { last_dirfd = d; assert(c == 1 && dp == 2); ANSWER(dp); }
 static int o_auth(int d, const char* path, struct ad_open_auth* a, int flags, ...) { last_dirfd = d; (void)a; ANSWER(flags); }
-static int o_openx(const char* path, int flags, filesec_t f) { (void)path; (void)flags; (void)f; calls++; return 71; }
+static int o_openx(const char* path, int flags, filesec_t f) {
+    (void)f; calls++;
+    if((flags & O_ACCMODE) == O_ACCMODE) { errno = EINVAL; return -1; }
+    if(!path[0]) { errno = ENOENT; return -1; }
+    return 71;
+}
 static int o_creat(const char* path, mode_t mode) { (void)path; (void)mode; calls++; return 71; }
 static DIR* o_opendir(const char* path) { (void)path; calls++; return (DIR*)&calls; }
 static DIR* o_opendir2(const char* path, int f) { (void)f; return o_opendir(path); }
-static FILE* o_fopen(const char* path, const char* m) { (void)path; (void)m; calls++; return stdout; }
-static FILE* o_freopen(const char* path, const char* m, FILE* s) { (void)s; return o_fopen(path, m); }
+static FILE* o_fopen(const char* path, const char* m) {
+    calls++;
+    if(strchr(m, 'q')) { errno = EINVAL; return NULL; }
+    if(!path[0]) { errno = ENOENT; return NULL; }
+    return stdout;
+}
+static int o_link(const char *src, const char *dst) {
+    assert(!dst[0]); errno = !strcmp(src, "/directory") ? EPERM : ENOENT; return -1;
+}
+static int o_linkat(int srcfd, const char *src, int dstfd, const char *dst, int flags) {
+    (void)srcfd; (void)flags; assert(dstfd == AT_FDCWD && !dst[0]);
+    errno = !strcmp(src, "/directory") ? EPERM : ENOENT; return -1;
+}
+static int o_mknod(const char *path, mode_t mode, dev_t dev) {
+    (void)dev; assert(!path[0]); errno = S_ISFIFO(mode) ? ENOENT : EPERM; return -1;
+}
+static int o_mknodat(int fd, const char *path, mode_t mode, dev_t dev) {
+    assert(fd == AT_FDCWD); return o_mknod(path, mode, dev);
+}
+static int o_fclonefileat(int srcfd, int dstfd, const char *dst, uint32_t flags) {
+    (void)flags; assert(dstfd == AT_FDCWD && !dst[0]);
+    errno = srcfd < 0 ? EBADF : ENOENT; return -1;
+}
+static FILE* o_freopen(const char* path, const char* m, FILE* s) {
+    (void)s;
+    if(!path[0]) { calls++; closed++; errno = ENOENT; return NULL; }
+    return o_fopen(path, m);
+}
 
 typedef int (*lane_fn)(int d, const char* path, int flags, int mode);
 #define LANE(name, expr) static int l_##name(int d, const char* path, int flags, int mode) \
@@ -154,12 +226,76 @@ static const char* lane;
     fprintf(stderr, "%s: line %d: %s\n", lane, __LINE__, #condition); return 1; } } while(0)
 
 int main(void) {
+    char path[PATH_MAX + 1];
+    memset(path, 'x', 255); path[255] = 0;
+    assert(!shdw_create_path_overlong(path));
+    path[255] = 'x'; path[256] = 0;
+    assert(shdw_create_path_overlong(path));
+    for(int i = 0; i < 128; i++) { path[2*i] = '\xc3'; path[2*i+1] = '\xa9'; }
+    path[256] = 0;
+    assert(!shdw_create_path_overlong(path));
+    for(int i = 0; i < 256; i++) { path[2*i] = '\xc3'; path[2*i+1] = '\xa9'; }
+    path[510] = 0;
+    assert(!shdw_create_path_overlong(path));
+    path[510] = '\xc3'; path[511] = '\xa9'; path[512] = 0;
+    assert(shdw_create_path_overlong(path));
+    for(int i = 0; i < 127; i++) {
+        path[4*i] = '\xf0'; path[4*i+1] = '\x9f';
+        path[4*i+2] = '\x98'; path[4*i+3] = '\x80';
+    }
+    path[508] = 'x'; path[509] = 0;
+    assert(!shdw_create_path_overlong(path));
+    path[509] = 'x'; path[510] = 0;
+    assert(shdw_create_path_overlong(path));
+    memset(path, '/', PATH_MAX); path[PATH_MAX] = 0;
+    assert(shdw_create_path_overlong(path));
+    char joined[PATH_MAX + 20];
+    memset(joined, 'x', sizeof(joined) - 1); joined[sizeof(joined) - 1] = 0;
+    memcpy(joined, "/restricted/", 12);
+    assert(shdw_create_path_overlong(joined));
+    assert(shdw_stub_open_policy_denied(joined, O_CREAT));
+    memcpy(path, "/hidden/file/", 13);
+    memset(path + 13, 'x', 256); path[269] = 0;
+    errno = 0;
+    assert(shdw_at_path_create_denied_impl(AT_FDCWD, path, false) && errno == ENOENT);
+    assert(shdw_at_path_create_denied_impl(AT_FDCWD, path, true));
+    require_cancel_disabled = 1;
+    assert(shdw_at_create_path_length(AT_FDCWD, path) == -1 && cancel_state == 0);
+    assert(shdw_at_create_path_length(44, path + 8) == -1 && cancel_state == 0);
+    require_cancel_disabled = 0;
+    memcpy(path, "/ok/file/", 9);
+    memset(path + 9, 'x', 256); path[265] = 0;
+    assert(!shdw_at_path_create_denied_impl(AT_FDCWD, path, false));
+    memcpy(path, "/hidden/", 8);
+    memset(path + 8, 'x', 256); path[264] = 0;
+    assert(!shdw_at_path_create_denied_impl(AT_FDCWD, path, true));
+    assert(shdw_at_create_path_length(AT_FDCWD, path) == 1);
+    memcpy(path, "/hidden/file/", 13);
+    memset(path + 13, 'x', PATH_MAX - 13); path[PATH_MAX] = 0;
+    assert(shdw_at_create_path_length(AT_FDCWD, path) == 1);
     original_open = o_open; original_open_dollar_nocancel = o_open;
     original_openx_np = o_openx; original_open_dprotected_np = o_dp;
     original_openat = o_openat; original_openat_dollar_nocancel = o_openat;
     original_openat_dprotected_np = o_atdp; original_openat_authenticated_np = o_auth;
     original_creat = o_creat; original_opendir = o_opendir; original___opendir2 = o_opendir2;
     original_fopen = o_fopen; original_freopen = o_freopen;
+    original_link = o_link; original_linkat = o_linkat;
+    original_mknod = o_mknod; original_mknodat = o_mknodat;
+    original_fclonefileat = o_fclonefileat;
+    memcpy(path, "/hidden/file/", 13);
+    memset(path + 13, 'x', 256); path[269] = 0;
+    external = true; calls = closed = 0;
+    assert(!replaced_freopen(path, "w", stdout) && errno == ENOENT && calls == 1 && closed == 1);
+    assert(!replaced_fopen(path, "w") && errno == ENOENT);
+    assert(!replaced_fopen(path, "wq") && errno == EINVAL);
+    assert(replaced_mknod(path, S_IFCHR, 0) == -1 && errno == EPERM);
+    assert(replaced_mknodat(-99, path, S_IFCHR, 0) == -1 && errno == EPERM);
+    assert(replaced_link("/directory", path) == -1 && errno == EPERM);
+    assert(replaced_linkat(AT_FDCWD, "/directory", -99, path, 0) == -1 && errno == EPERM);
+    assert(replaced_fclonefileat(-99, -98, path, 0) == -1 && errno == EBADF);
+    assert(shdw_stub_openat_submit_fd(-99, path, "") == AT_FDCWD);
+    assert(shdw_stub_openat_submit_fd(-99, "relative", "") == -99);
+    assert(shdw_stub_openat_submit_fd(-99, path, path) == -99);
 
     for(size_t i = 0; i < sizeof(lanes) / sizeof(lanes[0]); i++) {
         lane = lanes[i].name;
@@ -191,6 +327,21 @@ int main(void) {
         if(does & WRITE) {
             CHECK(RUN(AT_FDCWD, "/nowrite/x", O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && calls == 0);
             CHECK(RUN(AT_FDCWD, "/nowrite/x", O_RDONLY, 0) == 71);
+            memcpy(path, "/restricted/", 12);
+            for(int j = 0; j < 128; j++) { path[12 + 2*j] = '\xc3'; path[13 + 2*j] = '\xa9'; }
+            path[268] = 0;
+            CHECK(RUN(AT_FDCWD, path, O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && calls == 0);
+            memset(path + 12, 'x', 256); path[268] = 0;
+            CHECK(RUN(AT_FDCWD, path, O_CREAT | O_WRONLY, 0600) == 71 && calls == 1);
+            CHECK(RUN(AT_FDCWD, path, O_RDONLY, 0) == -1 && errno == ENOENT);
+            memcpy(path, "/hidden/file/", 13);
+            memset(path + 13, 'x', 256); path[269] = 0;
+            CHECK(RUN(AT_FDCWD, path, O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && calls == 1);
+            CHECK(RUN(AT_FDCWD, path, O_CREAT | O_WRONLY | O_RDWR, 0600) == -1 && errno == EINVAL);
+            if(does & AT) {
+                CHECK(RUN(42, path, O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && last_dirfd == AT_FDCWD);
+                CHECK(RUN(44, path + 8, O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && last_dirfd == 44);
+            }
         }
         if(does & MODE) {
             CHECK(RUN(AT_FDCWD, "/ok/x", O_CREAT | O_WRONLY, 0640) == 71 && last_mode == 0640);
@@ -211,7 +362,9 @@ int main(void) {
 
 with tempfile.TemporaryDirectory(prefix="shadow-open-family-") as tmp:
     test, executable = Path(tmp) / "test.c", Path(tmp) / "test"
-    test.write_text(prefix + rules + "\n" + hooks + suffix)
+    test.write_text(prefix + rules + "\n" + stub_policy + "\n" + create_fakes +
+                    create_policy + "\n" + create_length +
+                    "\n#undef stat\n#undef strlcpy\n#undef pthread_setcancelstate\n" + hooks + suffix)
     subprocess.run([os.environ.get("CC", "cc"), "-D_GNU_SOURCE", "-std=gnu11", "-Wall", "-Wextra",
                     str(test), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True)
