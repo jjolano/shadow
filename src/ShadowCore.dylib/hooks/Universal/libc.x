@@ -624,6 +624,17 @@ static int replaced_statfs(const char* pathname, struct statfs* buf) {
         return result;
     }
 
+    // Hidden system artifacts / hidden containers answer the absent shape:
+    // the mount record itself is not enough to expose the object's existence.
+    // Use the positive metadata-only alias predicate: statfs never opens the
+    // leaf (no FIFO wake), symlinks resolve by lstat/readlink, and a failed
+    // resolution is NOT a hidden verdict (native errors pass through).
+    if(pathname && !shdw_path_is_main_bundle_exempt(pathname)
+       && shdw_path_is_external_hidden_metadata(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+
     if(shdw_mount_argument_restricted(pathname)) {
         errno = ENOENT;
         return -1;
@@ -673,6 +684,12 @@ static int (*original_statvfs)(const char* pathname, struct statvfs* buf);
 static int replaced_statvfs(const char* pathname, struct statvfs* buf) {
     if(!isCallerExternal()) {
         return original_statvfs(pathname, buf);
+    }
+
+    if(pathname && !shdw_path_is_main_bundle_exempt(pathname)
+       && shdw_path_is_external_hidden_metadata(pathname)) {
+        errno = ENOENT;
+        return -1;
     }
 
     if(shdw_mount_argument_restricted(pathname)) {
@@ -2867,6 +2884,11 @@ static int replaced_mkdirat(int dirfd, const char* path, mode_t mode) {
     }
 
     if(shdw_at_path_denied(dirfd, path)) {
+        // Kernel validation order: a read-only destination parent fails with
+        // EROFS before the leaf's existence is consulted. The shared helper
+        // inspects the parent mount non-mutatingly and answers EROFS there,
+        // otherwise the hidden absent shape (ENOENT).
+        errno = shdw_at_path_mkdir_denied_errno(dirfd, path);
         return -1;
     }
 
@@ -2952,12 +2974,19 @@ static int replaced_fchownat(int dirfd, const char* path, uid_t owner, gid_t gro
 // reachable, so that shape is recorded here, not handled.
 static int (*original_mkdir)(const char* pathname, mode_t mode);
 static int replaced_mkdir(const char* pathname, mode_t mode) {
-    if(!isCallerExternal() || ![_shadow isCPathRestricted:pathname]) {
+    if(!isCallerExternal()) {
         return original_mkdir(pathname, mode);
     }
 
-    errno = ENOENT;
-    return -1;
+    if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
+        // Same denial contract as the raw/inline mkdir routes: a read-only
+        // destination parent answers the kernel's pre-existence EROFS shape,
+        // otherwise the hidden absent shape (ENOENT/ENOTDIR).
+        errno = shdw_at_path_mkdir_denied_errno(AT_FDCWD, pathname);
+        return -1;
+    }
+
+    return original_mkdir(pathname, mode);
 }
 
 static int (*original_chmodx_np)(const char* pathname, filesec_t fsec);
@@ -3688,7 +3717,7 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "fchdir",                 (void*)&replaced_fchdir,                   (void**)&original_fchdir,                   LIBC,   LIBC },
     // Phase 1 mutators: plain-path deny ENOENT (rmdir contract), fd deny
     // EBADF (futimes contract). All present since the 15.6 floor.
-    { "mkdir",                  (void*)&replaced_mkdir,                    (void**)&original_mkdir,                    LIBC,   LIBC },
+    { "mkdir",                  (void*)&replaced_mkdir,                    (void**)&original_mkdir,                    LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "chmod",                  (void*)&replaced_chmod,                    (void**)&original_chmod,                    LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "lchmod",                 (void*)&replaced_lchmod,                   (void**)&original_lchmod,                   LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "fchmod",                 (void*)&replaced_fchmod,                   (void**)&original_fchmod,                   LIBC,   LIBC },

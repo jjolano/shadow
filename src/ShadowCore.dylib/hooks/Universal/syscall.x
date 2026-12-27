@@ -751,10 +751,15 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 const char* pathname = va_arg(inspect, const char *);
 
                 // Same dirfd-aware path policy as the libc.x *at hooks (shared
-                // policy/PathPolicy.m).
+                // policy/PathPolicy.m). mkdirat preserves the kernel's
+                // read-only-parent validation error (EROFS) via the shared
+                // non-mutating helper; other AT syscalls keep ENOENT.
                 if(shdw_at_path_denied(dirfd, pathname)) {
+                    if(number == SYS_mkdirat) {
+                        errno = shdw_at_path_mkdir_denied_errno(dirfd, pathname);
+                    }
                     va_end(inspect);
-                    return -1;  // errno set by the helper
+                    return -1;
                 }
             } break;
 
@@ -1229,7 +1234,13 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                     }
                 } else if(shdw_path_is_external_hidden(pathname)
                           || [_shadow isCPathRestricted:pathname]) {
-                    errno = ENOENT;
+                    // Plain mkdir shares mkdirat's destination-parent
+                    // validation order: a read-only parent answers EROFS
+                    // rather than the hidden absent shape.
+                    errno = (number == SYS_mkdir)
+                                ? shdw_at_path_mkdir_denied_errno(AT_FDCWD,
+                                                                  pathname)
+                                : ENOENT;
                     va_end(inspect);
                     return -1;
                 }

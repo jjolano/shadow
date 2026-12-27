@@ -370,6 +370,12 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
             return 0;
         }
 
+        // Plain mkdir shares mkdirat's destination-parent validation order:
+        // a read-only parent answers EROFS rather than the hidden shape.
+        if((int)sysno == SYS_mkdir) {
+            return shdw_at_path_mkdir_denied_errno(AT_FDCWD, path);
+        }
+
         // External-hidden objects always answer synthetic ENOENT (the
         // path-rewrite munge would let the real svc resolve the still-present
         // file). Only the ruleset case takes the natural-ENOENT rewrite.
@@ -400,9 +406,13 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
 
         // Same dirfd-aware policy as the syscall(2) dispatch (sets errno on
         // denial; the trampoline ignores errno and synthesizes the raw
-        // return instead).
+        // return instead). mkdirat keeps the kernel's read-only-parent
+        // validation error (EROFS) through the shared non-mutating helper.
         if(!shdw_at_path_denied((int)a0, path)) {
             return 0;
+        }
+        if((int)sysno == SYS_mkdirat) {
+            return shdw_at_path_mkdir_denied_errno((int)a0, path);
         }
 
         // Natural-ENOENT rewrite (openat flags live in a2, now passed by the

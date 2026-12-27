@@ -45,6 +45,12 @@ BOOL shdw_at_path_denied(int dirfd, const char *pathname);
 // link operand classifies as the entry the kernel will move, not its target.
 BOOL shdw_at_path_denied_nofollow(int dirfd, const char *pathname);
 
+// Kernel-order errno for a denied mkdirat operand: the destination parent's
+// mount is inspected non-mutatingly (inside SHADOW_INTERNAL_SCOPE); EROFS is
+// returned when that mount is read-only, otherwise ENOENT. Leaves errno
+// unchanged.
+int shdw_at_path_mkdir_denied_errno(int dirfd, const char *pathname);
+
 // Entry-identity ruleset verdict for the rename family (see the nofollow
 // predicate contract above): the NoFollow query — the spelling as named,
 // standardized but never kernel-resolved — so an operand reached through an
@@ -96,6 +102,13 @@ BOOL shdw_resolved_spelling_hidden(const char *canon);
 // (fsgetpath/fsgetpath_ext): canonical-spelling hidden set OR ruleset,
 // own-bundle exempt. Total (NULL-safe); leaves errno unchanged.
 BOOL shdw_returned_path_hidden(const char *path);
+
+// Positive metadata-only hidden verdict for mount-metadata hooks: never opens
+// the leaf (a FIFO would wake writers / change behavior); symlinks are
+// resolved with lstat/readlink and parent aliases with an O_DIRECTORY fd
+// (F_GETPATH). A failed resolution is NOT a hidden verdict. Leaves errno
+// unchanged.
+BOOL shdw_path_is_external_hidden_metadata(const char *path);
 
 // Verify-after-use for the alias TOCTOU window: the pre-call verdict names
 // the request spelling, but a detector-owned symlink can flip before the

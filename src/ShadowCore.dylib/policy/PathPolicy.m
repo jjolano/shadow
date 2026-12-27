@@ -524,6 +524,7 @@ BOOL shdw_path_under_system_bind_root(const char *pathname) {
   }
   return NO;
 }
+
 // Verifier pin for non-stat lanes (access, fileExists): pin the object
 // with O_RDONLY|O_NONBLOCK and classify it, without filling data. Returns
 // -1 (pinned-hidden or verifier-ENOENT, ENOENT set), 0 (pinned-and-benign
@@ -704,6 +705,105 @@ static const char *shdw_path_parent_spelling(const char *path) {
   }
   errno = saved_errno;
   return physical;
+}
+// Positive metadata-only hidden verdict for mount-metadata hooks (contract in
+// PathPolicy.h): lexical exact list first, then parent-alias resolution via
+// shdw_path_parent_spelling (O_DIRECTORY parent fd, never the leaf), then
+// terminal-symlink resolution with lstat/readlink (never open). Only a
+// positive hidden identification returns YES; a failed resolution leaves the
+// original query to answer the native error. Kept outside the verifier-
+// extracted spans.
+BOOL shdw_path_is_external_hidden_metadata(const char *path) {
+  if (!path || !path[0]) {
+    return NO;
+  }
+  int saved_errno = errno;
+  BOOL hidden = NO;
+  char cur[PATH_MAX * 2];
+  if (path[0] == '/') {
+    int n = snprintf(cur, sizeof(cur), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(cur)) {
+      errno = saved_errno;
+      return NO;
+    }
+  } else if (!shdw_cwd_join(path, cur, sizeof(cur))) {
+    errno = saved_errno;
+    return NO;
+  }
+
+  for (int depth = 0; depth < 8; depth++) {
+    if (shdw_path_is_external_hidden_lexical(cur)) {
+      hidden = YES;
+      break;
+    }
+    const char *physical = shdw_path_parent_spelling(cur);
+    if (physical) {
+      if (shdw_path_is_external_hidden_lexical(physical)) {
+        hidden = YES;
+        break;
+      }
+      const char *slash = strrchr(physical, '/');
+      if (slash && slash != physical && slash[1]) {
+        char parent[PATH_MAX];
+        size_t pn = (size_t)(slash - physical);
+        if (pn < sizeof(parent)) {
+          memcpy(parent, physical, pn);
+          parent[pn] = '\0';
+          if (shdw_dir_leaf_external_hidden(parent, slash + 1)) {
+            hidden = YES;
+            break;
+          }
+        }
+      }
+    }
+
+    BOOL isLink = NO;
+    SHADOW_INTERNAL_SCOPE {
+      struct stat st;
+      memset(&st, 0, sizeof(st));
+      isLink = (lstat(cur, &st) == 0 && S_ISLNK(st.st_mode));
+    }
+    if (!isLink) {
+      break;
+    }
+    char target[PATH_MAX];
+    ssize_t tn = -1;
+    SHADOW_INTERNAL_SCOPE {
+      tn = readlink(cur, target, sizeof(target) - 1);
+    }
+    if (tn <= 0 || tn >= (ssize_t)(sizeof(target) - 1)) {
+      break;
+    }
+    target[tn] = '\0';
+    char next[PATH_MAX * 2];
+    if (target[0] == '/') {
+      int n = snprintf(next, sizeof(next), "%s", target);
+      if (n <= 0 || (size_t)n >= sizeof(next)) {
+        break;
+      }
+    } else {
+      char dir[PATH_MAX * 2];
+      strlcpy(dir, cur, sizeof(dir));
+      char *slash = strrchr(dir, '/');
+      if (slash) {
+        if (slash == dir) {
+          dir[1] = '\0';
+        } else {
+          *slash = '\0';
+        }
+      } else {
+        strlcpy(dir, ".", sizeof(dir));
+      }
+      int n = snprintf(next, sizeof(next), "%s/%s", dir, target);
+      if (n <= 0 || (size_t)n >= sizeof(next)) {
+        break;
+      }
+    }
+    strlcpy(cur, next, sizeof(cur));
+  }
+
+  errno = saved_errno;
+  return hidden;
 }
 // Whether a spelling can resolve through attacker-controlled links (see the
 // definition after the immutable gate): gates verify-after-use
@@ -1192,6 +1292,77 @@ shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd, const char *path,
   // error (EBADF/ENOTDIR) — never synthesize one here.
   errno = saved_errno;
   return SHADW_DIRFD_ORIGINAL;
+}
+
+// Kernel-order errno for a denied mkdirat operand (contract in PathPolicy.h):
+// resolve the destination parent (dirfd-aware, non-mutating) and inspect its
+// mount flags inside SHADOW_INTERNAL_SCOPE. A read-only destination parent is
+// the kernel's pre-existence validation error (EROFS); everything else keeps
+// the hidden absent shape (ENOENT). Kept outside the verifier-extracted *at
+// span.
+int shdw_at_path_mkdir_denied_errno(int dirfd, const char *pathname) {
+  if (pathname == NULL || pathname[0] == '\0') {
+    return ENOENT;
+  }
+  int saved_errno = errno;
+  int result = ENOENT;
+  char full[PATH_MAX * 2];
+
+  if (pathname[0] == '/') {
+    int n = snprintf(full, sizeof(full), "%s", pathname);
+    if (n <= 0 || (size_t)n >= sizeof(full)) {
+      errno = saved_errno;
+      return ENOENT;
+    }
+  } else {
+    char parent[PATH_MAX];
+    shdw_dirfd_status_t status =
+        shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent));
+    if (status != SHADW_DIRFD_OK) {
+      errno = saved_errno;
+      return ENOENT;
+    }
+    int n = snprintf(full, sizeof(full), "%s/%s", parent, pathname);
+    if (n <= 0 || (size_t)n >= sizeof(full)) {
+      errno = saved_errno;
+      return ENOENT;
+    }
+  }
+
+  // Destination parent: drop trailing slashes and the final component.
+  size_t len = strlen(full);
+  while (len > 1 && full[len - 1] == '/')
+    len--;
+  while (len > 0 && full[len - 1] != '/')
+    len--;
+  if (len > 1)
+    len--;
+  full[len] = '\0';
+
+  SHADOW_INTERNAL_SCOPE {
+    struct stat pst;
+    memset(&pst, 0, sizeof(pst));
+    if (stat(full, &pst) == 0) {
+      if (S_ISDIR(pst.st_mode)) {
+        struct statfs sfs;
+        memset(&sfs, 0, sizeof(sfs));
+        if (statfs(full, &sfs) == 0 && (sfs.f_flags & MNT_RDONLY) != 0) {
+          result = EROFS;
+        }
+      } else {
+        // Preserve native ENOTDIR only for a visible non-directory parent
+        // (e.g. a genuine regular-file dirfd). A hidden/ruleset-denied
+        // parent's type must stay hidden: ENOENT.
+        BOOL parentHidden =
+            shdw_path_is_external_hidden_nofollow(full) ||
+            shdw_path_ruleset_denied_nofollow(full);
+        result = parentHidden ? ENOENT : ENOTDIR;
+      }
+    }
+  }
+
+  errno = saved_errno;
+  return result;
 }
 
 // Applies the shared dirfd resolution to one *at path argument: returns YES
