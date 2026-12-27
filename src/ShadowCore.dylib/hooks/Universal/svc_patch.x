@@ -434,6 +434,11 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
             return 0;
         }
 
+        if((int)sysno == SYS_open_dprotected_np && saved) {
+            saved[18] = (uint64_t)(uintptr_t)"";
+            return 0;
+        }
+
         // External-hidden objects always answer synthetic ENOENT (the
         // path-rewrite munge would let the real svc resolve the still-present
         // file). Only the ruleset case takes the natural-ENOENT rewrite.

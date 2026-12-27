@@ -876,6 +876,12 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 }
                 if(length > 0) break;
                 if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
+                    if(number == SYS_mknod) {
+                        mode_t mode = (mode_t)va_arg(inspect, intptr_t);
+                        dev_t dev = (dev_t)va_arg(inspect, intptr_t);
+                        va_end(inspect);
+                        return original_syscall(number, "", mode, dev);
+                    }
                     errno = ENOENT;
                     va_end(inspect);
                     return -1;
@@ -1402,6 +1408,14 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                               ? shdw_at_path_create_denied(AT_FDCWD, pathname)
                               : (shdw_path_is_external_hidden(pathname)
                                  || [_shadow isCPathRestricted:pathname])) {
+                    // Protection flags are checked by the kernel before namei.
+                    if(number == SYS_open_dprotected_np) {
+                        int dpclass = (int)va_arg(inspect, intptr_t);
+                        int dpflags = (int)va_arg(inspect, intptr_t);
+                        mode_t mode = creates ? (mode_t)va_arg(inspect, intptr_t) : 0;
+                        va_end(inspect);
+                        return original_syscall(number, "", flags, dpclass, dpflags, mode);
+                    }
                     // Plain mkdir shares mkdirat's destination-parent
                     // validation order: a read-only parent answers EROFS
                     // rather than the hidden absent shape.

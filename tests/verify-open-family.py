@@ -69,7 +69,7 @@ typedef void* test_filesec_t;
 #define shdw_stat64_t struct stat
 typedef enum { SHADW_DIRFD_OK, SHADW_DIRFD_ABSOLUTE, SHADW_DIRFD_ORIGINAL, SHADW_DIRFD_DENY } shdw_dirfd_status_t;
 
-static bool external, fd_hidden;
+static bool external, fd_hidden, dp_invalid;
 static int calls, admits, closed, last_mode, creat_calls, last_dirfd;
 #define isCallerExternal() external
 #define SHADOW_TRIP(...) ((void)0)
@@ -165,7 +165,7 @@ static int answer(const char* path, int flags, va_list args) {
     calls++;
     last_mode = -1;
     if(flags & O_CREAT) {
-        creat_calls++;
+        if(path[0]) creat_calls++;
         last_mode = va_arg(args, int);
     }
     if((flags & O_ACCMODE) == O_ACCMODE) { errno = EINVAL; return -1; }
@@ -175,7 +175,11 @@ static int answer(const char* path, int flags, va_list args) {
 #define ANSWER(last) va_list args; va_start(args, last); int fd = answer(path, flags, args); va_end(args); return fd
 static int o_open(const char* path, int flags, ...) { ANSWER(flags); }
 static int o_openat(int d, const char* path, int flags, ...) { last_dirfd = d; ANSWER(flags); }
-static int o_dp(const char* path, int flags, int c, int dp, ...) { assert(c == 1 && dp == 2); ANSWER(dp); }
+static int o_dp(const char* path, int flags, int c, int dp, ...) {
+    assert(c == 1 && dp == 2);
+    if(dp_invalid && (flags & O_ACCMODE)) { calls++; errno = EINVAL; return -1; }
+    ANSWER(dp);
+}
 static int o_atdp(int d, const char* path, int flags, int c, int dp, ...) { last_dirfd = d; assert(c == 1 && dp == 2); ANSWER(dp); }
 static int o_auth(int d, const char* path, struct ad_open_auth* a, int flags, ...) { last_dirfd = d; (void)a; ANSWER(flags); }
 static int o_openx(const char* path, int flags, filesec_t f) {
@@ -342,6 +346,13 @@ int main(void) {
     original_clonefileat = o_clonefileat;
     original_chmod = o_chmod; original_fchmodat = o_fchmodat;
     original_utimensat = o_utimensat;
+    external = true; dp_invalid = true;
+    assert(replaced_open_dprotected_np("/hidden/file", O_WRONLY, 1, 2) == -1 && errno == EINVAL);
+    assert(replaced_open_dprotected_np("/hidden", O_WRONLY, 1, 2) == -1 && errno == EINVAL);
+    memcpy(path, "/hidden/", 8);
+    memset(path + 8, 'x', 256); path[264] = 0;
+    assert(replaced_open_dprotected_np(path, O_WRONLY, 1, 2) == -1 && errno == EINVAL);
+    dp_invalid = false;
     memcpy(path, "/hidden/file/", 13);
     memset(path + 13, 'x', 256); path[269] = 0;
     external = true; calls = closed = 0;
@@ -420,7 +431,7 @@ int main(void) {
 
         fd_hidden = false;
         CHECK(RUN(AT_FDCWD, "/restricted/x", O_RDONLY, 0) == -1 && errno == ENOENT);
-        CHECK(RUN(AT_FDCWD, "/restricted/x", O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && calls == 0);
+        CHECK(RUN(AT_FDCWD, "/restricted/x", O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && calls == (call == l_open_dp));
         if(does & HIDDEN) {
             CHECK(RUN(AT_FDCWD, "/hidden/x", O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && creat_calls == 0);
         }
@@ -430,12 +441,12 @@ int main(void) {
             fd_hidden = false;
         }
         if(does & WRITE) {
-            CHECK(RUN(AT_FDCWD, "/nowrite/x", O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && calls == 0);
+            CHECK(RUN(AT_FDCWD, "/nowrite/x", O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && calls == (call == l_open_dp));
             CHECK(RUN(AT_FDCWD, "/nowrite/x", O_RDONLY, 0) == 71);
             memcpy(path, "/restricted/", 12);
             for(int j = 0; j < 128; j++) { path[12 + 2*j] = '\xc3'; path[13 + 2*j] = '\xa9'; }
             path[268] = 0;
-            CHECK(RUN(AT_FDCWD, path, O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && calls == 0);
+            CHECK(RUN(AT_FDCWD, path, O_CREAT | O_WRONLY, 0600) == -1 && errno == ENOENT && calls == (call == l_open_dp));
             memset(path + 12, 'x', 256); path[268] = 0;
             CHECK(RUN(AT_FDCWD, path, O_CREAT | O_WRONLY, 0600) == 71 && calls == 1);
             CHECK(RUN(AT_FDCWD, path, O_RDONLY, 0) == -1 && errno == ENOENT);

@@ -293,9 +293,10 @@ int replaced_open_dprotected_np(const char* path, int flags, int class, int dpfl
     mode_t mode = SHDW_OPEN_MODE(dpflags, flags);
     shdw_open_verdict_t verdict = ext ? shdw_open_verdict(&path, flags) : SHDW_OPEN_FORWARD;
 
+    // Keep protection-flag validation ahead of lookup without exposing the path.
     if(verdict == SHDW_OPEN_DENY) {
-        errno = ENOENT;
-        return -1;
+        path = "";
+        verdict = SHDW_OPEN_FORWARD;
     }
 
     return shdw_open_finish(verdict, SHDW_OPEN_CALL(flags, mode, original_open_dprotected_np, path, flags, class, dpflags));
