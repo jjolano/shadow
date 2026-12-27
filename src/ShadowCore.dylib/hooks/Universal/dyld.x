@@ -173,12 +173,12 @@ static BOOL shdw_loadcmd_name_is_suspicious(const char* name) {
     return NO;
 }
 
-// Replacement is a valid @rpath-form name with no suspicious token, and is
-// shorter than the shortest name we hide, so it always fits with NUL padding.
+// Replacement is a valid @rpath-form name with no suspicious token. The
+// capacity check below skips any name too short to hold it (e.g. "frida").
 static void shdw_hide_loadcmd_names_in_image(const struct mach_header* mh) {
     if(!mh || mh->magic != MH_MAGIC_64) return;
 
-    static const char kReplacement[] = "@rpath/A.framework/A";
+    static const char kReplacement[] = "@rpath/A";
     const struct load_command* lc =
         (const struct load_command*)((const char*)mh + sizeof(struct mach_header_64));
 
