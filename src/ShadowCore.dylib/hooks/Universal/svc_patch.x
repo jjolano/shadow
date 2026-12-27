@@ -350,7 +350,8 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
     }
 
 
-    if(cat == SHADW_RAW_CAT_PATH) {
+    if(cat == SHADW_RAW_CAT_PATH || cat == SHADW_RAW_CAT_PATH3I ||
+       cat == SHADW_RAW_CAT_PATHOFF) {
         const char* path = (const char*)a0;
 
         if(!path || !path[0]) {
@@ -395,6 +396,17 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
             return 0;
         }
 
+        // Metadata/xattr readers: the shared dispatch resubmits a denial as an
+        // absent operand; everything else (overlong names too) runs as issued.
+        if((int)sysno == SYS_chmod || (int)sysno == SYS_chown ||
+           (int)sysno == SYS_lchown || (int)sysno == SYS_truncate ||
+           (int)sysno == SYS_utimes || (int)sysno == SYS_getxattr ||
+           (int)sysno == SYS_listxattr) {
+            if(!shdw_at_path_create_denied(AT_FDCWD, path)) return 0;
+            if(!saved) return ENOENT;
+            goto forward;
+        }
+
         // Plain mkdir uses the shared create check, including its length gate.
         if((int)sysno == SYS_mkdir) {
             return shdw_at_path_create_denied(AT_FDCWD, path)
@@ -433,6 +445,14 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
 
         if(shdw_is_jb_probe(path)) {
             shdw_detector_detected("svc");
+        }
+
+        // Same forward as the plain-path metadata lane above.
+        if((int)sysno == SYS_fchmodat || (int)sysno == SYS_fchownat) {
+            int flags = (int)sysno == SYS_fchmodat && saved ? (int)saved[17] : 0;
+            if(!shdw_at_metadata_path_denied((int)a0, path, flags)) return 0;
+            if(!saved) return ENOENT;
+            goto forward;
         }
 
         BOOL creates = NO;

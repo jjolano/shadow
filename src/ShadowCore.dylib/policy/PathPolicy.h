@@ -16,6 +16,9 @@
 #ifndef AT_REMOVEDIR_DATALESS
 #define AT_REMOVEDIR_DATALESS 0x0100
 #endif
+#ifndef AT_SYMLINK_NOFOLLOW_ANY
+#define AT_SYMLINK_NOFOLLOW_ANY 0x0800
+#endif
 #define SHDW_IS_DIR_REMOVAL(flags) \
   ((flags) != 0 && ((flags) & ~(AT_REMOVEDIR | AT_REMOVEDIR_DATALESS)) == 0)
 
@@ -55,6 +58,9 @@ int shdw_at_create_path_length(int dirfd, const char *pathname);
 BOOL shdw_at_path_create_denied(int dirfd, const char *pathname);
 BOOL shdw_at_path_create_denied_nofollow(int dirfd, const char *pathname);
 
+// Metadata *at operations may reject any intermediate symlink before lookup.
+BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags);
+
 // Operand to submit in place of a denied rename or create-destination one, so
 // the kernel keeps its validation order: "" (absent), or under a read-only
 // parent an absent sibling built in `out` (PATH_MAX bytes), which answers
@@ -66,6 +72,11 @@ const char *shdw_absent_operand(int dirfd, const char *pathname, char *out);
 // write boundary. Overlong names forward.
 const char *shdw_rename_submit_path(int dirfd, const char *pathname,
                                     BOOL destination, char *out);
+
+// link/linkat destination operand: the absent operand when hidden or outside
+// the write boundary. Overlong names forward.
+const char *shdw_link_submit_destination(int dirfd, const char *pathname,
+                                         char *out);
 
 // An absolute operand replaced by "" must drop its (ignored) dirfd, or the
 // kernel would start validating it.

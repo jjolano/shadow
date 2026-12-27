@@ -2252,9 +2252,8 @@ static ssize_t replaced_getxattr(const char* path, const char* name, void* value
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(path, "getxattr", ext);
 
-    if(ext && (shdw_path_is_external_hidden(path) || [_shadow isCPathRestricted:path])) {
-        errno = ENOENT;
-        return -1;
+    if(ext && shdw_at_path_create_denied(AT_FDCWD, path)) {
+        path = "";
     }
 
     return original_getxattr(path, name, value, size, position, options);
@@ -2265,9 +2264,8 @@ static ssize_t replaced_listxattr(const char* path, char* namebuf, size_t size, 
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(path, "listxattr", ext);
 
-    if(ext && (shdw_path_is_external_hidden(path) || [_shadow isCPathRestricted:path])) {
-        errno = ENOENT;
-        return -1;
+    if(ext && shdw_at_path_create_denied(AT_FDCWD, path)) {
+        path = "";
     }
 
     return original_listxattr(path, namebuf, size, options);
@@ -2680,9 +2678,7 @@ static int replaced_link(const char* path1, const char* path2) {
     // source-first validation order (EPERM on a directory source, etc.).
     char absent[PATH_MAX];
     const char* submit1 = shdw_at_path_create_denied(AT_FDCWD, path1) ? "" : path1;
-    const char* submit2 = shdw_at_path_create_denied(AT_FDCWD, path2) ||
-        (!shdw_create_path_overlong(path2) && shdw_detector_c_write_path_denied(path2))
-        ? shdw_absent_operand(AT_FDCWD, path2, absent) : path2;
+    const char* submit2 = shdw_link_submit_destination(AT_FDCWD, path2, absent);
 
     return original_link(submit1, submit2);
 }
@@ -2764,10 +2760,7 @@ static int replaced_linkat(int dirfd1, const char* path1, int dirfd2, const char
 
     char absent[PATH_MAX];
     const char* submit1 = shdw_at_path_create_denied(dirfd1, path1) ? "" : path1;
-    const char* submit2 = shdw_at_path_create_denied(dirfd2, path2) ||
-        (path2 && path2[0] == '/' && !shdw_create_path_overlong(path2) &&
-         shdw_detector_c_write_path_denied(path2))
-        ? shdw_absent_operand(dirfd2, path2, absent) : path2;
+    const char* submit2 = shdw_link_submit_destination(dirfd2, path2, absent);
 
     return original_linkat(shdw_submit_dirfd(dirfd1, path1, submit1), submit1,
                            shdw_submit_dirfd(dirfd2, path2, submit2), submit2, flags);
@@ -2940,46 +2933,35 @@ static int replaced_mknodat(int dirfd, const char* path, mode_t mode, dev_t dev)
 
 static int (*original_utimensat)(int dirfd, const char* path, const struct timespec times[2], int flags);
 static int replaced_utimensat(int dirfd, const char* path, const struct timespec times[2], int flags) {
-    if(!isCallerExternal()) {
+    if(!isCallerExternal() || !shdw_at_metadata_path_denied(dirfd, path, flags)) {
         return original_utimensat(dirfd, path, times, flags);
     }
 
-    if(shdw_at_path_denied(dirfd, path)) {
-        return -1;
-    }
-
-    return original_utimensat(dirfd, path, times, flags);
+    return original_utimensat(shdw_submit_dirfd(dirfd, path, ""), "", times, flags);
 }
 
 static int (*original_fchmodat)(int dirfd, const char* path, mode_t mode, int flags);
 static int replaced_fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
-    if(!isCallerExternal()) {
+    if(!isCallerExternal() || !shdw_at_metadata_path_denied(dirfd, path, flags)) {
         return original_fchmodat(dirfd, path, mode, flags);
     }
 
-    if(shdw_at_path_denied(dirfd, path)) {
-        return -1;
-    }
-
-    return original_fchmodat(dirfd, path, mode, flags);
+    return original_fchmodat(shdw_submit_dirfd(dirfd, path, ""), "", mode, flags);
 }
 
 static int (*original_fchownat)(int dirfd, const char* path, uid_t owner, gid_t group, int flags);
 static int replaced_fchownat(int dirfd, const char* path, uid_t owner, gid_t group, int flags) {
-    if(!isCallerExternal()) {
+    if(!isCallerExternal() || !shdw_at_path_create_denied(dirfd, path)) {
         return original_fchownat(dirfd, path, owner, group, flags);
     }
 
-    if(shdw_at_path_denied(dirfd, path)) {
-        return -1;
-    }
-
-    return original_fchownat(dirfd, path, owner, group, flags);
+    return original_fchownat(shdw_submit_dirfd(dirfd, path, ""), "", owner, group, flags);
 }
 
 // --- Plain-path metadata mutators (Phase 1 gaps). One (path) or
-// (path, id/id) or (path, value...) shape, single-path policy, ENOENT on
-// denial — same contract as replaced_rmdir/pathconf above. fd variants use
+// (path, id/id) or (path, value...) shape, single-path policy. A denied
+// operand (hidden, or below a hidden non-directory) is submitted as "" so the
+// kernel keeps its argument validation order; overlong names forward. fd variants use
 // shdw_fd_path_restricted + EBADF like replaced_futimes above.
 // No external-hidden branch on the plain-path create/remove entrypoints
 // below (mknod/rmdir/unlink/remove): the
@@ -3049,22 +3031,20 @@ static int replaced_mkfifox_np(const char* pathname, filesec_t fsec) {
 
 static int (*original_chmod)(const char* pathname, mode_t mode);
 static int replaced_chmod(const char* pathname, mode_t mode) {
-    if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
-        return original_chmod(pathname, mode);
+    if(isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+        pathname = "";
     }
 
-    errno = ENOENT;
-    return -1;
+    return original_chmod(pathname, mode);
 }
 
 static int (*original_lchmod)(const char* pathname, mode_t mode);
 static int replaced_lchmod(const char* pathname, mode_t mode) {
-    if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
-        return original_lchmod(pathname, mode);
+    if(isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+        pathname = "";
     }
 
-    errno = ENOENT;
-    return -1;
+    return original_lchmod(pathname, mode);
 }
 
 static int (*original_fchmod)(int fd, mode_t mode);
@@ -3083,22 +3063,20 @@ static int replaced_fchmod(int fd, mode_t mode) {
 
 static int (*original_chown)(const char* pathname, uid_t owner, gid_t group);
 static int replaced_chown(const char* pathname, uid_t owner, gid_t group) {
-    if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
-        return original_chown(pathname, owner, group);
+    if(isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+        pathname = "";
     }
 
-    errno = ENOENT;
-    return -1;
+    return original_chown(pathname, owner, group);
 }
 
 static int (*original_lchown)(const char* pathname, uid_t owner, gid_t group);
 static int replaced_lchown(const char* pathname, uid_t owner, gid_t group) {
-    if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
-        return original_lchown(pathname, owner, group);
+    if(isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+        pathname = "";
     }
 
-    errno = ENOENT;
-    return -1;
+    return original_lchown(pathname, owner, group);
 }
 
 static int (*original_fchown)(int fd, uid_t owner, gid_t group);
@@ -3140,12 +3118,11 @@ static int replaced_mkfifo(const char* pathname, mode_t mode) {
 
 static int (*original_truncate)(const char* pathname, off_t length);
 static int replaced_truncate(const char* pathname, off_t length) {
-    if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
-        return original_truncate(pathname, length);
+    if(isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+        pathname = "";
     }
 
-    errno = ENOENT;
-    return -1;
+    return original_truncate(pathname, length);
 }
 
 static int (*original_ftruncate)(int fd, off_t length);
@@ -3223,12 +3200,11 @@ static int replaced_futimens(int fd, const struct timespec times[2]) {
 
 static int (*original_lutimes)(const char* pathname, const struct timeval times[2]);
 static int replaced_lutimes(const char* pathname, const struct timeval times[2]) {
-    if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
-        return original_lutimes(pathname, times);
+    if(isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+        pathname = "";
     }
 
-    errno = ENOENT;
-    return -1;
+    return original_lutimes(pathname, times);
 }
 
 // --- Phase 2: copy/clone (dual-path + fd-state coverage). A detector can
@@ -3456,22 +3432,20 @@ static long replaced_fpathconf(int fd, int name) {
 
 static int (*original_utimes)(const char* pathname, const struct timeval times[2]);
 static int replaced_utimes(const char* pathname, const struct timeval times[2]) {
-    if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
-        return original_utimes(pathname, times);
+    if(isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+        pathname = "";
     }
 
-    errno = ENOENT;
-    return -1;
+    return original_utimes(pathname, times);
 }
 
 static int (*original_utime)(const char* pathname, const struct utimbuf* times);
 static int replaced_utime(const char* pathname, const struct utimbuf* times) {
-    if(!isCallerExternal() || !(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname])) {
-        return original_utime(pathname, times);
+    if(isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+        pathname = "";
     }
 
-    errno = ENOENT;
-    return -1;
+    return original_utime(pathname, times);
 }
 
 static int (*original_futimes)(int fd, const struct timeval times[2]);
@@ -3729,8 +3703,8 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "renamex_np",             (void*)&replaced_renamex_np,               (void**)&original_renamex_np,               LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "renameatx_np",           (void*)&replaced_renameatx_np,             (void**)&original_renameatx_np,             LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "mkdirat",                (void*)&replaced_mkdirat,                  (void**)&original_mkdirat,                  LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
-    { "fchmodat",               (void*)&replaced_fchmodat,                 (void**)&original_fchmodat,                 LIBC,   LIBC },
-    { "fchownat",               (void*)&replaced_fchownat,                 (void**)&original_fchownat,                 LIBC,   0 },
+    { "fchmodat",               (void*)&replaced_fchmodat,                 (void**)&original_fchmodat,                 LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
+    { "fchownat",               (void*)&replaced_fchownat,                 (void**)&original_fchownat,                 LIBC,   0, SHDW_HOOK_FALLBACK_REBIND},
     { "rmdir",                  (void*)&replaced_rmdir,                    (void**)&original_rmdir,                    LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "pathconf",               (void*)&replaced_pathconf,                 (void**)&original_pathconf,                 LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "fpathconf",              (void*)&replaced_fpathconf,                (void**)&original_fpathconf,                LIBC,   LIBC },

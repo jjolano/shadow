@@ -60,8 +60,7 @@ awk -v def="$DEF" -v syscall="$SYSCALL" '
         rw["SYS_stat64"] = 1; rw["SYS_lstat64"] = 1
         rw["SYS_stat_extended"] = 1; rw["SYS_lstat_extended"] = 1
         rw["SYS_stat64_extended"] = 1; rw["SYS_lstat64_extended"] = 1
-        rw["SYS_getattrlist"] = 1; rw["SYS_getxattr"] = 1
-        rw["SYS_listxattr"] = 1; rw["SYS_readlink"] = 1
+        rw["SYS_getattrlist"] = 1; rw["SYS_readlink"] = 1
         rw["SYS_pathconf"] = 1; rw["SYS_fstatat"] = 1
         rw["SYS_fstatat64"] = 1; rw["SYS_execve"] = 1
         rw["SYS_open"] = 2; rw["SYS_open_extended"] = 2
@@ -304,7 +303,7 @@ done
 
 # These libc stubs refuse the inline patch on iOS 15 (measured on device);
 # without the rebind fallback they stay unhooked.
-for sym in mkfifo clonefile clonefileat fclonefileat; do
+for sym in mkfifo clonefile clonefileat fclonefileat fchmodat fchownat; do
     grep -Eq "^[[:space:]]*\\{ \"$sym\",.*SHDW_HOOK_FALLBACK_REBIND" "$LIBC" ||
         fail "libc descriptor $sym must keep the iOS-15 rebind fallback"
 done

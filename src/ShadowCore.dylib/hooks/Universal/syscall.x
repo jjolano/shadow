@@ -625,11 +625,47 @@ static long shdw_raw_getfsstat_filtered_count(int number, int flags, long rawCou
     return filtered;
 }
 
+// Metadata mutators and xattr readers: argument words after the path operand,
+// 0 for every other number.
+static int shdw_raw_metadata_words(int number) {
+    switch(number) {
+        case SYS_chmod: case SYS_utimes: case SYS_truncate: return 1;
+        case SYS_chown: case SYS_lchown: case SYS_fchmodat: return 2;
+        case SYS_listxattr: case SYS_fchownat: return 3;
+        case SYS_getxattr: return 5;
+        default: return 0;
+    }
+}
+
+// A hidden object (or anything below a hidden non-directory) is resubmitted as
+// an absent operand, so the kernel keeps its argument and length validation
+// order; overlong names forward. No after-success policy applies to these.
+static long shdw_raw_metadata(int number, int words, va_list args) {
+    BOOL at = number == SYS_fchmodat || number == SYS_fchownat;
+    int dirfd = at ? (int)va_arg(args, intptr_t) : AT_FDCWD;
+    const char* path = va_arg(args, const char*);
+    intptr_t word[5] = {0};
+    for(int i = 0; i < words; i++) word[i] = va_arg(args, intptr_t);
+
+    int flags = number == SYS_fchmodat ? (int)word[1] : 0;
+    const char* submit = shdw_at_metadata_path_denied(dirfd, path, flags) ? "" : path;
+    if(at) {
+        return original_syscall(number, shdw_submit_dirfd(dirfd, path, submit), submit,
+                                word[0], word[1], word[2]);
+    }
+    return original_syscall(number, submit, word[0], word[1], word[2], word[3], word[4]);
+}
+
 // Post-passthrough dispatch: inspection, policy, forwarding, and
 // after-success sanitization for the intercepted set. Shared by the syscall
 // and __syscall hooks; called only after the hook's own OR-chain passthrough
 // has run.
 static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
+    int metadata_words = ext ? shdw_raw_metadata_words(number) : 0;
+    if(metadata_words) {
+        return shdw_raw_metadata(number, metadata_words, args);
+    }
+
     // Read the decision args from a COPY so the forward trampoline below
     // still sees the full, unadvanced argument list.
     va_list inspect;
@@ -847,8 +883,7 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 if(number == SYS_link) {
                     char absent[PATH_MAX];
                     const char* submitFrom = shdw_at_path_create_denied(AT_FDCWD, from) ? "" : from;
-                    const char* submitTo = shdw_at_path_create_denied(AT_FDCWD, to)
-                        ? shdw_absent_operand(AT_FDCWD, to, absent) : to;
+                    const char* submitTo = shdw_link_submit_destination(AT_FDCWD, to, absent);
                     if(submitFrom != from || submitTo != to) {
                         va_end(inspect);
                         return original_syscall(number, submitFrom, submitTo);
@@ -890,8 +925,10 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 // the kernel keeps its flags/source-first validation order.
                 char absent[PATH_MAX];
                 const char* submitSrc = shdw_at_path_create_denied(srcfd, src) ? "" : src;
-                const char* submitDst = shdw_at_path_create_denied(dstfd, dst)
-                    ? shdw_absent_operand(dstfd, dst, absent) : dst;
+                const char* submitDst = number == SYS_linkat
+                    ? shdw_link_submit_destination(dstfd, dst, absent)
+                    : shdw_at_path_create_denied(dstfd, dst)
+                        ? shdw_absent_operand(dstfd, dst, absent) : dst;
                 if(submitSrc != src || submitDst != dst) {
                     int flags = (int)va_arg(inspect, intptr_t);
                     va_end(inspect);

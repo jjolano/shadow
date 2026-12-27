@@ -29,7 +29,8 @@ hooks += "\n".join(brace_body(libc, f"static {kind} (*original_{name})")
                                       ("int", "link"), ("int", "linkat"), ("int", "mknod"),
                                       ("int", "mknodat"), ("int", "fclonefileat"),
                                       ("int", "rename"), ("int", "renameat"),
-                                      ("int", "clonefileat")))
+                                      ("int", "clonefileat"), ("int", "chmod"), ("int", "fchmodat"),
+                                      ("int", "utimensat")))
 hooks += brace_body(lowlevel, "static int shdw_stub_openat_submit_fd(")
 hooks = re.sub(anchor_pattern("[_shadow isCPathRestricted:") + r"\s*(\*?\w+)\s*\]", r"is_restricted(\1)", hooks)
 stub_policy = brace_body(lowlevel, "static BOOL shdw_stub_open_policy_denied(")
@@ -39,8 +40,10 @@ create_length = brace_body(policy, "int shdw_at_create_path_length(")
 submit_helpers = "\n".join(brace_body(source, signature) for source, signature in (
     (policy, "BOOL shdw_at_path_create_denied("),
     (policy, "BOOL shdw_at_path_create_denied_nofollow("),
+    (policy, "BOOL shdw_at_metadata_path_denied("),
     (policy, "const char *shdw_absent_operand("),
     (policy, "const char *shdw_rename_submit_path("),
+    (policy, "const char *shdw_link_submit_destination("),
     ((CORE / "policy/PathPolicy.h").read_text(), "static inline int shdw_submit_dirfd("),
 ))
 
@@ -60,6 +63,7 @@ prefix = r'''
 typedef bool BOOL;
 #define YES true
 #define NO false
+#define AT_SYMLINK_NOFOLLOW_ANY 0x0800
 typedef void* test_filesec_t;
 #define filesec_t test_filesec_t
 #define shdw_stat64_t struct stat
@@ -76,7 +80,7 @@ static bool shdw_path_is_external_hidden_lexical(const char* path) { return unde
 static bool shdw_path_is_external_hidden(const char* path) { return under(path, "/hidden"); }
 static bool shdw_path_is_main_bundle_exempt(const char* path) { return under(path, "/bundle"); }
 static bool shdw_detector_c_write_path_denied(const char* path) { return under(path, "/nowrite"); }
-static bool shdw_detector_c_write_path_at_denied(int dirfd, const char* path) { (void)dirfd; return under(path, "/nowrite"); }
+static bool shdw_detector_c_write_path_at_denied(int dirfd, const char* path) { return dirfd == 45 || under(path, "/nowrite"); }
 static const char* shdw_libc_try_rewrite(const char* path) { (void)path; return "/absent"; }
 
 static shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd, const char* path, char* out, size_t len) {
@@ -90,7 +94,8 @@ static bool shdw_at_path_denied(int dirfd, const char* path) {
     if(shdw_resolve_dirfd_path(dirfd, path, parent, sizeof(parent)) == SHADW_DIRFD_ABSOLUTE) {
         snprintf(parent, sizeof(parent), "%s", path);
     }
-    bool denied = under(parent, "/hidden") || is_restricted(parent);
+    bool denied = under(parent, "/hidden") || is_restricted(parent) ||
+                  under(parent, "/ok/hiddenlink/child");
     if(denied) errno = ENOENT;
     return denied;
 }
@@ -136,9 +141,21 @@ static int create_stat(const char *path, struct stat *st) {
     else { errno = ENOENT; return -1; }
     return 0;
 }
+static int create_fstatat(int fd, const char *path, struct stat *st, int flags) {
+    (void)fd; assert(flags == AT_SYMLINK_NOFOLLOW);
+    if(!strcmp(path, "/hidden/link") || !strcmp(path, "/ok/link") ||
+       !strcmp(path, "/ok/hiddenlink")) {
+        memset(st, 0, sizeof(*st)); st->st_mode = S_IFLNK; return 0;
+    }
+    return create_stat(path, st);
+}
+#define fstatat(...) create_fstatat(__VA_ARGS__)
 static BOOL shdw_path_is_external_hidden_metadata(const char *p) { return under(p, "/hidden"); }
 static BOOL shdw_path_ruleset_denied_nofollow(const char *p) { return is_restricted(p); }
-static BOOL shdw_at_path_denied_nofollow_positive(int d, const char *p) { return shdw_at_path_denied(d, p); }
+static BOOL shdw_at_path_denied_nofollow_positive(int d, const char *p) {
+    if(!strcmp(p, "/ok/hiddenlink")) return NO;
+    return shdw_at_path_denied(d, p);
+}
 static int shdw_at_path_mkdir_denied_errno(int d, const char *p) { (void)d; return under(p, "/hidden/ro") ? EROFS : ENOENT; }
 #define stat(...) create_stat(__VA_ARGS__)
 '''
@@ -180,7 +197,7 @@ static int o_link(const char *src, const char *dst) {
     assert(!dst[0]); errno = !strcmp(src, "/directory") ? EPERM : ENOENT; return -1;
 }
 static int o_linkat(int srcfd, const char *src, int dstfd, const char *dst, int flags) {
-    (void)srcfd; (void)flags; assert(dstfd == AT_FDCWD && !dst[0]);
+    (void)srcfd; (void)flags; assert((dstfd == AT_FDCWD || dstfd == 45) && !dst[0]);
     errno = !strcmp(src, "/directory") ? EPERM : ENOENT; return -1;
 }
 static int o_mknod(const char *path, mode_t mode, dev_t dev) {
@@ -206,6 +223,20 @@ static int o_renameat(int fromfd, const char *from, int tofd, const char *to) {
 static int o_rename(const char *from, const char *to) { return o_renameat(AT_FDCWD, from, AT_FDCWD, to); }
 static int o_clonefileat(int fromfd, const char *from, int tofd, const char *to, uint32_t flags) {
     (void)flags; return o_renameat(fromfd, from, tofd, to);
+}
+static int o_chmod(const char *path, mode_t mode) { (void)mode; from_ptr = path; return 0; }
+static int o_fchmodat(int fd, const char *path, mode_t mode, int flags) {
+    (void)mode; seen_fromfd = fd; from_ptr = path;
+    if(!path[0]) { errno = ENOENT; return -1; }
+    if((flags & AT_SYMLINK_NOFOLLOW_ANY) &&
+       (!strcmp(path, "/hidden/link/child") || !strcmp(path, "/ok/link/child") ||
+        !strcmp(path, "/ok/hiddenlink/child"))) {
+        errno = ELOOP; return -1;
+    }
+    return 0;
+}
+static int o_utimensat(int fd, const char *path, const struct timespec times[2], int flags) {
+    (void)times; return o_fchmodat(fd, path, 0, flags);
 }
 static FILE* o_freopen(const char* path, const char* m, FILE* s) {
     (void)s;
@@ -309,6 +340,8 @@ int main(void) {
     original_fclonefileat = o_fclonefileat;
     original_rename = o_rename; original_renameat = o_renameat;
     original_clonefileat = o_clonefileat;
+    original_chmod = o_chmod; original_fchmodat = o_fchmodat;
+    original_utimensat = o_utimensat;
     memcpy(path, "/hidden/file/", 13);
     memset(path + 13, 'x', 256); path[269] = 0;
     external = true; calls = closed = 0;
@@ -347,6 +380,24 @@ int main(void) {
     assert(!seen_from[0] && !strcmp(seen_to, "/hidden/ro/\1"));
     replaced_rename("/hidden/ro/..", "/ok/x");
     assert(!seen_from[0]);
+    // Write boundary applies to a dirfd-relative link destination too.
+    assert(replaced_linkat(AT_FDCWD, "/ok/file", 45, "relative", 0) == -1 && errno == ENOENT);
+    // Metadata: hidden non-directory parent is absent; overlong names forward.
+    replaced_chmod("/hidden/file/child", 0);
+    assert(!from_ptr[0]);
+    replaced_fchmodat(-99, "/hidden/file/child", 0, 0);
+    assert(seen_fromfd == AT_FDCWD && !from_ptr[0]);
+    replaced_fchmodat(-99, "/hidden/file/child", 0, AT_SYMLINK_NOFOLLOW_ANY);
+    assert(seen_fromfd == AT_FDCWD && !from_ptr[0]);
+    assert(replaced_fchmodat(AT_FDCWD, "/hidden/link/child", 0, AT_SYMLINK_NOFOLLOW_ANY) == -1 && errno == ENOENT);
+    assert(replaced_fchmodat(AT_FDCWD, "/ok/link/child", 0, AT_SYMLINK_NOFOLLOW_ANY) == -1 && errno == ELOOP);
+    assert(replaced_fchmodat(AT_FDCWD, "/ok/hiddenlink/child", 0, AT_SYMLINK_NOFOLLOW_ANY) == -1 && errno == ELOOP);
+    assert(replaced_utimensat(AT_FDCWD, "/hidden/link/child", NULL, AT_SYMLINK_NOFOLLOW_ANY) == -1 && errno == ENOENT);
+    assert(replaced_utimensat(AT_FDCWD, "/ok/link/child", NULL, AT_SYMLINK_NOFOLLOW_ANY) == -1 && errno == ELOOP);
+    assert(replaced_utimensat(AT_FDCWD, "/ok/hiddenlink/child", NULL, AT_SYMLINK_NOFOLLOW_ANY) == -1 && errno == ELOOP);
+    memcpy(overlong, "/ok/", 4); memset(overlong + 4, 'x', 256); overlong[260] = 0;
+    replaced_chmod(overlong, 0);
+    assert(from_ptr == overlong);
     assert(shdw_stub_openat_submit_fd(-99, path, "") == AT_FDCWD);
     assert(shdw_stub_openat_submit_fd(-99, "relative", "") == -99);
     assert(shdw_stub_openat_submit_fd(-99, path, path) == -99);
@@ -418,7 +469,7 @@ with tempfile.TemporaryDirectory(prefix="shadow-open-family-") as tmp:
     test, executable = Path(tmp) / "test.c", Path(tmp) / "test"
     test.write_text(prefix + rules + "\n" + stub_policy + "\n" + create_fakes +
                     create_policy + "\n" + create_length + "\n" + submit_helpers +
-                    "\n#undef stat\n#undef strlcpy\n#undef pthread_setcancelstate\n" + hooks + suffix)
+                    "\n#undef stat\n#undef fstatat\n#undef strlcpy\n#undef pthread_setcancelstate\n" + hooks + suffix)
     subprocess.run([os.environ.get("CC", "cc"), "-D_GNU_SOURCE", "-std=gnu11", "-Wall", "-Wextra",
                     str(test), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True)

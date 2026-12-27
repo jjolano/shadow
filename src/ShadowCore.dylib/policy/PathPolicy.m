@@ -1435,6 +1435,44 @@ BOOL shdw_at_path_create_denied_nofollow(int dirfd, const char *pathname) {
   return shdw_at_path_create_denied_impl(dirfd, pathname, YES);
 }
 
+BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags) {
+  if (!(flags & AT_SYMLINK_NOFOLLOW_ANY) || !pathname || !pathname[0])
+    return shdw_at_path_create_denied(dirfd, pathname);
+
+  size_t length = strnlen(pathname, PATH_MAX);
+  if (length == PATH_MAX)
+    return NO;
+  char prefix[PATH_MAX];
+  memcpy(prefix, pathname, length + 1);
+  int saved_errno = errno;
+  BOOL symlink = NO, denied = NO;
+  SHADOW_INTERNAL_SCOPE {
+    for (char *p = prefix + 1; *p; p++) {
+      if (*p != '/' || p[-1] == '/')
+        continue;
+      char *next = p + 1;
+      while (*next == '/')
+        next++;
+      if (!*next)
+        break;
+      *p = '\0';
+      struct stat st;
+      int status = fstatat(dirfd, prefix, &st, AT_SYMLINK_NOFOLLOW);
+      if (status == 0 && S_ISLNK(st.st_mode)) {
+        symlink = YES;
+        denied = shdw_at_path_denied_nofollow_positive(dirfd, prefix);
+      }
+      *p = '/';
+      if (status != 0 || symlink)
+        break;
+      if (!S_ISDIR(st.st_mode))
+        break;
+    }
+  }
+  errno = denied ? ENOENT : saved_errno;
+  return symlink ? denied : shdw_at_path_create_denied(dirfd, pathname);
+}
+
 const char *shdw_absent_operand(int dirfd, const char *pathname, char *out) {
   // "" is answered ENOENT before the parent mount is consulted, so a
   // read-only parent needs a real spelling under it.
@@ -1465,6 +1503,15 @@ const char *shdw_rename_submit_path(int dirfd, const char *pathname,
                                     BOOL destination, char *out) {
   if (shdw_at_path_create_denied_nofollow(dirfd, pathname) ||
       (destination && !shdw_create_path_overlong(pathname) &&
+       shdw_detector_c_write_path_at_denied(dirfd, pathname)))
+    return shdw_absent_operand(dirfd, pathname, out);
+  return pathname;
+}
+
+const char *shdw_link_submit_destination(int dirfd, const char *pathname,
+                                         char *out) {
+  if (shdw_at_path_create_denied(dirfd, pathname) ||
+      (!shdw_create_path_overlong(pathname) &&
        shdw_detector_c_write_path_at_denied(dirfd, pathname)))
     return shdw_absent_operand(dirfd, pathname, out);
   return pathname;

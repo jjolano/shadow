@@ -780,8 +780,7 @@ static const char* shdw_stub_mutation_submit_path(const char* path, BOOL ext) {
 
 int (*original___chmod)(const char* path, mode_t mode);
 int replaced___chmod(const char* path, mode_t mode) {
-    BOOL ext = isCallerExternal();
-    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    const char* submit = isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, path) ? "" : path;
     return original___chmod(submit, mode);
 }
 
@@ -816,8 +815,7 @@ int replaced___mkfifo_extended(const char* path, uid_t uid, gid_t gid, int mode,
 
 int (*original___lchown)(const char* path, uid_t uid, gid_t gid);
 int replaced___lchown(const char* path, uid_t uid, gid_t gid) {
-    BOOL ext = isCallerExternal();
-    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    const char* submit = isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, path) ? "" : path;
     return original___lchown(submit, uid, gid);
 }
 
