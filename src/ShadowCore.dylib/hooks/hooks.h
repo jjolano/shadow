@@ -481,6 +481,7 @@ typedef enum {
   SHADW_RAW_CAT_KEVENT,    // kevent EVFILT_PROC liveness probe (ESRCH)
   SHADW_RAW_CAT_KEVENT64,  // kevent64 EVFILT_PROC liveness probe (ESRCH)
   SHADW_RAW_CAT_GETFSSTAT, // raw getfsstat(64) after-success mount filter
+  SHADW_RAW_CAT_FSGETPATH, // raw fsgetpath(ext) after-success path filter
   SHADW_RAW_CAT_PROCINFO, // raw proc_info(2) region-path after-success sanitize
   SHADW_RAW_CAT_STATFS,   // raw statfs64 single-mount filter
   SHADW_RAW_CAT_FSTATFS,  // raw fstatfs64(fd, buf) single-mount filter
@@ -634,6 +635,8 @@ extern int (*original_openx_np)(const char *pathname, int oflag,
                                 filesec_t filesec);
 extern int replaced_openx_np(const char *pathname, int oflag,
                              filesec_t filesec);
+extern int (*original_open_with_subsystem)(const char *pathname, int oflag);
+extern int replaced_open_with_subsystem(const char *pathname, int oflag);
 extern int (*original_open_dollar_nocancel)(const char *pathname, int oflag,
                                             ...);
 extern int replaced_open_dollar_nocancel(const char *pathname, int oflag, ...);
@@ -732,6 +735,14 @@ extern int (*original___lstat64_extended)(const char *path, void *buf,
 extern int replaced___lstat64_extended(const char *path, void *buf,
                                        void *xsecurity,
                                        void *xsecurity_size);
+extern int (*original___fstat_extended)(int fd, void *buf, void *xsecurity,
+                                        void *xsecurity_size);
+extern int replaced___fstat_extended(int fd, void *buf, void *xsecurity,
+                                     void *xsecurity_size);
+extern int (*original___fstat64_extended)(int fd, void *buf, void *xsecurity,
+                                          void *xsecurity_size);
+extern int replaced___fstat64_extended(int fd, void *buf, void *xsecurity,
+                                       void *xsecurity_size);
 extern int (*original___getattrlist)(const char *path,
                                      struct attrlist *attrList, void *attrBuf,
                                      size_t attrBufSize,
@@ -790,6 +801,22 @@ extern int (*original_removefileat)(int fd, const char *path,
 extern int replaced_removefileat(int fd, const char *path,
                                  removefile_state_t state,
                                  removefile_flags_t flags);
+extern int (*original___removefile_tree_walker)(char **trees,
+                                                removefile_state_t state);
+extern int replaced___removefile_tree_walker(char **trees,
+                                             removefile_state_t state);
+extern int (*original___removefile_tree_walker_slim)(const char *path,
+                                                     removefile_state_t state);
+extern int replaced___removefile_tree_walker_slim(const char *path,
+                                                  removefile_state_t state);
+extern int (*original___removefile_rename_unlink)(const char *path,
+                                                  removefile_state_t state);
+extern int replaced___removefile_rename_unlink(const char *path,
+                                               removefile_state_t state);
+extern int (*original___removefile_sunlink)(const char *path,
+                                            removefile_state_t state);
+extern int replaced___removefile_sunlink(const char *path,
+                                         removefile_state_t state);
 extern int (*original_stat64)(const char *pathname, shdw_stat64_t *buf);
 extern int replaced_stat64(const char *pathname, shdw_stat64_t *buf);
 extern int (*original_lstat64)(const char *pathname, shdw_stat64_t *buf);
@@ -841,6 +868,15 @@ extern int (*original_proc_pidinfo)(int pid, int flavor, uint64_t arg,
                                     void *buffer, int buffersize);
 extern int replaced_proc_pidinfo(int pid, int flavor, uint64_t arg,
                                  void *buffer, int buffersize);
+extern int (*original_proc_pidfdinfo)(int pid, int fd, int flavor,
+                                      void *buffer, int buffersize);
+extern int replaced_proc_pidfdinfo(int pid, int fd, int flavor, void *buffer,
+                                   int buffersize);
+extern int (*original_proc_pidfileportinfo)(int pid, uint32_t fileport,
+                                            int flavor, void *buffer,
+                                            int buffersize);
+extern int replaced_proc_pidfileportinfo(int pid, uint32_t fileport, int flavor,
+                                         void *buffer, int buffersize);
 extern int (*original_proc_name)(int pid, void *buffer, uint32_t buffersize);
 extern int replaced_proc_name(int pid, void *buffer, uint32_t buffersize);
 extern int (*original_proc_listpidspath)(uint32_t type, uint32_t typeinfo,

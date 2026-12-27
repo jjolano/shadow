@@ -698,6 +698,26 @@ int replaced___lstat64_extended(const char* path, void* buf, void* xsecurity, vo
     return shdw_stub_stat_extended(path, buf, xsecurity, xsecurity_size, original___lstat64_extended, ext, YES, 144);
 }
 
+int (*original___fstat_extended)(int fd, void* buf, void* xsecurity, void* xsecurity_size);
+int replaced___fstat_extended(int fd, void* buf, void* xsecurity, void* xsecurity_size) {
+    BOOL ext = isCallerExternal();
+    if(ext && shdw_fd_visible_path_restricted(fd)) {
+        errno = EBADF;
+        return -1;
+    }
+    return original___fstat_extended(fd, buf, xsecurity, xsecurity_size);
+}
+
+int (*original___fstat64_extended)(int fd, void* buf, void* xsecurity, void* xsecurity_size);
+int replaced___fstat64_extended(int fd, void* buf, void* xsecurity, void* xsecurity_size) {
+    BOOL ext = isCallerExternal();
+    if(ext && shdw_fd_visible_path_restricted(fd)) {
+        errno = EBADF;
+        return -1;
+    }
+    return original___fstat64_extended(fd, buf, xsecurity, xsecurity_size);
+}
+
 int (*original___getattrlist)(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options);
 int replaced___getattrlist(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options) {
     BOOL ext = isCallerExternal();
@@ -859,6 +879,81 @@ int replaced_removefileat(int fd, const char* path, removefile_state_t state, re
         return original_removefile("", state, flags);
     }
     return original_removefileat(fd, path, state, flags);
+}
+
+// libremovefile private entrypoints share the public removefile policy for
+// callers reaching them directly by symbol. Failures populate the state's
+// errno field exactly like the library's own ENOENT path so a state-reading
+// caller sees the same absent-object shape; errno mirrors it for direct
+// callers.
+static BOOL shdw_removefile_private_denied(const char* path) {
+    return path && path[0] &&
+           (shdw_path_is_external_hidden(path) || [_shadow isCPathRestricted:path]);
+}
+
+static void shdw_removefile_private_deny(removefile_state_t state) {
+    int err = ENOENT;
+    if(state) {
+        removefile_state_set(state, REMOVEFILE_STATE_ERRNO, &err);
+    }
+    errno = ENOENT;
+}
+
+int (*original___removefile_tree_walker)(char** trees, removefile_state_t state);
+int replaced___removefile_tree_walker(char** trees, removefile_state_t state) {
+    if(isCallerExternal() && trees) {
+        for(char** p = trees; *p; p++) {
+            if(shdw_removefile_private_denied(*p)) {
+                shdw_removefile_private_deny(state);
+                return -1;
+            }
+        }
+    }
+    return original___removefile_tree_walker(trees, state);
+}
+
+int (*original___removefile_tree_walker_slim)(const char* path, removefile_state_t state);
+int replaced___removefile_tree_walker_slim(const char* path, removefile_state_t state) {
+    if(isCallerExternal() && shdw_removefile_private_denied(path)) {
+        shdw_removefile_private_deny(state);
+        return -1;
+    }
+    return original___removefile_tree_walker_slim(path, state);
+}
+
+int (*original___removefile_rename_unlink)(const char* path, removefile_state_t state);
+int replaced___removefile_rename_unlink(const char* path, removefile_state_t state) {
+    if(isCallerExternal() && shdw_removefile_private_denied(path)) {
+        shdw_removefile_private_deny(state);
+        return -1;
+    }
+    return original___removefile_rename_unlink(path, state);
+}
+
+int (*original___removefile_sunlink)(const char* path, removefile_state_t state);
+int replaced___removefile_sunlink(const char* path, removefile_state_t state) {
+    if(isCallerExternal() && shdw_removefile_private_denied(path)) {
+        shdw_removefile_private_deny(state);
+        return -1;
+    }
+    return original___removefile_sunlink(path, state);
+}
+
+int (*original_open_with_subsystem)(const char* pathname, int oflag);
+int replaced_open_with_subsystem(const char* pathname, int oflag) {
+    // Stock open_with_subsystem rejects O_CREAT with EINVAL before any path
+    // lookup; keep that argument-validation shape ahead of path policy.
+    if(oflag & O_CREAT) {
+        return original_open_with_subsystem(pathname, oflag);
+    }
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(pathname, "open", ext);
+    shdw_open_verdict_t verdict = ext ? shdw_open_verdict(pathname, oflag) : SHDW_OPEN_FORWARD;
+    if(verdict == SHDW_OPEN_DENY) {
+        errno = ENOENT;
+        return -1;
+    }
+    return shdw_open_finish(verdict, original_open_with_subsystem(pathname, oflag));
 }
 
 void shdw_universal_low_level_c(SHDWHookSession* hooks) {

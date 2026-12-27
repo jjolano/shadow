@@ -114,6 +114,14 @@ SHADW_RAWSYSCALL(SYS_getdirentries, DIRENT, GETDIRENTRIES, 0, 0)
 // mount filter the wrappers use (shdw_filter_mounts).
 SHADW_RAWSYSCALL(SYS_getfsstat, GETFSSTAT, GETFSSTAT, 0, 0)
 SHADW_RAWSYSCALL(SYS_getfsstat64, GETFSSTAT, GETFSSTAT, 0, 0)
+// fsgetpath(buf, bufsize, fsid, objid) / fsgetpath_ext(..., options): return
+// the path of an object named by (fsid, objid), so there is no caller path to
+// pre-screen; classify the kernel-returned path after success with the shared
+// external-hidden/ruleset predicate and clear it on a hidden hit.
+#ifdef SYS_fsgetpath_ext
+SHADW_RAWSYSCALL(SYS_fsgetpath_ext, FSGETPATH, FSGETPATHEXT, 0, 0)
+#endif
+SHADW_RAWSYSCALL(SYS_fsgetpath, FSGETPATH, FSGETPATH, 0, 0)
 // getattrlistbulk(dirfd, attrList, attrBuf, attrBufSize, flags): the raw
 // directory-enumeration syscall the libc getattrlistbulk wrapper filters.
 // Without this entry a direct syscall(SYS_getattrlistbulk, ...) bypasses the

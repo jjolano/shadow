@@ -92,6 +92,11 @@ BOOL shdw_path_is_external_hidden_lexical(const char *path);
 // must hide. Used by the verify-after-use helpers.
 BOOL shdw_resolved_spelling_hidden(const char *canon);
 
+// Hidden-path verdict for a path a kernel id→path lookup returned
+// (fsgetpath/fsgetpath_ext): canonical-spelling hidden set OR ruleset,
+// own-bundle exempt. Total (NULL-safe); leaves errno unchanged.
+BOOL shdw_returned_path_hidden(const char *path);
+
 // Verify-after-use for the alias TOCTOU window: the pre-call verdict names
 // the request spelling, but a detector-owned symlink can flip before the
 // kernel resolves. These re-sample THROUGH THE KERNEL after success and
@@ -208,6 +213,9 @@ BOOL shdw_region_backing_path_hidden(const char *path);
 // libproc's proc_pidinfo issues; the PATHINFO flavors embed the region's
 // backing vnode path.
 #define SHADOW_PROC_INFO_CALL_PIDINFO 0x2
+#define SHADOW_PROC_INFO_CALL_PIDFDINFO 0x3
+#define SHADOW_PROC_INFO_CALL_PIDFILEPORTINFO 0x6
+#define SHADOW_PROC_PIDFDVNODEPATHINFO 2
 #define SHADOW_PROC_PIDVNODEPATHINFO 9
 #define SHADOW_PROC_PIDREGIONPATHINFO 8
 #define SHADOW_PROC_PIDREGIONPATHINFO2 22
@@ -233,6 +241,13 @@ void shdw_region_path_result_sanitize(int flavor, void *buffer, int buffersize);
 // records are left untouched. Callers gate on isCallerExternal() + own pid
 // at the hook site.
 void shdw_vnodepath_result_sanitize(void *buffer, int buffersize);
+
+// Clears the embedded vnode path of a proc_pidfdinfo/proc_pidfileportinfo
+// PROC_PIDFDVNODEPATHINFO result whose object the shared predicates hide,
+// presenting the un-named shape instead of exposing the hidden path. Buffers
+// too small to hold the record are left untouched. Callers gate on
+// isCallerExternal() at the hook site.
+void shdw_fdinfo_path_result_sanitize(void *buffer, int buffersize);
 
 // Reshapes a filtered jailbreak bind-mount record into the covering rootfs
 // record (name/type fields; geometry left as the kernel answered). Returns NO

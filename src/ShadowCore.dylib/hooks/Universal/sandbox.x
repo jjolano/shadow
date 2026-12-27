@@ -373,7 +373,8 @@ static int replaced_fcntl(int fd, int cmd, ...) {
             // spelling. Internal F_GETPATH calls in PathPolicy bypass this
             // branch through isCallerExternal(). Own-bundle paths are
             // exempt, mirroring the open/stat siblings.
-            if(result == 0 && !shdw_path_is_main_bundle_exempt((const char *) arg) && [_shadow isCPathRestricted:(const char *) arg]) {
+            if(result == 0 && !shdw_path_is_main_bundle_exempt((const char *) arg) &&
+               (shdw_resolved_spelling_hidden((const char *) arg) || [_shadow isCPathRestricted:(const char *) arg])) {
                 errno = ENOENT;
                 return -1;
             }

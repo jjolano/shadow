@@ -3473,6 +3473,111 @@ static int replaced_getdirentries64(int fd, char* buf, int nbytes, long* basep) 
     errno = result_errno;
     return result;
 }
+// Private/path-returning metadata APIs that bypass the public stat/open hooks
+// through libc-internal direct bindings: same external-hidden/ruleset policy
+// (own bundle exempt) as the public surfaces they mirror.
+typedef int (*shdw_statx_fn)(const char*, struct stat*, filesec_t);
+static int shdw_statx_policy(shdw_statx_fn original, const char* pathname, struct stat* buf, filesec_t fsec, BOOL nofollow, BOOL ext) {
+    if(!ext || shdw_at_path_bundle_exempt(AT_FDCWD, pathname)) {
+        return original(pathname, buf, fsec);
+    }
+    if(nofollow ? shdw_at_path_denied_nofollow(AT_FDCWD, pathname)
+                : shdw_at_path_denied(AT_FDCWD, pathname)) {
+        return -1;
+    }
+    return original(pathname, buf, fsec);
+}
+static int (*original_statx_np)(const char*, struct stat*, filesec_t);
+static int replaced_statx_np(const char* pathname, struct stat* buf, filesec_t fsec) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(pathname, "statx_np", ext);
+    return shdw_statx_policy(original_statx_np, pathname, buf, fsec, NO, ext);
+}
+static int (*original_lstatx_np)(const char*, struct stat*, filesec_t);
+static int replaced_lstatx_np(const char* pathname, struct stat* buf, filesec_t fsec) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(pathname, "lstatx_np", ext);
+    return shdw_statx_policy(original_lstatx_np, pathname, buf, fsec, YES, ext);
+}
+static int (*original_fstatx_np)(int, struct stat*, filesec_t);
+static int replaced_fstatx_np(int fd, struct stat* buf, filesec_t fsec) {
+    if(isCallerExternal() && shdw_fd_visible_path_restricted(fd)) {
+        errno = EBADF;
+        return -1;
+    }
+    return original_fstatx_np(fd, buf, fsec);
+}
+
+static int (*original_dirstat_np)(const char*, int, void*, size_t);
+static int replaced_dirstat_np(const char* pathname, int flags, void* ds, size_t ds_size) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(pathname, "dirstat_np", ext);
+    if(ext && !shdw_at_path_bundle_exempt(AT_FDCWD, pathname) &&
+       shdw_at_path_denied(AT_FDCWD, pathname)) {
+        return -1;
+    }
+    return original_dirstat_np(pathname, flags, ds, ds_size);
+}
+static int (*original_dirstatat_np)(int, const char*, int, void*, size_t);
+static int replaced_dirstatat_np(int dirfd, const char* pathname, int flags, void* ds, size_t ds_size) {
+    BOOL ext = isCallerExternal();
+    SHADOW_TRIP(pathname, "dirstatat_np", ext);
+    if(ext && !shdw_at_path_bundle_exempt(dirfd, pathname) &&
+       shdw_at_path_denied(dirfd, pathname)) {
+        return -1;
+    }
+    return original_dirstatat_np(dirfd, pathname, flags, ds, ds_size);
+}
+
+static ssize_t shdw_fsgetpath_finish(char* buf, size_t buflen, ssize_t result) {
+    if(result < 0 || !buf || buflen == 0) {
+        return result;
+    }
+    size_t len = (size_t) result;
+    if(len > buflen) {
+        len = buflen;
+    }
+    if(len > 0 && strnlen(buf, len) < len && shdw_returned_path_hidden(buf)) {
+        memset(buf, 0, len);
+        errno = ENOENT;
+        return -1;
+    }
+    return result;
+}
+static ssize_t (*original_fsgetpath)(char*, size_t, fsid_t*, uint64_t);
+static ssize_t replaced_fsgetpath(char* buf, size_t buflen, fsid_t* fsid, uint64_t objid) {
+    if(!isCallerExternal()) {
+        return original_fsgetpath(buf, buflen, fsid, objid);
+    }
+    return shdw_fsgetpath_finish(buf, buflen, original_fsgetpath(buf, buflen, fsid, objid));
+}
+static ssize_t (*original_fsgetpath_ext)(char*, size_t, fsid_t*, uint64_t, uint32_t);
+static ssize_t replaced_fsgetpath_ext(char* buf, size_t buflen, fsid_t* fsid, uint64_t objid, uint32_t options) {
+    if(!isCallerExternal()) {
+        return original_fsgetpath_ext(buf, buflen, fsid, objid, options);
+    }
+    return shdw_fsgetpath_finish(buf, buflen,
+        original_fsgetpath_ext(buf, buflen, fsid, objid, options));
+}
+
+static errno_t (*original_realpath_np)(int, char*);
+static errno_t replaced_realpath_np(int fd, char* buff) {
+    if(!isCallerExternal() || !buff) {
+        return original_realpath_np(fd, buff);
+    }
+    errno_t err = original_realpath_np(fd, buff);
+    if(err) {
+        return err;
+    }
+    size_t len = strnlen(buff, PATH_MAX);
+    if(len < PATH_MAX && shdw_returned_path_hidden(buff)) {
+        memset(buff, 0, len + 1);
+        errno = ENOENT;
+        return ENOENT;
+    }
+    return 0;
+}
+
 // Per-row install behavior that used to live in separate symbol-name lists.
 enum {
     SHDW_HOOK_FALLBACK_REBIND = 1 << 0, // inline refusal -> rebind existing imports
@@ -3524,6 +3629,11 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "fstatvfs",               (void*)&replaced_fstatvfs,                 (void**)&original_fstatvfs,                 LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "stat",                   (void*)&replaced_stat,                     (void**)&original_stat,                     METADATA, METADATA },
     { "lstat",                  (void*)&replaced_lstat,                    (void**)&original_lstat,                    METADATA, METADATA },
+    { "statx_np",               (void*)&replaced_statx_np,                 (void**)&original_statx_np,                 LIBC,   0, SHDW_HOOK_FALLBACK_REBIND},
+    { "lstatx_np",              (void*)&replaced_lstatx_np,                (void**)&original_lstatx_np,                LIBC,   0, SHDW_HOOK_FALLBACK_REBIND},
+    { "fstatx_np",              (void*)&replaced_fstatx_np,                (void**)&original_fstatx_np,                LIBC,   0, SHDW_HOOK_FALLBACK_REBIND},
+    { "dirstat_np",             (void*)&replaced_dirstat_np,               (void**)&original_dirstat_np,               LIBC,   0, SHDW_HOOK_FALLBACK_REBIND},
+    { "dirstatat_np",           (void*)&replaced_dirstatat_np,             (void**)&original_dirstatat_np,             LIBC,   0, SHDW_HOOK_FALLBACK_REBIND},
     { "faccessat",              (void*)&replaced_faccessat,                (void**)&original_faccessat,                METADATA, METADATA },
     { "readdir_r",              (void*)&replaced_readdir_r,                (void**)&original_readdir_r,                LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "readdir",                (void*)&replaced_readdir,                  (void**)&original_readdir,                  LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
@@ -3628,6 +3738,9 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "CFPreferencesCopyMultiple", (void*)&replaced_CFPreferencesCopyMultiple, (void**)&original_CFPreferencesCopyMultiple, LIBC, LIBC },
     { "CFPreferencesAppSynchronize", (void*)&replaced_CFPreferencesAppSynchronize, (void**)&original_CFPreferencesAppSynchronize, LIBC, 0 },
     { "getfsstat",              (void*)&replaced_getfsstat,                (void**)&original_getfsstat,                LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
+    { "fsgetpath",              (void*)&replaced_fsgetpath,                (void**)&original_fsgetpath,                LIBC,   0, SHDW_HOOK_FALLBACK_REBIND},
+    { "fsgetpath_ext",          (void*)&replaced_fsgetpath_ext,            (void**)&original_fsgetpath_ext,            LIBC,   0, SHDW_HOOK_FALLBACK_REBIND},
+    { "realpath_np",            (void*)&replaced_realpath_np,              (void**)&original_realpath_np,              LIBC,   0, SHDW_HOOK_FALLBACK_REBIND},
     { "fstat",                  (void*)&replaced_fstat,                    (void**)&original_fstat,                    LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "fstatat",                (void*)&replaced_fstatat,                  (void**)&original_fstatat,                  LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     // installed-only (verification excluded, matching the old code's exempt lists)
@@ -3642,6 +3755,7 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     // lowlevel group
     { "open",                   (void*)&replaced_open,                     (void**)&original_open,                     LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "openat",                 (void*)&replaced_openat,                   (void**)&original_openat,                   LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "open_with_subsystem",    (void*)&replaced_open_with_subsystem,      (void**)&original_open_with_subsystem,      LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "openx_np",               (void*)&replaced_openx_np,                 (void**)&original_openx_np,                 LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "open$NOCANCEL",          (void*)&replaced_open_dollar_nocancel,     (void**)&original_open_dollar_nocancel,     LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "openat$NOCANCEL",        (void*)&replaced_openat_dollar_nocancel,   (void**)&original_openat_dollar_nocancel,   LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
@@ -3670,6 +3784,8 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "__lstat_extended",       (void*)&replaced___lstat_extended,        (void**)&original___lstat_extended,         LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__stat64_extended",      (void*)&replaced___stat64_extended,       (void**)&original___stat64_extended,        LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__lstat64_extended",     (void*)&replaced___lstat64_extended,      (void**)&original___lstat64_extended,       LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__fstat_extended",       (void*)&replaced___fstat_extended,        (void**)&original___fstat_extended,         LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__fstat64_extended",     (void*)&replaced___fstat64_extended,      (void**)&original___fstat64_extended,       LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "__getattrlist",          (void*)&replaced___getattrlist,           (void**)&original___getattrlist,            LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     // Exported libSystem mutation stubs: shared-cache entrypoints distinct
     // from the public wrappers. Each submits "" for an external hidden or
@@ -3693,6 +3809,10 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     // is absent on older releases.
     { "removefile",             (void*)&replaced_removefile,              (void**)&original_removefile,               LOW,    LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "removefileat",           (void*)&replaced_removefileat,            (void**)&original_removefileat,             LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
+    { "__removefile_tree_walker",(void*)&replaced___removefile_tree_walker,(void**)&original___removefile_tree_walker,LOW,   LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__removefile_tree_walker_slim",(void*)&replaced___removefile_tree_walker_slim,(void**)&original___removefile_tree_walker_slim,LOW,LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__removefile_rename_unlink",(void*)&replaced___removefile_rename_unlink,(void**)&original___removefile_rename_unlink,LOW,LOW, SHDW_HOOK_FALLBACK_REBIND},
+    { "__removefile_sunlink",   (void*)&replaced___removefile_sunlink,    (void**)&original___removefile_sunlink,     LOW,   LOW, SHDW_HOOK_FALLBACK_REBIND},
     { "stat64",                 (void*)&replaced_stat64,                   (void**)&original_stat64,                   LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "lstat64",                (void*)&replaced_lstat64,                  (void**)&original_lstat64,                  LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
     { "fstat64",                (void*)&replaced_fstat64,                  (void**)&original_fstat64,                  LOW,    0, SHDW_HOOK_FALLBACK_REBIND},
@@ -3722,6 +3842,8 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "proc_listpids",          (void*)&replaced_proc_listpids,            (void**)&original_proc_listpids,            ANTIDBG,  0, SHDW_HOOK_PROC_LIST_REBIND},
     { "proc_listallpids",       (void*)&replaced_proc_listallpids,         (void**)&original_proc_listallpids,         ANTIDBG,  0, SHDW_HOOK_PROC_LIST_REBIND},
     { "proc_pidinfo",           (void*)&replaced_proc_pidinfo,             (void**)&original_proc_pidinfo,             ANTIDBG,  0, SHDW_HOOK_PROC_LIST_REBIND},
+    { "proc_pidfdinfo",         (void*)&replaced_proc_pidfdinfo,           (void**)&original_proc_pidfdinfo,           ANTIDBG,  0, SHDW_HOOK_PROC_LIST_REBIND},
+    { "proc_pidfileportinfo",   (void*)&replaced_proc_pidfileportinfo,     (void**)&original_proc_pidfileportinfo,     ANTIDBG,  0, SHDW_HOOK_PROC_LIST_REBIND},
     { "proc_name",              (void*)&replaced_proc_name,                (void**)&original_proc_name,                ANTIDBG,  0, SHDW_HOOK_PROC_LIST_REBIND},
     { "proc_listpidspath",      (void*)&replaced_proc_listpidspath,        (void**)&original_proc_listpidspath,        ANTIDBG,  0, SHDW_HOOK_PROC_LIST_REBIND},
     { "proc_regionfilename",    (void*)&replaced_proc_regionfilename,      (void**)&original_proc_regionfilename,      ANTIDBG,  0, SHDW_HOOK_PROC_LIST_REBIND},

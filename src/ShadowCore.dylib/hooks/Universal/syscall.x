@@ -455,6 +455,9 @@ SHDW_FWD_4(GETDIRENTRIES, int, void *, size_t, off_t *)
 
 SHDW_FWD_3(GETFSSTAT, struct statfs *, int, int)
 
+SHDW_FWD_4(FSGETPATH, char *, size_t, fsid_t *, uint64_t)
+SHDW_FWD_5(FSGETPATHEXT, char *, size_t, fsid_t *, uint64_t, uint32_t)
+
 // fstatfs64(fd, buf): two slots, fd first then the caller's record pointer.
 // Guarded with its RawSyscalls.def row (same #ifdef): an SDK without the
 // number has no dispatch case to reference this body from.
@@ -656,6 +659,10 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
     int fs_capacity = 0;
     int fs_flags = 0;
 
+    // Raw fsgetpath(ext) policy args (hoisted; used after the forward).
+    char* fsget_buf = NULL;
+    size_t fsget_size = 0;
+
     // Raw proc_info(2) region-path policy args (hoisted; used after the forward).
     int pi_pid = 0;
     int pi_flavor = 0;
@@ -664,6 +671,7 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
     int pi_buffersize = 0;
     BOOL pi_region_path = NO;
     BOOL pi_vnodepath = NO;
+    BOOL pi_fdinfo_path = NO;
 
     // Raw guarded open policy args (hoisted; the guard id closes a
     // VERIFY-after-use denied guarded descriptor).
@@ -1112,6 +1120,21 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 fs_flags = (int) va_arg(inspect, intptr_t);
                 break;
 
+            case SHADW_RAW_CAT_FSGETPATH:
+                // fsgetpath(buf, bufsize, fsid, objid[, options]): the
+                // kernel writes the path after the call; hoist the output
+                // span for the after-success hidden-path filter.
+                fsget_buf = (char *) va_arg(inspect, intptr_t);
+                fsget_size = (size_t) va_arg(inspect, intptr_t);
+                (void) va_arg(inspect, intptr_t); // fsid
+                (void) va_arg(inspect, intptr_t); // objid
+#ifdef SYS_fsgetpath_ext
+                if(number == SYS_fsgetpath_ext) {
+                    (void) va_arg(inspect, intptr_t); // options
+                }
+#endif
+                break;
+
             case SHADW_RAW_CAT_PROCINFO: {
                 // proc_info(callnum, pid, flavor, arg, buffer, buffersize).
                 // Only the PIDINFO multiplexer's region-path flavors, for the
@@ -1148,6 +1171,13 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 pi_vnodepath = (callnum == SHADOW_PROC_INFO_CALL_PIDINFO
                     && pi_pid == getpid()
                     && pi_flavor == SHADOW_PROC_PIDVNODEPATHINFO);
+
+                // proc_pidfdinfo/proc_pidfileportinfo vnode-path records carry
+                // the same backing path view; suppress a hidden path with the
+                // shared libc-hook sanitizer.
+                pi_fdinfo_path = ((callnum == SHADOW_PROC_INFO_CALL_PIDFDINFO
+                                   || callnum == SHADOW_PROC_INFO_CALL_PIDFILEPORTINFO)
+                                  && pi_flavor == SHADOW_PROC_PIDFDVNODEPATHINFO);
             } break;
 
             case SHADW_RAW_CAT_FDXATTR: {
@@ -1430,7 +1460,27 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 if(result > 0 && pi_vnodepath) {
                     shdw_vnodepath_result_sanitize(pi_buffer, pi_buffersize);
                 }
+                if(result > 0 && pi_fdinfo_path) {
+                    shdw_fdinfo_path_result_sanitize(pi_buffer, pi_buffersize);
+                }
                 break;
+
+            case SHADW_RAW_CAT_FSGETPATH: {
+                // Raw fsgetpath(ext): classify the path the kernel returned
+                // and scrub it when it names a hidden/ruleset object.
+                if(result > 0 && fsget_buf && fsget_size > 0) {
+                    size_t len = (size_t) result;
+                    if(len > fsget_size) {
+                        len = fsget_size;
+                    }
+                    if(len > 0 && strnlen(fsget_buf, len) < len &&
+                       shdw_returned_path_hidden(fsget_buf)) {
+                        memset(fsget_buf, 0, len);
+                        errno = ENOENT;
+                        return -1;
+                    }
+                }
+            } break;
 
             case SHADW_RAW_CAT_STATFS:
             case SHADW_RAW_CAT_FSTATFS: {

@@ -310,6 +310,18 @@ BOOL shdw_path_is_external_hidden_lexical(const char *path) {
   }
   return shdw_path_is_jb_app_container(std);
 }
+BOOL shdw_returned_path_hidden(const char *path) {
+  if (!path || !path[0])
+    return NO;
+  int saved_errno = errno;
+  BOOL hidden = NO;
+  if (!shdw_path_is_main_bundle_exempt(path)) {
+    hidden = shdw_resolved_spelling_hidden(path) ||
+             [_shadow isCPathRestricted:path];
+  }
+  errno = saved_errno;
+  return hidden;
+}
 BOOL shdw_path_is_external_hidden(const char *pathname) {
   if (!pathname)
     return NO;
@@ -956,6 +968,17 @@ struct shdw_vnode_info_path {
   struct shdw_vnode_info vip_vi;
   char vip_path[PATH_MAX];
 };
+struct shdw_proc_fileinfo {
+  uint32_t fi_openflags;
+  uint32_t fi_status;
+  off_t fi_offset;
+  int32_t fi_type;
+  uint32_t fi_guardflags;
+};
+struct shdw_vnode_fdinfowithpath {
+  struct shdw_proc_fileinfo pfi;
+  struct shdw_vnode_info_path pvip;
+};
 struct shdw_proc_regioninfo {
   uint32_t pri_protection, pri_max_protection, pri_inheritance, pri_flags;
   uint64_t pri_offset;
@@ -1069,6 +1092,19 @@ void shdw_vnodepath_result_sanitize(void *buffer, int buffersize) {
     }
     memset(vip_path, 0, PATH_MAX);
     strlcpy(vip_path, replacement, PATH_MAX);
+  }
+}
+
+void shdw_fdinfo_path_result_sanitize(void *buffer, int buffersize) {
+  if (!buffer || (size_t)buffersize < sizeof(struct shdw_vnode_fdinfowithpath))
+    return;
+
+  struct shdw_vnode_fdinfowithpath *info =
+      (struct shdw_vnode_fdinfowithpath *)buffer;
+  char *path = info->pvip.vip_path;
+  path[PATH_MAX - 1] = '\0';
+  if (shdw_vnodepath_hidden(path)) {
+    memset(path, 0, PATH_MAX);
   }
 }
 

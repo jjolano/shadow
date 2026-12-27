@@ -27,6 +27,8 @@ extern int proc_pidpath_audittoken(audit_token_t* token, void* buffer, uint32_t 
 extern int proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int buffersize);
 extern int proc_listallpids(void* buffer, int buffersize);
 extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void* buffer, int buffersize);
+extern int proc_pidfdinfo(int pid, int fd, int flavor, void* buffer, int buffersize);
+extern int proc_pidfileportinfo(int pid, uint32_t fileport, int flavor, void* buffer, int buffersize);
 extern int proc_regionfilename(int pid, uint64_t address, void* buffer, uint32_t buffersize);
 extern int proc_name(int pid, void* buffer, uint32_t buffersize);
 extern int proc_listpidspath(uint32_t type, uint32_t typeinfo, const char* path,
@@ -552,6 +554,24 @@ int replaced_proc_pidinfo(int pid, int flavor, uint64_t arg, void* buffer, int b
         }
     }
 
+    return ret;
+}
+
+int (*original_proc_pidfdinfo)(int pid, int fd, int flavor, void* buffer, int buffersize);
+int replaced_proc_pidfdinfo(int pid, int fd, int flavor, void* buffer, int buffersize) {
+    int ret = original_proc_pidfdinfo(pid, fd, flavor, buffer, buffersize);
+    if(ret > 0 && isCallerExternal() && flavor == SHADOW_PROC_PIDFDVNODEPATHINFO) {
+        shdw_fdinfo_path_result_sanitize(buffer, buffersize);
+    }
+    return ret;
+}
+
+int (*original_proc_pidfileportinfo)(int pid, uint32_t fileport, int flavor, void* buffer, int buffersize);
+int replaced_proc_pidfileportinfo(int pid, uint32_t fileport, int flavor, void* buffer, int buffersize) {
+    int ret = original_proc_pidfileportinfo(pid, fileport, flavor, buffer, buffersize);
+    if(ret > 0 && isCallerExternal() && flavor == SHADOW_PROC_PIDFDVNODEPATHINFO) {
+        shdw_fdinfo_path_result_sanitize(buffer, buffersize);
+    }
     return ret;
 }
 
