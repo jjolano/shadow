@@ -769,10 +769,10 @@ extern int replaced___lchown(const char *path, uid_t uid, gid_t gid);
 extern int (*original___setattrlist)(const char *path,
                                      struct attrlist *attrList, void *attrBuf,
                                      size_t attrBufSize,
-                                     unsigned long options);
+                                     unsigned int options);
 extern int replaced___setattrlist(const char *path, struct attrlist *attrList,
                                   void *attrBuf, size_t attrBufSize,
-                                  unsigned long options);
+                                  unsigned int options);
 extern int (*original___pthread_chdir)(const char *path);
 extern int replaced___pthread_chdir(const char *path);
 extern int (*original___rename)(const char *from, const char *to);

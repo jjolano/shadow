@@ -61,6 +61,13 @@ BOOL shdw_at_path_create_denied_nofollow(int dirfd, const char *pathname);
 // Metadata *at operations may reject any intermediate symlink before lookup.
 BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags);
 
+#ifndef FSOPT_NOFOLLOW_ANY
+#define FSOPT_NOFOLLOW_ANY 0x00000800
+#endif
+// Attrlist options use FSOPT_*; preserve dirfd and copyin validation order.
+BOOL shdw_at_attrlist_path_denied(int dirfd, const char *pathname,
+                                   unsigned long options, BOOL bundle_exempt);
+
 // Operand to submit in place of a denied rename or create-destination one, so
 // the kernel keeps its validation order: "" (absent), or under a read-only
 // parent an absent sibling built in `out` (PATH_MAX bytes), which answers
@@ -85,7 +92,8 @@ static inline int shdw_submit_dirfd(int dirfd, const char *pathname,
   return submit != pathname && pathname[0] == '/' ? AT_FDCWD : dirfd;
 }
 
-// Fault-safe Darwin copyinstr-shaped validation; returns 0, EFAULT, or ENAMETOOLONG.
+// Fault-safe Darwin copyinstr-shaped copy/validation; returns 0, EFAULT, or ENAMETOOLONG.
+int shdw_copy_path(const char *path, char *copy);
 int shdw_symlink_target_error(const char *target);
 
 // Entry-identity twin of shdw_at_path_denied for the *at mutators

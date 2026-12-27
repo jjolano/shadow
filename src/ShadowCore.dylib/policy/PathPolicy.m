@@ -1295,18 +1295,17 @@ shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd, const char *path,
   return SHADW_DIRFD_ORIGINAL;
 }
 
-int shdw_symlink_target_error(const char *target) {
+int shdw_copy_path(const char *target, char *copy) {
   if (!target)
     return EFAULT;
   int saved_errno = errno;
-  char copy[PATH_MAX];
   size_t offset = 0;
   int result = ENAMETOOLONG;
-  while (offset < sizeof(copy)) {
+  while (offset < PATH_MAX) {
     uintptr_t address = (uintptr_t)target + offset;
     size_t size = vm_page_size - (address % vm_page_size);
-    if (size > sizeof(copy) - offset)
-      size = sizeof(copy) - offset;
+    if (size > PATH_MAX - offset)
+      size = PATH_MAX - offset;
     vm_size_t copied = 0;
     kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)address,
         (vm_size_t)size, (vm_address_t)(uintptr_t)(copy + offset), &copied);
@@ -1322,6 +1321,11 @@ int shdw_symlink_target_error(const char *target) {
   }
   errno = saved_errno;
   return result;
+}
+
+int shdw_symlink_target_error(const char *target) {
+  char copy[PATH_MAX];
+  return shdw_copy_path(target, copy);
 }
 
 BOOL shdw_create_path_overlong(const char *pathname) {
@@ -1471,6 +1475,39 @@ BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags) {
   }
   errno = denied ? ENOENT : saved_errno;
   return symlink ? denied : shdw_at_path_create_denied(dirfd, pathname);
+}
+
+BOOL shdw_at_attrlist_path_denied(int dirfd, const char *pathname,
+                                   unsigned long options, BOOL bundle_exempt) {
+  if (!pathname)
+    return NO;
+  char first;
+  vm_size_t copied = 0;
+  int saved_errno = errno;
+  kern_return_t kr = vm_read_overwrite(mach_task_self(),
+      (vm_address_t)(uintptr_t)pathname, 1,
+      (vm_address_t)(uintptr_t)&first, &copied);
+  errno = saved_errno;
+  if (kr != KERN_SUCCESS || copied != 1 || !first)
+    return NO;
+  shdw_dirfd_status_t status = SHADW_DIRFD_ABSOLUTE;
+  if (first != '/') {
+    char base[PATH_MAX];
+    status = shdw_resolve_dirfd_path(dirfd, "x", base, sizeof(base));
+    if (status == SHADW_DIRFD_ORIGINAL)
+      return NO;
+  }
+  char copy[PATH_MAX];
+  if (shdw_copy_path(pathname, copy))
+    return NO;
+  if (status == SHADW_DIRFD_DENY) {
+    errno = ENOENT;
+    return YES;
+  }
+  if (bundle_exempt && shdw_at_path_bundle_exempt(dirfd, copy))
+    return NO;
+  return shdw_at_metadata_path_denied(dirfd, copy,
+      (options & FSOPT_NOFOLLOW_ANY) ? AT_SYMLINK_NOFOLLOW_ANY : 0);
 }
 
 const char *shdw_absent_operand(int dirfd, const char *pathname, char *out) {

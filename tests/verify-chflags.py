@@ -61,7 +61,9 @@ static bool shdw_at_path_create_denied(int dirfd, const char *p) {
 }
 typedef void *filesec_t;
 static int original_chmodx_np(const char *p, filesec_t fsec) {
-    (void)p; (void)fsec; original_calls++; return 20;
+    (void)fsec; original_calls++;
+    if (!p[0]) { errno = ENOENT; return -1; }
+    return 20;
 }
 static int original_chflags(const char *p, uint32_t flags) {
     (void)p; (void)flags; original_calls++; return 17;
@@ -106,6 +108,7 @@ int main(void) {
     external = true; bundle = false; hidden = true; restricted = true; errno = 0;
     assert(replaced_chmodx_np("/hidden", NULL) == -1 && errno == ENOENT);
     assert(replaced_chmodx_np("/restricted", NULL) == -1 && errno == ENOENT);
+    assert(replaced_chmodx_np("/hidden/file/child", NULL) == -1 && errno == ENOENT);
     bundle = true; before = original_calls;
     assert(replaced_chmodx_np("/bundle/file", NULL) == 20);
     assert(original_calls == before + 1);

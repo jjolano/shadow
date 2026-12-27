@@ -632,7 +632,10 @@ static int shdw_raw_metadata_words(int number) {
         case SYS_chmod: case SYS_utimes: case SYS_truncate: return 1;
         case SYS_chown: case SYS_lchown: case SYS_fchmodat: return 2;
         case SYS_listxattr: case SYS_fchownat: return 3;
-        case SYS_getxattr: return 5;
+        case SYS_removexattr: return 2;
+        case SYS_chmod_extended: case SYS_getattrlist: case SYS_setattrlist:
+        case SYS_getattrlistat: case SYS_setattrlistat: return 4;
+        case SYS_getxattr: case SYS_setxattr: return 5;
         default: return 0;
     }
 }
@@ -641,17 +644,24 @@ static int shdw_raw_metadata_words(int number) {
 // an absent operand, so the kernel keeps its argument and length validation
 // order; overlong names forward. No after-success policy applies to these.
 static long shdw_raw_metadata(int number, int words, va_list args) {
-    BOOL at = number == SYS_fchmodat || number == SYS_fchownat;
+    BOOL at = number == SYS_fchmodat || number == SYS_fchownat ||
+              number == SYS_getattrlistat || number == SYS_setattrlistat;
     int dirfd = at ? (int)va_arg(args, intptr_t) : AT_FDCWD;
     const char* path = va_arg(args, const char*);
     intptr_t word[5] = {0};
     for(int i = 0; i < words; i++) word[i] = va_arg(args, intptr_t);
 
     int flags = number == SYS_fchmodat ? (int)word[1] : 0;
-    const char* submit = shdw_at_metadata_path_denied(dirfd, path, flags) ? "" : path;
+    BOOL attrlist = number == SYS_getattrlist || number == SYS_getattrlistat ||
+                    number == SYS_setattrlist || number == SYS_setattrlistat;
+    BOOL denied = attrlist
+        ? shdw_at_attrlist_path_denied(dirfd, path, (unsigned long)word[3],
+              number == SYS_getattrlist || number == SYS_getattrlistat)
+        : shdw_at_metadata_path_denied(dirfd, path, flags);
+    const char* submit = denied ? "" : path;
     if(at) {
         return original_syscall(number, shdw_submit_dirfd(dirfd, path, submit), submit,
-                                word[0], word[1], word[2]);
+                                word[0], word[1], word[2], word[3]);
     }
     return original_syscall(number, submit, word[0], word[1], word[2], word[3], word[4]);
 }

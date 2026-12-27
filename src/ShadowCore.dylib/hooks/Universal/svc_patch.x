@@ -350,6 +350,20 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
     }
 
 
+    // Attrlist classification must validate dirfd and copyin before touching
+    // the pathname, and interprets FSOPT_NOFOLLOW_ANY in the shared dispatcher.
+    if((int)sysno == SYS_getattrlist || (int)sysno == SYS_setattrlist ||
+       (int)sysno == SYS_getattrlistat || (int)sysno == SYS_setattrlistat) {
+        BOOL at = (int)sysno == SYS_getattrlistat || (int)sysno == SYS_setattrlistat;
+        char path[PATH_MAX];
+        if(!shdw_copy_path((const char*)(uintptr_t)(at ? a1 : a0), path) &&
+           shdw_is_jb_probe(path)) {
+            shdw_detector_detected("svc");
+        }
+        if(saved) goto forward;
+        return 0;
+    }
+
     if(cat == SHADW_RAW_CAT_PATH || cat == SHADW_RAW_CAT_PATH3I ||
        cat == SHADW_RAW_CAT_PATHOFF) {
         const char* path = (const char*)a0;
@@ -401,7 +415,8 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         if((int)sysno == SYS_chmod || (int)sysno == SYS_chown ||
            (int)sysno == SYS_lchown || (int)sysno == SYS_truncate ||
            (int)sysno == SYS_utimes || (int)sysno == SYS_getxattr ||
-           (int)sysno == SYS_listxattr) {
+           (int)sysno == SYS_listxattr || (int)sysno == SYS_setxattr ||
+           (int)sysno == SYS_removexattr || (int)sysno == SYS_chmod_extended) {
             if(!shdw_at_path_create_denied(AT_FDCWD, path)) return 0;
             if(!saved) return ENOENT;
             goto forward;

@@ -754,12 +754,8 @@ int (*original___getattrlist)(const char* path, struct attrlist* attrList, void*
 int replaced___getattrlist(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options) {
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(path, "getattrlist", ext);
-    if(ext && path && shdw_path_is_main_bundle_exempt(path)) {
-        return original___getattrlist(path, attrList, attrBuf, attrBufSize, options);
-    }
-    if(ext && (shdw_path_is_external_hidden(path) || [_shadow isCPathRestricted:path])) {
-        errno = ENOENT;
-        return -1;
+    if(ext && shdw_at_attrlist_path_denied(AT_FDCWD, path, options, YES)) {
+        path = "";
     }
     return original___getattrlist(path, attrList, attrBuf, attrBufSize, options);
 }
@@ -786,8 +782,7 @@ int replaced___chmod(const char* path, mode_t mode) {
 
 int (*original___chmod_extended)(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity);
 int replaced___chmod_extended(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity) {
-    BOOL ext = isCallerExternal();
-    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    const char* submit = isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, path) ? "" : path;
     return original___chmod_extended(submit, uid, gid, mode, xsecurity);
 }
 
@@ -819,17 +814,15 @@ int replaced___lchown(const char* path, uid_t uid, gid_t gid) {
     return original___lchown(submit, uid, gid);
 }
 
-int (*original___setattrlist)(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options);
-int replaced___setattrlist(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options) {
-    BOOL ext = isCallerExternal();
-    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+int (*original___setattrlist)(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned int options);
+int replaced___setattrlist(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned int options) {
+    const char* submit = isCallerExternal() && shdw_at_attrlist_path_denied(AT_FDCWD, path, options, NO) ? "" : path;
     return original___setattrlist(submit, attrList, attrBuf, attrBufSize, options);
 }
 
 int (*original___pthread_chdir)(const char* path);
 int replaced___pthread_chdir(const char* path) {
-    BOOL ext = isCallerExternal();
-    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    const char* submit = isCallerExternal() && shdw_at_path_create_denied(AT_FDCWD, path) ? "" : path;
     return original___pthread_chdir(submit);
 }
 

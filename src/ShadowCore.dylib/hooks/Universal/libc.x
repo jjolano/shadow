@@ -2079,18 +2079,8 @@ static int replaced_getattrlist(const char* path, struct attrlist* attrList, voi
     // Same own-bundle exemption as the open family (see replaced_access):
     // Foundation's fileExists/attributesOfItem land here, so without it an
     // app could open its own bundle resources but not see them.
-    if(ext && path && shdw_path_is_main_bundle_exempt(path)) {
-        return original_getattrlist(path, attrList, attrBuf, attrBufSize, options);
-    }
-
-    // Same predicate PAIR as replaced_stat: the ruleset AND the external-hidden
-    // set, so ATTR_CMN_NAME can't surface an object stat/access report absent.
-    // Denied BEFORE the original call: denying after it left the caller's
-    // attrBuf holding the real record for a caller that reads the buffer
-    // instead of the return value (the fd and *at siblings both deny first).
-    if(ext && (shdw_path_is_external_hidden(path) || [_shadow isCPathRestricted:path])) {
-        errno = ENOENT;
-        return -1;
+    if(ext && shdw_at_attrlist_path_denied(AT_FDCWD, path, options, YES)) {
+        path = "";
     }
 
     return original_getattrlist(path, attrList, attrBuf, attrBufSize, options);
@@ -2276,9 +2266,8 @@ static int replaced_setxattr(const char* path, const char* name, const void* val
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(path, "setxattr", ext);
 
-    if(ext && (shdw_path_is_external_hidden(path) || [_shadow isCPathRestricted:path])) {
-        errno = ENOENT;
-        return -1;
+    if(ext && shdw_at_path_create_denied(AT_FDCWD, path)) {
+        path = "";
     }
 
     return original_setxattr(path, name, value, size, position, options);
@@ -2289,9 +2278,8 @@ static int replaced_removexattr(const char* path, const char* name, int options)
     BOOL ext = isCallerExternal();
     SHADOW_TRIP(path, "removexattr", ext);
 
-    if(ext && (shdw_path_is_external_hidden(path) || [_shadow isCPathRestricted:path])) {
-        errno = ENOENT;
-        return -1;
+    if(ext && shdw_at_path_create_denied(AT_FDCWD, path)) {
+        path = "";
     }
 
     return original_removexattr(path, name, options);
@@ -2385,34 +2373,20 @@ static int replaced_fgetattrlist(int fd, struct attrlist* attrList, void* attrBu
 static int (*original_getattrlistat)(int dirfd, const char* path, void* attrList, void* attrBuf, size_t attrBufSize, unsigned long options);
 static int replaced_getattrlistat(int dirfd, const char* path, void* attrList, void* attrBuf, size_t attrBufSize, unsigned long options) {
     // Same own-bundle exemption as plain getattrlist (see replaced_getattrlist).
-    if(isCallerExternal() && !shdw_at_path_bundle_exempt(dirfd, path) && shdw_at_path_denied(dirfd, path)) {
-        return -1;
-    }
-
-    return original_getattrlistat(dirfd, path, attrList, attrBuf, attrBufSize, options);
+    const char* submit = isCallerExternal() && shdw_at_attrlist_path_denied(dirfd, path, options, YES) ? "" : path;
+    return original_getattrlistat(shdw_submit_dirfd(dirfd, path, submit), submit, attrList, attrBuf, attrBufSize, options);
 }
 
 static int (*original_setattrlist)(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options);
 static int replaced_setattrlist(const char* path, struct attrlist* attrList, void* attrBuf, size_t attrBufSize, unsigned long options) {
-    if(!isCallerExternal() || !(shdw_path_is_external_hidden(path) || [_shadow isCPathRestricted:path])) {
-        return original_setattrlist(path, attrList, attrBuf, attrBufSize, options);
-    }
-
-    errno = ENOENT;
-    return -1;
+    const char* submit = isCallerExternal() && shdw_at_attrlist_path_denied(AT_FDCWD, path, options, NO) ? "" : path;
+    return original_setattrlist(submit, attrList, attrBuf, attrBufSize, options);
 }
 
 static int (*original_setattrlistat)(int dirfd, const char* path, void* attrList, void* attrBuf, size_t attrBufSize, unsigned long options);
 static int replaced_setattrlistat(int dirfd, const char* path, void* attrList, void* attrBuf, size_t attrBufSize, unsigned long options) {
-    if(!isCallerExternal()) {
-        return original_setattrlistat(dirfd, path, attrList, attrBuf, attrBufSize, options);
-    }
-
-    if(shdw_at_path_denied(dirfd, path)) {
-        return -1;
-    }
-
-    return original_setattrlistat(dirfd, path, attrList, attrBuf, attrBufSize, options);
+    const char* submit = isCallerExternal() && shdw_at_attrlist_path_denied(dirfd, path, options, NO) ? "" : path;
+    return original_setattrlistat(shdw_submit_dirfd(dirfd, path, submit), submit, attrList, attrBuf, attrBufSize, options);
 }
 
 // getattrlistbulk: directory-entry enumeration (fs_snapshot_list's sibling
@@ -2992,11 +2966,8 @@ static int replaced_chmodx_np(const char* pathname, filesec_t fsec) {
     if(!ext || shdw_path_is_main_bundle_exempt(pathname)) {
         return original_chmodx_np(pathname, fsec);
     }
-    if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
-        errno = ENOENT;
-        return -1;
-    }
-    return original_chmodx_np(pathname, fsec);
+    const char* submit = shdw_at_path_create_denied(AT_FDCWD, pathname) ? "" : pathname;
+    return original_chmodx_np(submit, fsec);
 }
 
 static int (*original_mkdirx_np)(const char* pathname, filesec_t fsec);
@@ -3689,8 +3660,8 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "fremovexattr",           (void*)&replaced_fremovexattr,             (void**)&original_fremovexattr,             LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "fgetattrlist",           (void*)&replaced_fgetattrlist,             (void**)&original_fgetattrlist,             LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "getattrlistat",          (void*)&replaced_getattrlistat,            (void**)&original_getattrlistat,            LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
-    { "setattrlist",            (void*)&replaced_setattrlist,              (void**)&original_setattrlist,              LIBC,   0 },
-    { "setattrlistat",          (void*)&replaced_setattrlistat,            (void**)&original_setattrlistat,            LIBC,   0 },
+    { "setattrlist",            (void*)&replaced_setattrlist,              (void**)&original_setattrlist,              LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND },
+    { "setattrlistat",          (void*)&replaced_setattrlistat,            (void**)&original_setattrlistat,            LIBC,   0, SHDW_HOOK_FALLBACK_REBIND },
     { "getattrlistbulk",        (void*)&replaced_getattrlistbulk,          (void**)&original_getattrlistbulk,          LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "symlink",                (void*)&replaced_symlink,                  (void**)&original_symlink,                  LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "rename",                 (void*)&replaced_rename,                   (void**)&original_rename,                   LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
@@ -4041,6 +4012,23 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
                 continue;
             }
         }
+        // Public setattrlist can share the syscall stub's entrypoint, just as
+        // getattrlist does; do not install two hooks on the same prologue.
+        if(strcmp(d->symbol, "__setattrlist") == 0 &&
+           original_setattrlist && *original_setattrlist) {
+            void* pub = dlsym(RTLD_DEFAULT, "setattrlist");
+            if(pub && pub == target) {
+                if(d->original) {
+                    *d->original = *original_setattrlist;
+                }
+                [hooks hookRebindSymbol:@"__setattrlist"
+                        withReplacement:d->replacement
+                               outOldPtr:NULL];
+                SHDWRememberHookedIMPRemap(d->replacement, target);
+                shdw_libc_rebind_classic_slots(d);
+                continue;
+            }
+        }
         if(shdw_libc_realpath_alias_duplicate(d, target)) {
             [hooks hookRebindSymbol:[NSString stringWithUTF8String:d->symbol]
                     withReplacement:d->replacement
@@ -4128,7 +4116,7 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
                (d->flags & SHDW_HOOK_FALLBACK_REBIND)) {
                 [hooks hookRebindSymbol:[NSString stringWithUTF8String:d->symbol]
                         withReplacement:d->replacement
-                               outOldPtr:d->original];
+                               outOldPtr:*d->original ? NULL : d->original];
                 // Keep the verified export as the continuation when the rebind
                 // found no slot to journal an original into, so the
                 // replacement can always forward.
