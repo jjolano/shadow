@@ -1435,6 +1435,41 @@ BOOL shdw_at_path_create_denied_nofollow(int dirfd, const char *pathname) {
   return shdw_at_path_create_denied_impl(dirfd, pathname, YES);
 }
 
+const char *shdw_absent_operand(int dirfd, const char *pathname, char *out) {
+  // "" is answered ENOENT before the parent mount is consulted, so a
+  // read-only parent needs a real spelling under it.
+  if (shdw_create_path_overlong(pathname) ||
+      shdw_at_path_mkdir_denied_errno(dirfd, pathname) != EROFS)
+    return "";
+
+  // Swap the final component for one byte (never longer than the operand),
+  // keeping any trailing slashes.
+  size_t end = strlen(pathname);
+  while (end && pathname[end - 1] == '/')
+    end--;
+  size_t start = end;
+  while (start && pathname[start - 1] != '/')
+    start--;
+  size_t length = end - start;
+  // "." and ".." would turn a hidden directory into the surrogate's parent.
+  if (!length || (pathname[start] == '.' &&
+                  (length == 1 || (length == 2 && pathname[start + 1] == '.'))))
+    return "";
+  memcpy(out, pathname, start);
+  out[start] = '\1';
+  memcpy(out + start + 1, pathname + end, strlen(pathname + end) + 1);
+  return out;
+}
+
+const char *shdw_rename_submit_path(int dirfd, const char *pathname,
+                                    BOOL destination, char *out) {
+  if (shdw_at_path_create_denied_nofollow(dirfd, pathname) ||
+      (destination && !shdw_create_path_overlong(pathname) &&
+       shdw_detector_c_write_path_at_denied(dirfd, pathname)))
+    return shdw_absent_operand(dirfd, pathname, out);
+  return pathname;
+}
+
 int shdw_at_create_path_length(int dirfd, const char *pathname) {
   if (!shdw_create_path_overlong(pathname))
     return 0;

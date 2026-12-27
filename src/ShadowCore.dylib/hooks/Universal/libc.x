@@ -2676,20 +2676,15 @@ static int replaced_link(const char* path1, const char* path2) {
         return original_link(path1, path2);
     }
 
-    if(shdw_path_is_external_hidden(path1) || [_shadow isCPathRestricted:path1]) {
-        errno = ENOENT;
-        return -1;
-    }
-    int length = shdw_at_create_path_length(AT_FDCWD, path2);
-    if(length < 0) return original_link(path1, "");
-    if(!length &&
-       (shdw_detector_c_write_path_denied(path2) ||
-        shdw_path_is_external_hidden(path2) || [_shadow isCPathRestricted:path2])) {
-        errno = ENOENT;
-        return -1;
-    }
+    // Denied operands are submitted as absent ones: the kernel keeps its
+    // source-first validation order (EPERM on a directory source, etc.).
+    char absent[PATH_MAX];
+    const char* submit1 = shdw_at_path_create_denied(AT_FDCWD, path1) ? "" : path1;
+    const char* submit2 = shdw_at_path_create_denied(AT_FDCWD, path2) ||
+        (!shdw_create_path_overlong(path2) && shdw_detector_c_write_path_denied(path2))
+        ? shdw_absent_operand(AT_FDCWD, path2, absent) : path2;
 
-    return original_link(path1, path2);
+    return original_link(submit1, submit2);
 }
 
 static int (*original_exchangedata)(const char* path1, const char* path2, unsigned int options);
@@ -2711,15 +2706,14 @@ static int replaced_exchangedata(const char* path1, const char* path2, unsigned 
 
 static int (*original_rename)(const char* old, const char* new);
 static int replaced_rename(const char* old, const char* new) {
-    // Entry identity on both halves (see PathPolicy): the spelling as named.
-    if(!isCallerExternal() || !(shdw_detector_c_write_path_denied(new) ||
-       shdw_path_is_external_hidden_nofollow(old) || shdw_path_is_external_hidden_nofollow(new) ||
-       shdw_path_ruleset_denied_nofollow(old) || shdw_path_ruleset_denied_nofollow(new))) {
+    if(!isCallerExternal()) {
         return original_rename(old, new);
     }
 
-    errno = ENOENT;
-    return -1;
+    // Entry identity on both halves (see PathPolicy): the spelling as named.
+    char absentFrom[PATH_MAX], absentTo[PATH_MAX];
+    return original_rename(shdw_rename_submit_path(AT_FDCWD, old, NO, absentFrom),
+                           shdw_rename_submit_path(AT_FDCWD, new, YES, absentTo));
 }
 
 static BOOL shdw_remove_path_denied(const char* pathname) {
@@ -2768,20 +2762,15 @@ static int replaced_linkat(int dirfd1, const char* path1, int dirfd2, const char
         return original_linkat(dirfd1, path1, dirfd2, path2, flags);
     }
 
-    // Classify the source before allowing the kernel to validate the destination.
-    if(shdw_at_path_denied(dirfd1, path1))
-        return -1;
-    int length = shdw_at_create_path_length(dirfd2, path2);
-    if(length < 0)
-        return original_linkat(dirfd1, path1, path2 && path2[0] == '/' ? AT_FDCWD : dirfd2, "", flags);
-    if(!length &&
-       ((path2 && path2[0] == '/' && shdw_detector_c_write_path_denied(path2)) ||
-        shdw_at_path_denied(dirfd2, path2))) {
-        errno = ENOENT;
-        return -1;
-    }
+    char absent[PATH_MAX];
+    const char* submit1 = shdw_at_path_create_denied(dirfd1, path1) ? "" : path1;
+    const char* submit2 = shdw_at_path_create_denied(dirfd2, path2) ||
+        (path2 && path2[0] == '/' && !shdw_create_path_overlong(path2) &&
+         shdw_detector_c_write_path_denied(path2))
+        ? shdw_absent_operand(dirfd2, path2, absent) : path2;
 
-    return original_linkat(dirfd1, path1, dirfd2, path2, flags);
+    return original_linkat(shdw_submit_dirfd(dirfd1, path1, submit1), submit1,
+                           shdw_submit_dirfd(dirfd2, path2, submit2), submit2, flags);
 }
 
 static int (*original_symlinkat)(const char* path1, int dirfd, const char* path2);
@@ -2864,21 +2853,15 @@ static int replaced_renameat(int fromfd, const char* from, int tofd, const char*
     if(!isCallerExternal()) {
         return original_renameat(fromfd, from, tofd, to);
     }
-    // Dest-home write boundary against the dirfd-resolved spelling, matching
-    // the plain rename lane (relative operands resolve against tofd here,
-    // not the process cwd).
-    if(shdw_detector_c_write_path_at_denied(tofd, to)) {
-        errno = ENOENT;
-        return -1;
-    }
 
     // Both path arguments are resolved against their own dirfd; entries
     // classify as named (see PathPolicy), so link operands move like stock.
-    if(shdw_at_path_denied_nofollow(fromfd, from) || shdw_at_path_denied_nofollow(tofd, to)) {
-        return -1;
-    }
+    char absentFrom[PATH_MAX], absentTo[PATH_MAX];
+    const char* submitFrom = shdw_rename_submit_path(fromfd, from, NO, absentFrom);
+    const char* submitTo = shdw_rename_submit_path(tofd, to, YES, absentTo);
 
-    return original_renameat(fromfd, from, tofd, to);
+    return original_renameat(shdw_submit_dirfd(fromfd, from, submitFrom), submitFrom,
+                             shdw_submit_dirfd(tofd, to, submitTo), submitTo);
 }
 
 static int (*original_renamex_np)(const char* from, const char* to, unsigned int flags);
@@ -2886,39 +2869,22 @@ static int replaced_renamex_np(const char* from, const char* to, unsigned int fl
     if(!isCallerExternal()) {
         return original_renamex_np(from, to, flags);
     }
-    // Same write boundary as replaced_rename (the helper names absolute and
-    // cwd-relative spellings alike).
-    if(shdw_detector_c_write_path_denied(to)) {
-        errno = ENOENT;
-        return -1;
-    }
-    // Same endpoint pair as replaced_rename: a hidden object looks absent.
-    // Entries classify as named (see PathPolicy), so link operands move.
-    if((from && (shdw_path_is_external_hidden_nofollow(from) || shdw_path_ruleset_denied_nofollow(from))) ||
-       (to && (shdw_path_is_external_hidden_nofollow(to) || shdw_path_ruleset_denied_nofollow(to)))) {
-        errno = ENOENT;
-        return -1;
-    }
-    return original_renamex_np(from, to, flags);
+    // Same operand verdicts as replaced_rename.
+    char absentFrom[PATH_MAX], absentTo[PATH_MAX];
+    return original_renamex_np(shdw_rename_submit_path(AT_FDCWD, from, NO, absentFrom),
+                               shdw_rename_submit_path(AT_FDCWD, to, YES, absentTo), flags);
 }
 static int (*original_renameatx_np)(int fromfd, const char* from, int tofd, const char* to, unsigned int flags);
 static int replaced_renameatx_np(int fromfd, const char* from, int tofd, const char* to, unsigned int flags) {
     if(!isCallerExternal()) {
         return original_renameatx_np(fromfd, from, tofd, to, flags);
     }
-    // Dest-home write boundary against the dirfd-resolved spelling, matching
-    // the plain rename lane (relative operands resolve against tofd here,
-    // not the process cwd).
-    if(shdw_detector_c_write_path_at_denied(tofd, to)) {
-        errno = ENOENT;
-        return -1;
-    }
-    // Both path arguments are resolved against their own dirfd; entries
-    // classify as named (see PathPolicy), so link operands move like stock.
-    if(shdw_at_path_denied_nofollow(fromfd, from) || shdw_at_path_denied_nofollow(tofd, to)) {
-        return -1;
-    }
-    return original_renameatx_np(fromfd, from, tofd, to, flags);
+    // Same operand verdicts as replaced_renameat.
+    char absentFrom[PATH_MAX], absentTo[PATH_MAX];
+    const char* submitFrom = shdw_rename_submit_path(fromfd, from, NO, absentFrom);
+    const char* submitTo = shdw_rename_submit_path(tofd, to, YES, absentTo);
+    return original_renameatx_np(shdw_submit_dirfd(fromfd, from, submitFrom), submitFrom,
+                                 shdw_submit_dirfd(tofd, to, submitTo), submitTo, flags);
 }
 
 static int (*original_mkdirat)(int dirfd, const char* path, mode_t mode);
@@ -3016,7 +2982,7 @@ static int replaced_fchownat(int dirfd, const char* path, uid_t owner, gid_t gro
 // denial — same contract as replaced_rmdir/pathconf above. fd variants use
 // shdw_fd_path_restricted + EBADF like replaced_futimes above.
 // No external-hidden branch on the plain-path create/remove entrypoints
-// below (mkdir/mknod/mkfifo/rmdir/symlink-location/unlink/remove): the
+// below (mknod/rmdir/unlink/remove): the
 // kernel's write gate precedes its existence check, so a hidden path
 // already answers the absent lane's errno via passthrough. A hidden object
 // under a writable parent could still differ; no such location is
@@ -3164,14 +3130,11 @@ static int replaced_mknod(const char* pathname, mode_t mode, dev_t dev) {
 
 static int (*original_mkfifo)(const char* pathname, mode_t mode);
 static int replaced_mkfifo(const char* pathname, mode_t mode) {
-    BOOL ext = isCallerExternal();
-    int length = ext ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
-    if(length < 0) { errno = ENOENT; return -1; }
-    if(!ext || length > 0 || ![_shadow isCPathRestricted:pathname]) {
+    if(!isCallerExternal() || !shdw_at_path_create_denied(AT_FDCWD, pathname)) {
         return original_mkfifo(pathname, mode);
     }
 
-    errno = ENOENT;
+    errno = shdw_at_path_mkdir_denied_errno(AT_FDCWD, pathname);
     return -1;
 }
 
@@ -3205,7 +3168,7 @@ static int replaced_chflags(const char* pathname, __uint32_t flags) {
     if(!ext || shdw_path_is_main_bundle_exempt(pathname)) {
         return original_chflags(pathname, flags);
     }
-    if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
+    if(shdw_at_path_create_denied(AT_FDCWD, pathname)) {
         errno = ENOENT;
         return -1;
     }
@@ -3218,7 +3181,7 @@ static int replaced_lchflags(const char* pathname, __uint32_t flags) {
     if(!ext || shdw_path_is_main_bundle_exempt(pathname)) {
         return original_lchflags(pathname, flags);
     }
-    if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
+    if(shdw_at_path_create_denied(AT_FDCWD, pathname)) {
         errno = ENOENT;
         return -1;
     }
@@ -3415,19 +3378,12 @@ static int replaced_clonefile(const char* src, const char* dst, uint32_t flags) 
     // Both halves (following — a clone materialises the source target, so an
     // alias names its target here): closes the EXDEV/ENOENT oracle the kernel
     // reports when a hidden clone reaches it (hidden EXDEV vs absent ENOENT).
-    if(src && (shdw_path_is_external_hidden(src) || [_shadow isCPathRestricted:src])) {
-        errno = ENOENT;
-        return -1;
-    }
-    int length = shdw_at_create_path_length(AT_FDCWD, dst);
-    if(length < 0) return original_clonefile(src, "", flags);
-    if(!length && dst &&
-       (shdw_path_is_external_hidden(dst) || [_shadow isCPathRestricted:dst])) {
-        errno = ENOENT;
-        return -1;
-    }
+    char absent[PATH_MAX];
+    const char* submitSrc = shdw_at_path_create_denied(AT_FDCWD, src) ? "" : src;
+    const char* submitDst = shdw_at_path_create_denied(AT_FDCWD, dst)
+        ? shdw_absent_operand(AT_FDCWD, dst, absent) : dst;
 
-    return original_clonefile(src, dst, flags);
+    return original_clonefile(submitSrc, submitDst, flags);
 }
 
 static int (*original_clonefileat)(int src_dirfd, const char* src, int dst_dirfd, const char* dst, uint32_t flags);
@@ -3437,16 +3393,13 @@ static int replaced_clonefileat(int src_dirfd, const char* src, int dst_dirfd, c
     }
 
     // Both path arguments are resolved against their own dirfd (linkat pattern).
-    if(shdw_at_path_denied(src_dirfd, src))
-        return -1;
-    int length = shdw_at_create_path_length(dst_dirfd, dst);
-    if(length < 0)
-        return original_clonefileat(src_dirfd, src, dst && dst[0] == '/' ? AT_FDCWD : dst_dirfd, "", flags);
-    if(!length && shdw_at_path_denied(dst_dirfd, dst)) {
-        return -1;
-    }
+    char absent[PATH_MAX];
+    const char* submitSrc = shdw_at_path_create_denied(src_dirfd, src) ? "" : src;
+    const char* submitDst = shdw_at_path_create_denied(dst_dirfd, dst)
+        ? shdw_absent_operand(dst_dirfd, dst, absent) : dst;
 
-    return original_clonefileat(src_dirfd, src, dst_dirfd, dst, flags);
+    return original_clonefileat(shdw_submit_dirfd(src_dirfd, src, submitSrc), submitSrc,
+                                shdw_submit_dirfd(dst_dirfd, dst, submitDst), submitDst, flags);
 }
 
 static int (*original_fclonefileat)(int srcfd, int dst_dirfd, const char* dst, uint32_t flags);
@@ -3460,14 +3413,11 @@ static int replaced_fclonefileat(int srcfd, int dst_dirfd, const char* dst, uint
         return -1;
     }
 
-    int length = shdw_at_create_path_length(dst_dirfd, dst);
-    if(length < 0)
-        return original_fclonefileat(srcfd, dst && dst[0] == '/' ? AT_FDCWD : dst_dirfd, "", flags);
-    if(!length && shdw_at_path_denied(dst_dirfd, dst)) {
-        return -1;
-    }
+    char absent[PATH_MAX];
+    const char* submit = shdw_at_path_create_denied(dst_dirfd, dst)
+        ? shdw_absent_operand(dst_dirfd, dst, absent) : dst;
 
-    return original_fclonefileat(srcfd, dst_dirfd, dst, flags);
+    return original_fclonefileat(srcfd, shdw_submit_dirfd(dst_dirfd, dst, submit), submit, flags);
 }
 
 static int (*original_rmdir)(const char* pathname);
@@ -3798,7 +3748,7 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "lchown",                 (void*)&replaced_lchown,                   (void**)&original_lchown,                   LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "fchown",                 (void*)&replaced_fchown,                   (void**)&original_fchown,                   LIBC,   LIBC },
     { "mknod",                  (void*)&replaced_mknod,                    (void**)&original_mknod,                    LIBC,   LIBC },
-    { "mkfifo",                 (void*)&replaced_mkfifo,                   (void**)&original_mkfifo,                   LIBC,   LIBC },
+    { "mkfifo",                 (void*)&replaced_mkfifo,                   (void**)&original_mkfifo,                   LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "truncate",               (void*)&replaced_truncate,                 (void**)&original_truncate,                 LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "ftruncate",              (void*)&replaced_ftruncate,                (void**)&original_ftruncate,               LIBC,   LIBC },
     { "chflags",                (void*)&replaced_chflags,                  (void**)&original_chflags,                 LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
@@ -3810,9 +3760,9 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     // since the 15.6 floor; fd/state resolution fails open.
     { "copyfile",               (void*)&replaced_copyfile,                (void**)&original_copyfile,               LIBC,   LIBC },
     { "fcopyfile",              (void*)&replaced_fcopyfile,               (void**)&original_fcopyfile,              LIBC,   LIBC },
-    { "clonefile",              (void*)&replaced_clonefile,               (void**)&original_clonefile,              LIBC,   LIBC },
-    { "clonefileat",            (void*)&replaced_clonefileat,             (void**)&original_clonefileat,            LIBC,   LIBC },
-    { "fclonefileat",           (void*)&replaced_fclonefileat,            (void**)&original_fclonefileat,           LIBC,   LIBC },
+    { "clonefile",              (void*)&replaced_clonefile,               (void**)&original_clonefile,              LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
+    { "clonefileat",            (void*)&replaced_clonefileat,             (void**)&original_clonefileat,            LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
+    { "fclonefileat",           (void*)&replaced_fclonefileat,            (void**)&original_fclonefileat,           LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     // Phase 3 dir-enum conveniences: post-success output filters over the
     // already-filtered readdir/getdirentries64 substrate. globfree is a
     // pass-through for dlsym-policy agreement (no realloc in the filter).

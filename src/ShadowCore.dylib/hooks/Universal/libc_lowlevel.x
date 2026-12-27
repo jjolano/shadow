@@ -794,16 +794,24 @@ int replaced___chmod_extended(const char* path, uid_t uid, gid_t gid, int mode, 
 
 int (*original___mkdir_extended)(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity);
 int replaced___mkdir_extended(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity) {
-    BOOL ext = isCallerExternal();
-    const char* submit = ext && shdw_at_path_create_denied(AT_FDCWD, path) ? "" : path;
-    return original___mkdir_extended(submit, uid, gid, mode, xsecurity);
+    if(!isCallerExternal() || !shdw_at_path_create_denied(AT_FDCWD, path)) {
+        return original___mkdir_extended(path, uid, gid, mode, xsecurity);
+    }
+    int result = original___mkdir_extended("", uid, gid, mode, xsecurity);
+    if(result == -1 && errno == ENOENT)
+        errno = shdw_at_path_mkdir_denied_errno(AT_FDCWD, path);
+    return result;
 }
 
 int (*original___mkfifo_extended)(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity);
 int replaced___mkfifo_extended(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity) {
-    BOOL ext = isCallerExternal();
-    const char* submit = ext && shdw_at_path_create_denied(AT_FDCWD, path) ? "" : path;
-    return original___mkfifo_extended(submit, uid, gid, mode, xsecurity);
+    if(!isCallerExternal() || !shdw_at_path_create_denied(AT_FDCWD, path)) {
+        return original___mkfifo_extended(path, uid, gid, mode, xsecurity);
+    }
+    int result = original___mkfifo_extended("", uid, gid, mode, xsecurity);
+    if(result == -1 && errno == ENOENT)
+        errno = shdw_at_path_mkdir_denied_errno(AT_FDCWD, path);
+    return result;
 }
 
 int (*original___lchown)(const char* path, uid_t uid, gid_t gid);
@@ -833,45 +841,40 @@ static BOOL shdw_stub_at_path_denied(int dirfd, const char* path, BOOL ext) {
 
 int (*original___rename)(const char* from, const char* to);
 int replaced___rename(const char* from, const char* to) {
-    BOOL ext = isCallerExternal();
-    const char* submitFrom = shdw_stub_mutation_submit_path(from, ext);
-    const char* submitTo = shdw_stub_mutation_submit_path(to, ext);
-    if(ext && to && to[0] && shdw_detector_c_write_path_denied(to)) {
-        submitTo = "";
+    if(!isCallerExternal()) {
+        return original___rename(from, to);
     }
-    return original___rename(submitFrom, submitTo);
+    char absentFrom[PATH_MAX], absentTo[PATH_MAX];
+    return original___rename(shdw_rename_submit_path(AT_FDCWD, from, NO, absentFrom),
+                             shdw_rename_submit_path(AT_FDCWD, to, YES, absentTo));
 }
 
 int (*original___renameat)(int fromfd, const char* from, int tofd,
                            const char* to);
 int replaced___renameat(int fromfd, const char* from, int tofd,
                         const char* to) {
-    BOOL ext = isCallerExternal();
-    const char* submitFrom = shdw_stub_at_path_denied(fromfd, from, ext)
-                                 ? ""
-                                 : from;
-    const char* submitTo =
-        (shdw_stub_at_path_denied(tofd, to, ext) ||
-         (ext && to && to[0] && shdw_detector_c_write_path_at_denied(tofd, to)))
-            ? ""
-            : to;
-    return original___renameat(fromfd, submitFrom, tofd, submitTo);
+    if(!isCallerExternal()) {
+        return original___renameat(fromfd, from, tofd, to);
+    }
+    char absentFrom[PATH_MAX], absentTo[PATH_MAX];
+    const char* submitFrom = shdw_rename_submit_path(fromfd, from, NO, absentFrom);
+    const char* submitTo = shdw_rename_submit_path(tofd, to, YES, absentTo);
+    return original___renameat(shdw_submit_dirfd(fromfd, from, submitFrom), submitFrom,
+                               shdw_submit_dirfd(tofd, to, submitTo), submitTo);
 }
 
 int (*original___renameatx_np)(int fromfd, const char* from, int tofd,
                                const char* to, unsigned int flags);
 int replaced___renameatx_np(int fromfd, const char* from, int tofd,
                             const char* to, unsigned int flags) {
-    BOOL ext = isCallerExternal();
-    const char* submitFrom = shdw_stub_at_path_denied(fromfd, from, ext)
-                                 ? ""
-                                 : from;
-    const char* submitTo =
-        (shdw_stub_at_path_denied(tofd, to, ext) ||
-         (ext && to && to[0] && shdw_detector_c_write_path_at_denied(tofd, to)))
-            ? ""
-            : to;
-    return original___renameatx_np(fromfd, submitFrom, tofd, submitTo, flags);
+    if(!isCallerExternal()) {
+        return original___renameatx_np(fromfd, from, tofd, to, flags);
+    }
+    char absentFrom[PATH_MAX], absentTo[PATH_MAX];
+    const char* submitFrom = shdw_rename_submit_path(fromfd, from, NO, absentFrom);
+    const char* submitTo = shdw_rename_submit_path(tofd, to, YES, absentTo);
+    return original___renameatx_np(shdw_submit_dirfd(fromfd, from, submitFrom), submitFrom,
+                                   shdw_submit_dirfd(tofd, to, submitTo), submitTo, flags);
 }
 
 int (*original___rmdir)(const char* path);

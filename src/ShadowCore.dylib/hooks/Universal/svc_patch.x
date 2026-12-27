@@ -363,7 +363,15 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
             shdw_detector_detected("svc");
         }
 
-        BOOL creates = (int)sysno == SYS_mkfifo;
+        if((int)sysno == SYS_mkfifo) {
+            return shdw_at_path_create_denied(AT_FDCWD, path)
+                ? shdw_at_path_mkdir_denied_errno(AT_FDCWD, path) : 0;
+        }
+        if((int)sysno == SYS_chflags) {
+            return shdw_at_path_create_denied(AT_FDCWD, path) ? ENOENT : 0;
+        }
+
+        BOOL creates = NO;
         if((int)sysno == SYS_open || (int)sysno == SYS_open_nocancel ||
            (int)sysno == SYS_open_extended || (int)sysno == SYS_open_dprotected_np)
             creates = ((int)a1 & O_CREAT) != 0;
@@ -380,8 +388,10 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         // AND the external-hidden set. A raw svc lookup must not expose an
         // object the wrappers report absent.
         if((int)sysno == SYS_mkdir_extended || (int)sysno == SYS_mkfifo_extended) {
+            // A denial takes the shared dispatch: it keeps the kernel's
+            // argument validation and maps the absent errno (EROFS).
             if(saved && shdw_at_path_create_denied(AT_FDCWD, path))
-                saved[18] = (uint64_t)(uintptr_t)"";
+                goto forward;
             return 0;
         }
 
@@ -531,6 +541,7 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
     if(cat == SHADW_RAW_CAT_NONE || !saved) {
         return 0;
     }
+forward:;
     int forward_errno = 0;
     long forwarded = shdw_svc_raw_forward((int)sysno, (uint64_t)a0,
                                           (uint64_t)a1, (uint64_t)a2,

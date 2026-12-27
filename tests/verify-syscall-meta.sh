@@ -302,4 +302,11 @@ for sym in __chmod __chmod_extended __mkdir_extended __mkfifo_extended __lchown 
     fi
 done
 
+# These libc stubs refuse the inline patch on iOS 15 (measured on device);
+# without the rebind fallback they stay unhooked.
+for sym in mkfifo clonefile clonefileat fclonefileat; do
+    grep -Eq "^[[:space:]]*\\{ \"$sym\",.*SHDW_HOOK_FALLBACK_REBIND" "$LIBC" ||
+        fail "libc descriptor $sym must keep the iOS-15 rebind fallback"
+done
+
 exit $rc

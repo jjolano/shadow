@@ -51,6 +51,14 @@ static int test_fcntl(int fd, int command, char *path) {
     return 0;
 }
 #define fcntl test_fcntl
+#define AT_FDCWD -2
+static bool shdw_at_path_create_denied(int dirfd, const char *p) {
+    assert(dirfd == AT_FDCWD);
+    bool denied = shdw_path_is_external_hidden(p) || restricted_path(p) ||
+                  (hidden && !strcmp(p, "/hidden/file/child"));
+    if(denied) errno = ENOENT;
+    return denied;
+}
 typedef void *filesec_t;
 static int original_chmodx_np(const char *p, filesec_t fsec) {
     (void)p; (void)fsec; original_calls++; return 20;
@@ -73,6 +81,11 @@ int main(void) {
     assert(original_calls == 0);
     errno = 0;
     assert(replaced_lchflags("/hidden", 0) == -1 && errno == ENOENT);
+    assert(original_calls == 0);
+    errno = 0;
+    assert(replaced_chflags("/hidden/file/child", 0) == -1 && errno == ENOENT);
+    errno = 0;
+    assert(replaced_lchflags("/hidden/file/child", 0) == -1 && errno == ENOENT);
     assert(original_calls == 0);
 
     hidden = false; restricted = true; errno = 0;

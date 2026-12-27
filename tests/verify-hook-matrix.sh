@@ -299,7 +299,8 @@ if grep -Rqs 'shdw_freerasp_start_disabled\|kSHDWFreeRASPStartSymbol' src/Shadow
  ! grep -q '/procursus/Applications/' src/ShadowCore.dylib/hooks/Universal/svc_patch.x ||
  ! grep -q 'prefs\[SHDWUniversalSyscallID\] = @YES' src/ShadowCore.dylib/hooks/Adapters/FreeRASP.x ||
  ! grep -q 'shdw_detector_c_write_path_denied(pathname)' src/ShadowCore.dylib/hooks/Universal/libc_lowlevel.x ||
- ! grep -q 'shdw_detector_c_write_path_denied(new)' src/ShadowCore.dylib/hooks/Universal/libc.x ||
+ ! grep -q 'shdw_rename_submit_path(AT_FDCWD, new, YES, absentTo)' src/ShadowCore.dylib/hooks/Universal/libc.x ||
+ ! grep -q 'shdw_detector_c_write_path_at_denied(dirfd, pathname)' src/ShadowCore.dylib/policy/PathPolicy.m ||
  ! grep -q 'shdw_detector_write_path_denied(path)' src/ShadowCore.dylib/hooks/Universal/NSString.x ||
  ! grep -q 'shdw_detector_write_policy_set_enabled(YES)' src/ShadowCore.dylib/shadowcore.x ||
  ! grep -q 'SHDWAdapterPathIsHidden(path)' src/ShadowCore.dylib/hooks/Universal/NSFileManager.x ||

@@ -27,13 +27,22 @@ hooks = lowlevel[anchor(lowlevel, "int (*original_open)(const char *pathname"):
 hooks += "\n".join(brace_body(libc, f"static {kind} (*original_{name})")
                    for kind, name in (("int", "creat"), ("FILE*", "fopen"), ("FILE*", "freopen"),
                                       ("int", "link"), ("int", "linkat"), ("int", "mknod"),
-                                      ("int", "mknodat"), ("int", "fclonefileat")))
+                                      ("int", "mknodat"), ("int", "fclonefileat"),
+                                      ("int", "rename"), ("int", "renameat"),
+                                      ("int", "clonefileat")))
 hooks += brace_body(lowlevel, "static int shdw_stub_openat_submit_fd(")
 hooks = re.sub(anchor_pattern("[_shadow isCPathRestricted:") + r"\s*(\*?\w+)\s*\]", r"is_restricted(\1)", hooks)
 stub_policy = brace_body(lowlevel, "static BOOL shdw_stub_open_policy_denied(")
 stub_policy = re.sub(anchor_pattern("[_shadow isCPathRestricted:") + r"\s*(\w+)\s*\]", r"is_restricted(\1)", stub_policy)
 create_policy = brace_body(policy, "static BOOL shdw_at_path_create_denied_impl(")
 create_length = brace_body(policy, "int shdw_at_create_path_length(")
+submit_helpers = "\n".join(brace_body(source, signature) for source, signature in (
+    (policy, "BOOL shdw_at_path_create_denied("),
+    (policy, "BOOL shdw_at_path_create_denied_nofollow("),
+    (policy, "const char *shdw_absent_operand("),
+    (policy, "const char *shdw_rename_submit_path("),
+    ((CORE / "policy/PathPolicy.h").read_text(), "static inline int shdw_submit_dirfd("),
+))
 
 prefix = r'''
 #include <assert.h>
@@ -67,6 +76,7 @@ static bool shdw_path_is_external_hidden_lexical(const char* path) { return unde
 static bool shdw_path_is_external_hidden(const char* path) { return under(path, "/hidden"); }
 static bool shdw_path_is_main_bundle_exempt(const char* path) { return under(path, "/bundle"); }
 static bool shdw_detector_c_write_path_denied(const char* path) { return under(path, "/nowrite"); }
+static bool shdw_detector_c_write_path_at_denied(int dirfd, const char* path) { (void)dirfd; return under(path, "/nowrite"); }
 static const char* shdw_libc_try_rewrite(const char* path) { (void)path; return "/absent"; }
 
 static shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd, const char* path, char* out, size_t len) {
@@ -129,6 +139,7 @@ static int create_stat(const char *path, struct stat *st) {
 static BOOL shdw_path_is_external_hidden_metadata(const char *p) { return under(p, "/hidden"); }
 static BOOL shdw_path_ruleset_denied_nofollow(const char *p) { return is_restricted(p); }
 static BOOL shdw_at_path_denied_nofollow_positive(int d, const char *p) { return shdw_at_path_denied(d, p); }
+static int shdw_at_path_mkdir_denied_errno(int d, const char *p) { (void)d; return under(p, "/hidden/ro") ? EROFS : ENOENT; }
 #define stat(...) create_stat(__VA_ARGS__)
 '''
 
@@ -181,6 +192,20 @@ static int o_mknodat(int fd, const char *path, mode_t mode, dev_t dev) {
 static int o_fclonefileat(int srcfd, int dstfd, const char *dst, uint32_t flags) {
     (void)flags; assert(dstfd == AT_FDCWD && !dst[0]);
     errno = srcfd < 0 ? EBADF : ENOENT; return -1;
+}
+static char seen_from[PATH_MAX + 1], seen_to[PATH_MAX + 1];
+static const char *from_ptr, *to_ptr;
+static int seen_fromfd, seen_tofd;
+static int o_renameat(int fromfd, const char *from, int tofd, const char *to) {
+    seen_fromfd = fromfd; seen_tofd = tofd; from_ptr = from; to_ptr = to;
+    // The operand may live on the wrapper's stack: copy it.
+    snprintf(seen_from, sizeof(seen_from), "%s", from);
+    snprintf(seen_to, sizeof(seen_to), "%s", to);
+    return 0;
+}
+static int o_rename(const char *from, const char *to) { return o_renameat(AT_FDCWD, from, AT_FDCWD, to); }
+static int o_clonefileat(int fromfd, const char *from, int tofd, const char *to, uint32_t flags) {
+    (void)flags; return o_renameat(fromfd, from, tofd, to);
 }
 static FILE* o_freopen(const char* path, const char* m, FILE* s) {
     (void)s;
@@ -282,6 +307,8 @@ int main(void) {
     original_link = o_link; original_linkat = o_linkat;
     original_mknod = o_mknod; original_mknodat = o_mknodat;
     original_fclonefileat = o_fclonefileat;
+    original_rename = o_rename; original_renameat = o_renameat;
+    original_clonefileat = o_clonefileat;
     memcpy(path, "/hidden/file/", 13);
     memset(path + 13, 'x', 256); path[269] = 0;
     external = true; calls = closed = 0;
@@ -293,6 +320,33 @@ int main(void) {
     assert(replaced_link("/directory", path) == -1 && errno == EPERM);
     assert(replaced_linkat(AT_FDCWD, "/directory", -99, path, 0) == -1 && errno == EPERM);
     assert(replaced_fclonefileat(-99, -98, path, 0) == -1 && errno == EBADF);
+    // Hidden non-directory parent: absent operand, either side, dirfd dropped.
+    replaced_rename("/hidden/file/child", "/ok/x");
+    assert(!seen_from[0] && !strcmp(seen_to, "/ok/x"));
+    replaced_renameat(-99, "/hidden/file/child", 42, "relative");
+    assert(seen_fromfd == AT_FDCWD && !seen_from[0] && seen_tofd == 42 && !strcmp(seen_to, "relative"));
+    replaced_clonefileat(42, "relative", -99, "/hidden/file/child", 0);
+    assert(seen_fromfd == 42 && !strcmp(seen_from, "relative") && seen_tofd == AT_FDCWD && !seen_to[0]);
+    // Overlong names reach the kernel past a hidden directory and the write gate.
+    replaced_rename("/ok/x", "/nowrite/x");
+    assert(!seen_to[0]);
+    char overlong[300] = "/nowrite/";
+    memset(overlong + 9, 'x', 256);
+    replaced_rename(overlong, overlong);
+    assert(from_ptr == overlong && to_ptr == overlong);
+    memcpy(overlong, "/hidden/", 8); memset(overlong + 8, 'x', 256); overlong[264] = 0;
+    replaced_rename("/ok/x", overlong);
+    assert(to_ptr == overlong);
+    // Read-only parent: an absent sibling, so the kernel itself answers EROFS.
+    replaced_rename("/hidden/ro/file", "/ok/x");
+    assert(!strcmp(seen_from, "/hidden/ro/\1"));
+    replaced_renameat(AT_FDCWD, "/ok/x", -99, "/hidden/ro/dir//");
+    assert(seen_tofd == AT_FDCWD);
+    assert(!strcmp(seen_to, "/hidden/ro/\1//"));
+    replaced_clonefileat(AT_FDCWD, "/hidden/ro/file", AT_FDCWD, "/hidden/ro/file", 0);
+    assert(!seen_from[0] && !strcmp(seen_to, "/hidden/ro/\1"));
+    replaced_rename("/hidden/ro/..", "/ok/x");
+    assert(!seen_from[0]);
     assert(shdw_stub_openat_submit_fd(-99, path, "") == AT_FDCWD);
     assert(shdw_stub_openat_submit_fd(-99, "relative", "") == -99);
     assert(shdw_stub_openat_submit_fd(-99, path, path) == -99);
@@ -363,7 +417,7 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="shadow-open-family-") as tmp:
     test, executable = Path(tmp) / "test.c", Path(tmp) / "test"
     test.write_text(prefix + rules + "\n" + stub_policy + "\n" + create_fakes +
-                    create_policy + "\n" + create_length +
+                    create_policy + "\n" + create_length + "\n" + submit_helpers +
                     "\n#undef stat\n#undef strlcpy\n#undef pthread_setcancelstate\n" + hooks + suffix)
     subprocess.run([os.environ.get("CC", "cc"), "-D_GNU_SOURCE", "-std=gnu11", "-Wall", "-Wextra",
                     str(test), "-o", str(executable)], check=True)

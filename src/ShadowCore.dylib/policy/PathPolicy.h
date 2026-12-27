@@ -55,6 +55,25 @@ int shdw_at_create_path_length(int dirfd, const char *pathname);
 BOOL shdw_at_path_create_denied(int dirfd, const char *pathname);
 BOOL shdw_at_path_create_denied_nofollow(int dirfd, const char *pathname);
 
+// Operand to submit in place of a denied rename or create-destination one, so
+// the kernel keeps its validation order: "" (absent), or under a read-only
+// parent an absent sibling built in `out` (PATH_MAX bytes), which answers
+// EROFS as stock does.
+const char *shdw_absent_operand(int dirfd, const char *pathname, char *out);
+
+// rename-family operand to submit: the absent operand when the entry (or a
+// hidden non-directory ancestor) must look absent; destinations also honor the
+// write boundary. Overlong names forward.
+const char *shdw_rename_submit_path(int dirfd, const char *pathname,
+                                    BOOL destination, char *out);
+
+// An absolute operand replaced by "" must drop its (ignored) dirfd, or the
+// kernel would start validating it.
+static inline int shdw_submit_dirfd(int dirfd, const char *pathname,
+                                    const char *submit) {
+  return submit != pathname && pathname[0] == '/' ? AT_FDCWD : dirfd;
+}
+
 // Fault-safe Darwin copyinstr-shaped validation; returns 0, EFAULT, or ENAMETOOLONG.
 int shdw_symlink_target_error(const char *target);
 
