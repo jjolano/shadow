@@ -763,14 +763,14 @@ int replaced___chmod_extended(const char* path, uid_t uid, gid_t gid, int mode, 
 int (*original___mkdir_extended)(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity);
 int replaced___mkdir_extended(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity) {
     BOOL ext = isCallerExternal();
-    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    const char* submit = ext && shdw_at_path_create_denied(AT_FDCWD, path) ? "" : path;
     return original___mkdir_extended(submit, uid, gid, mode, xsecurity);
 }
 
 int (*original___mkfifo_extended)(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity);
 int replaced___mkfifo_extended(const char* path, uid_t uid, gid_t gid, int mode, void* xsecurity) {
     BOOL ext = isCallerExternal();
-    const char* submit = shdw_stub_mutation_submit_path(path, ext);
+    const char* submit = ext && shdw_at_path_create_denied(AT_FDCWD, path) ? "" : path;
     return original___mkfifo_extended(submit, uid, gid, mode, xsecurity);
 }
 
@@ -859,8 +859,14 @@ int replaced___unlink(const char* path) {
 int (*original___unlinkat)(int fd, const char* path, int flag);
 int replaced___unlinkat(int fd, const char* path, int flag) {
     BOOL ext = isCallerExternal();
-    const char* submit = shdw_stub_at_path_denied(fd, path, ext) ? "" : path;
-    return original___unlinkat(fd, submit, flag);
+    if(ext && shdw_at_path_denied_nofollow_positive(fd, path)) {
+        if(SHDW_IS_DIR_REMOVAL(flag)) {
+            errno = shdw_at_path_mkdir_denied_errno(fd, path);
+            return -1;
+        }
+        return original___unlinkat(fd, "", flag);
+    }
+    return original___unlinkat(fd, path, flag);
 }
 
 int (*original_removefile)(const char* path, removefile_state_t state, removefile_flags_t flags);

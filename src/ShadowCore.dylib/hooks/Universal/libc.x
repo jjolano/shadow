@@ -2594,16 +2594,32 @@ static int replaced_getattrlistbulk(int dirfd, void* attrList, void* attrBuf, si
     }
 }
 
+static int shdw_symlink_policy_errno(int dirfd, const char* path) {
+    if(path && strnlen(path, PATH_MAX) < PATH_MAX &&
+       path[0] == '/' && path[strspn(path, "/")] == '\0')
+        return EISDIR;
+    if(path && path[0] && strnlen(path, PATH_MAX) < PATH_MAX &&
+       shdw_at_path_mkdir_denied_errno(dirfd, path) == EROFS)
+        return EROFS;
+    return EACCES;
+}
+
 static int (*original_symlink)(const char* path1, const char* path2);
 static int replaced_symlink(const char* path1, const char* path2) {
-    if(!isCallerExternal()) {
+    if(!isCallerExternal() || shdw_symlink_target_error(path1) ||
+       (path2 && strnlen(path2, PATH_MAX) == PATH_MAX)) {
         return original_symlink(path1, path2);
+    }
+
+    if(shdw_at_path_create_denied_nofollow(AT_FDCWD, path2)) {
+        errno = shdw_at_path_mkdir_denied_errno(AT_FDCWD, path2);
+        return -1;
     }
 
     // Check both the link location (path2) and the link TARGET (path1):
     // detection code can create a symlink pointing at a restricted path.
-    if([_shadow isCPathRestricted:path1] || [_shadow isCPathRestricted:path2]) {
-        errno = EACCES;
+    if([_shadow isCPathRestricted:path1]) {
+        errno = shdw_symlink_policy_errno(AT_FDCWD, path2);
         return -1;
     }
 
@@ -2632,7 +2648,7 @@ static int replaced_symlink(const char* path1, const char* path2) {
         NSString* joined = [[linkDir stringByAppendingPathComponent:target] stringByStandardizingPath];
 
         if([_shadow isCPathRestricted:[joined fileSystemRepresentation]]) {
-            errno = EACCES;
+            errno = shdw_symlink_policy_errno(AT_FDCWD, path2);
             return -1;
         }
     }
@@ -2717,7 +2733,9 @@ static int replaced_unlinkat(int dirfd, const char* pathname, int flags) {
         return original_unlinkat(dirfd, pathname, flags);
     }
 
-    if(shdw_at_path_denied(dirfd, pathname)) {
+    if(shdw_at_path_denied_nofollow_positive(dirfd, pathname)) {
+        if(SHDW_IS_DIR_REMOVAL(flags))
+            errno = shdw_at_path_mkdir_denied_errno(dirfd, pathname);
         return -1;
     }
 
@@ -2745,12 +2763,14 @@ static int replaced_linkat(int dirfd1, const char* path1, int dirfd2, const char
 
 static int (*original_symlinkat)(const char* path1, int dirfd, const char* path2);
 static int replaced_symlinkat(const char* path1, int dirfd, const char* path2) {
-    if(!isCallerExternal()) {
+    if(!isCallerExternal() || shdw_symlink_target_error(path1) ||
+       (path2 && strnlen(path2, PATH_MAX) == PATH_MAX)) {
         return original_symlinkat(path1, dirfd, path2);
     }
 
     // Link LOCATION (path2, resolved against dirfd): same policy as symlink.
-    if(shdw_at_path_denied(dirfd, path2)) {
+    if(shdw_at_path_create_denied_nofollow(dirfd, path2)) {
+        errno = shdw_at_path_mkdir_denied_errno(dirfd, path2);
         return -1;
     }
 
@@ -2758,7 +2778,7 @@ static int replaced_symlinkat(const char* path1, int dirfd, const char* path2) {
     // containing the link, so classify the joined path, not the raw string.
     if(path1 && path1[0] == '/') {
         if([_shadow isCPathRestricted:path1]) {
-            errno = EACCES;
+            errno = shdw_symlink_policy_errno(dirfd, path2);
             return -1;
         }
     } else if(path1 && path1[0]) {
@@ -2807,7 +2827,7 @@ static int replaced_symlinkat(const char* path1, int dirfd, const char* path2) {
         NSString* joined = [[linkDir stringByAppendingPathComponent:target] stringByStandardizingPath];
 
         if([_shadow isCPathRestricted:[joined fileSystemRepresentation]]) {
-            errno = EACCES;
+            errno = shdw_symlink_policy_errno(dirfd, path2);
             return -1;
         }
     }
@@ -2883,7 +2903,7 @@ static int replaced_mkdirat(int dirfd, const char* path, mode_t mode) {
         return original_mkdirat(dirfd, path, mode);
     }
 
-    if(shdw_at_path_denied(dirfd, path)) {
+    if(shdw_at_path_create_denied(dirfd, path)) {
         // Kernel validation order: a read-only destination parent fails with
         // EROFS before the leaf's existence is consulted. The shared helper
         // inspects the parent mount non-mutatingly and answers EROFS there,
@@ -2978,7 +2998,7 @@ static int replaced_mkdir(const char* pathname, mode_t mode) {
         return original_mkdir(pathname, mode);
     }
 
-    if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
+    if(shdw_at_path_create_denied(AT_FDCWD, pathname)) {
         // Same denial contract as the raw/inline mkdir routes: a read-only
         // destination parent answers the kernel's pre-existence EROFS shape,
         // otherwise the hidden absent shape (ENOENT/ENOTDIR).
@@ -3008,9 +3028,11 @@ static int replaced_mkdirx_np(const char* pathname, filesec_t fsec) {
     if(!ext || shdw_path_is_main_bundle_exempt(pathname)) {
         return original_mkdirx_np(pathname, fsec);
     }
-    if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
-        errno = ENOENT;
-        return -1;
+    if(shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+        int result = original_mkdirx_np("", fsec);
+        if(result == -1 && errno == ENOENT)
+            errno = shdw_at_path_mkdir_denied_errno(AT_FDCWD, pathname);
+        return result;
     }
     return original_mkdirx_np(pathname, fsec);
 }
@@ -3021,9 +3043,11 @@ static int replaced_mkfifox_np(const char* pathname, filesec_t fsec) {
     if(!ext || shdw_path_is_main_bundle_exempt(pathname)) {
         return original_mkfifox_np(pathname, fsec);
     }
-    if(shdw_path_is_external_hidden(pathname) || [_shadow isCPathRestricted:pathname]) {
-        errno = ENOENT;
-        return -1;
+    if(shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+        int result = original_mkfifox_np("", fsec);
+        if(result == -1 && errno == ENOENT)
+            errno = shdw_at_path_mkdir_denied_errno(AT_FDCWD, pathname);
+        return result;
     }
     return original_mkfifox_np(pathname, fsec);
 }
@@ -3695,7 +3719,7 @@ static const shdw_hook_desc_t shdw_libc_hooks[] = {
     { "setattrlist",            (void*)&replaced_setattrlist,              (void**)&original_setattrlist,              LIBC,   0 },
     { "setattrlistat",          (void*)&replaced_setattrlistat,            (void**)&original_setattrlistat,            LIBC,   0 },
     { "getattrlistbulk",        (void*)&replaced_getattrlistbulk,          (void**)&original_getattrlistbulk,          LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
-    { "symlink",                (void*)&replaced_symlink,                  (void**)&original_symlink,                  LIBC,   LIBC },
+    { "symlink",                (void*)&replaced_symlink,                  (void**)&original_symlink,                  LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "rename",                 (void*)&replaced_rename,                   (void**)&original_rename,                   LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "remove",                 (void*)&replaced_remove,                   (void**)&original_remove,                   LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},
     { "unlink",                 (void*)&replaced_unlink,                   (void**)&original_unlink,                   LIBC,   LIBC, SHDW_HOOK_FALLBACK_REBIND},

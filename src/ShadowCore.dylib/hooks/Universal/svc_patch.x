@@ -364,16 +364,22 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         // Same predicate PAIR as the libc/syscall(2) path hooks: the ruleset
         // AND the external-hidden set. A raw svc lookup must not expose an
         // object the wrappers report absent.
+        if((int)sysno == SYS_mkdir_extended || (int)sysno == SYS_mkfifo_extended) {
+            if(saved && shdw_at_path_create_denied(AT_FDCWD, path))
+                saved[18] = (uint64_t)(uintptr_t)"";
+            return 0;
+        }
+
+        // Plain mkdir uses the shared create check, including its length gate.
+        if((int)sysno == SYS_mkdir) {
+            return shdw_at_path_create_denied(AT_FDCWD, path)
+                ? shdw_at_path_mkdir_denied_errno(AT_FDCWD, path) : 0;
+        }
+
         BOOL hidden = shdw_path_is_external_hidden(path);
 
         if(!hidden && ![_shadow isCPathRestricted:path]) {
             return 0;
-        }
-
-        // Plain mkdir shares mkdirat's destination-parent validation order:
-        // a read-only parent answers EROFS rather than the hidden shape.
-        if((int)sysno == SYS_mkdir) {
-            return shdw_at_path_mkdir_denied_errno(AT_FDCWD, path);
         }
 
         // External-hidden objects always answer synthetic ENOENT (the
@@ -408,10 +414,15 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         // denial; the trampoline ignores errno and synthesizes the raw
         // return instead). mkdirat keeps the kernel's read-only-parent
         // validation error (EROFS) through the shared non-mutating helper.
-        if(!shdw_at_path_denied((int)a0, path)) {
+        if(!((int)sysno == SYS_mkdirat
+                 ? shdw_at_path_create_denied((int)a0, path)
+                 : (int)sysno == SYS_unlinkat
+                     ? shdw_at_path_denied_nofollow_positive((int)a0, path)
+                     : shdw_at_path_denied((int)a0, path))) {
             return 0;
         }
-        if((int)sysno == SYS_mkdirat) {
+        if((int)sysno == SYS_mkdirat ||
+           ((int)sysno == SYS_unlinkat && SHDW_IS_DIR_REMOVAL((int)a2))) {
             return shdw_at_path_mkdir_denied_errno((int)a0, path);
         }
 
@@ -425,6 +436,16 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         }
 
         return ENOENT;
+    }
+
+    if(cat == SHADW_RAW_CAT_SYMLINKAT) {
+        int dirfd = (int)sysno == SYS_symlink ? AT_FDCWD : (int)a1;
+        const char* path = (const char*)((int)sysno == SYS_symlink ? a1 : a2);
+        if(shdw_at_path_create_denied_nofollow(dirfd, path)) {
+            int error = shdw_symlink_target_error((const char*)a0);
+            return error ? error : shdw_at_path_mkdir_denied_errno(dirfd, path);
+        }
+        return 0;
     }
 
 #ifdef SYS_freadlink

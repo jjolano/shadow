@@ -8,9 +8,16 @@
 #import <Foundation/Foundation.h>
 #import <Shadow/WritePolicy.h>
 #import <dirent.h>
+#import <fcntl.h>
 #import <stddef.h>
 #import <stdint.h>
 #import <sys/types.h>
+
+#ifndef AT_REMOVEDIR_DATALESS
+#define AT_REMOVEDIR_DATALESS 0x0100
+#endif
+#define SHDW_IS_DIR_REMOVAL(flags) \
+  ((flags) != 0 && ((flags) & ~(AT_REMOVEDIR | AT_REMOVEDIR_DATALESS)) == 0)
 
 typedef enum {
   SHADW_DIRFD_OK = 0,   // `out` holds the resolved parent directory
@@ -39,11 +46,22 @@ shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd, const char *path,
 // when the query must be denied (errno = ENOENT already set).
 BOOL shdw_at_path_denied(int dirfd, const char *pathname);
 
+// Create destinations also hide a hidden non-directory intermediate parent.
+BOOL shdw_at_path_create_denied(int dirfd, const char *pathname);
+BOOL shdw_at_path_create_denied_nofollow(int dirfd, const char *pathname);
+
+// Fault-safe Darwin copyinstr-shaped validation; returns 0, EFAULT, or ENAMETOOLONG.
+int shdw_symlink_target_error(const char *target);
+
 // Entry-identity twin of shdw_at_path_denied for the *at mutators
 // (renameat/renameatx_np): identical dirfd resolution, ruleset shape and
 // errno contract, but the external-hidden verdict is the nofollow half, so a
 // link operand classifies as the entry the kernel will move, not its target.
 BOOL shdw_at_path_denied_nofollow(int dirfd, const char *pathname);
+
+// For entry mutators, a failed terminal-directory lookup is not itself a
+// hidden verdict; preserve the kernel error unless hiding is positive.
+BOOL shdw_at_path_denied_nofollow_positive(int dirfd, const char *pathname);
 
 // Kernel-order errno for a denied mkdirat operand: the destination parent's
 // mount is inspected non-mutatingly (inside SHADOW_INTERNAL_SCOPE); EROFS is

@@ -1294,6 +1294,135 @@ shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd, const char *path,
   return SHADW_DIRFD_ORIGINAL;
 }
 
+int shdw_symlink_target_error(const char *target) {
+  if (!target)
+    return EFAULT;
+  int saved_errno = errno;
+  char copy[PATH_MAX];
+  size_t offset = 0;
+  int result = ENAMETOOLONG;
+  while (offset < sizeof(copy)) {
+    uintptr_t address = (uintptr_t)target + offset;
+    size_t size = vm_page_size - (address % vm_page_size);
+    if (size > sizeof(copy) - offset)
+      size = sizeof(copy) - offset;
+    vm_size_t copied = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)address,
+        (vm_size_t)size, (vm_address_t)(uintptr_t)(copy + offset), &copied);
+    if (kr != KERN_SUCCESS || copied != size) {
+      result = EFAULT;
+      break;
+    }
+    if (memchr(copy + offset, '\0', size)) {
+      result = 0;
+      break;
+    }
+    offset += size;
+  }
+  errno = saved_errno;
+  return result;
+}
+
+static BOOL shdw_at_path_create_denied_impl(int dirfd, const char *pathname,
+                                            BOOL nofollow) {
+  if (!pathname || !pathname[0] || strnlen(pathname, PATH_MAX) == PATH_MAX)
+    return NO;
+  if (nofollow ? shdw_at_path_denied_nofollow_positive(dirfd, pathname)
+               : shdw_at_path_denied(dirfd, pathname))
+    return YES;
+  if (shdw_at_path_bundle_exempt(dirfd, pathname))
+    return NO;
+
+  int saved_errno = errno;
+  char full[PATH_MAX * 2];
+  if (pathname[0] == '/') {
+    if (strlcpy(full, pathname, sizeof(full)) >= sizeof(full))
+      return NO;
+  } else {
+    char base[PATH_MAX];
+    if (shdw_resolve_dirfd_path(dirfd, pathname, base, sizeof(base)) != SHADW_DIRFD_OK)
+      return NO;
+    int n = snprintf(full, sizeof(full), "%s/%s", base, pathname);
+    if (n <= 0 || (size_t)n >= sizeof(full))
+      return NO;
+  }
+
+  BOOL denied = NO;
+  SHADOW_INTERNAL_SCOPE {
+    // Probe each actual traversal prefix in order, without lexical ".."
+    // collapse. Stop at the first missing or non-directory component.
+    for (char *p = full + 1; *p; p++) {
+      if (*p != '/' || p[-1] == '/')
+        continue;
+      char *next = p + 1;
+      while (*next == '/')
+        next++;
+      if (!*next)
+        break;
+      *p = '\0';
+      struct stat st;
+      int status = stat(full, &st);
+      if (status == 0 && !S_ISDIR(st.st_mode)) {
+        denied = shdw_path_is_external_hidden_metadata(full) ||
+                 shdw_path_ruleset_denied_nofollow(full);
+      }
+      *p = '/';
+      if (status != 0 || !S_ISDIR(st.st_mode))
+        break;
+    }
+  }
+  errno = denied ? ENOENT : saved_errno;
+  return denied;
+}
+
+BOOL shdw_at_path_create_denied(int dirfd, const char *pathname) {
+  return shdw_at_path_create_denied_impl(dirfd, pathname, NO);
+}
+
+BOOL shdw_at_path_create_denied_nofollow(int dirfd, const char *pathname) {
+  return shdw_at_path_create_denied_impl(dirfd, pathname, YES);
+}
+
+BOOL shdw_at_path_denied_nofollow_positive(int dirfd, const char *pathname) {
+  if (!pathname || !pathname[0] || !shdw_path_is_terminal_directory_form(pathname))
+    return shdw_at_path_denied_nofollow(dirfd, pathname);
+
+  int saved_errno = errno;
+  char full[PATH_MAX * 2];
+  if (pathname[0] == '/') {
+    if (strlcpy(full, pathname, sizeof(full)) >= sizeof(full))
+      return NO;
+  } else {
+    char parent[PATH_MAX];
+    if (shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent)) != SHADW_DIRFD_OK)
+      return shdw_at_path_denied_nofollow(dirfd, pathname);
+    int n = snprintf(full, sizeof(full), "%s/%s", parent, pathname);
+    if (n <= 0 || (size_t)n >= sizeof(full))
+      return NO;
+  }
+
+  char resolved[PATH_MAX];
+  BOOL exists;
+  SHADOW_INTERNAL_SCOPE {
+    exists = shdw_path_terminal_directory_realpath(full, resolved);
+  }
+  if (exists) {
+    errno = saved_errno;
+    return shdw_at_path_denied_nofollow(dirfd, pathname);
+  }
+
+  BOOL hidden = shdw_path_is_external_hidden_metadata(full);
+  if (!hidden) {
+    @autoreleasepool {
+      NSString *path = [NSString stringWithUTF8String:full];
+      hidden = path && [_shadow isPathRestricted:path
+                                     options:@{kShadowRestrictionNoFollow : @YES}];
+    }
+  }
+  errno = hidden ? ENOENT : saved_errno;
+  return hidden;
+}
+
 // Kernel-order errno for a denied mkdirat operand (contract in PathPolicy.h):
 // resolve the destination parent (dirfd-aware, non-mutating) and inspect its
 // mount flags inside SHADOW_INTERNAL_SCOPE. A read-only destination parent is
@@ -1354,7 +1483,7 @@ int shdw_at_path_mkdir_denied_errno(int dirfd, const char *pathname) {
         // (e.g. a genuine regular-file dirfd). A hidden/ruleset-denied
         // parent's type must stay hidden: ENOENT.
         BOOL parentHidden =
-            shdw_path_is_external_hidden_nofollow(full) ||
+            shdw_path_is_external_hidden_metadata(full) ||
             shdw_path_ruleset_denied_nofollow(full);
         result = parentHidden ? ENOENT : ENOTDIR;
       }

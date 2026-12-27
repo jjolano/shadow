@@ -754,8 +754,11 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 // policy/PathPolicy.m). mkdirat preserves the kernel's
                 // read-only-parent validation error (EROFS) via the shared
                 // non-mutating helper; other AT syscalls keep ENOENT.
-                if(shdw_at_path_denied(dirfd, pathname)) {
-                    if(number == SYS_mkdirat) {
+                if(number == SYS_mkdirat ? shdw_at_path_create_denied(dirfd, pathname)
+                   : number == SYS_unlinkat ? shdw_at_path_denied_nofollow_positive(dirfd, pathname)
+                                            : shdw_at_path_denied(dirfd, pathname)) {
+                    int unlink_flags = number == SYS_unlinkat ? (int)va_arg(inspect, intptr_t) : 0;
+                    if(number == SYS_mkdirat || SHDW_IS_DIR_REMOVAL(unlink_flags)) {
                         errno = shdw_at_path_mkdir_denied_errno(dirfd, pathname);
                     }
                     va_end(inspect);
@@ -900,7 +903,7 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
             } break;
 
             case SHADW_RAW_CAT_SYMLINKAT: {
-                (void) va_arg(inspect, const char *);  // target
+                const char* target = va_arg(inspect, const char *);
                 // symlink(2) shares this case: (target, link), no dirfd slot.
                 int dstfd = number == SYS_symlink ? AT_FDCWD : (int) va_arg(inspect, intptr_t);
                 const char* dst = va_arg(inspect, const char *);
@@ -910,7 +913,9 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 // ENOENT). The TARGET needs no raw check: a symlink target need
                 // not exist, so hidden-vs-absent targets succeed identically —
                 // no natural split to close.
-                if(shdw_at_path_denied(dstfd, dst)) {
+                if(shdw_at_path_create_denied_nofollow(dstfd, dst)) {
+                    int error = shdw_symlink_target_error(target);
+                    errno = error ? error : shdw_at_path_mkdir_denied_errno(dstfd, dst);
                     va_end(inspect);
                     return -1;
                 }
@@ -1223,6 +1228,18 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
             case SHADW_RAW_CAT_PATH: {
                 const char* pathname = va_arg(inspect, const char *);
 
+                if(number == SYS_mkdir_extended || number == SYS_mkfifo_extended) {
+                    if(shdw_at_path_create_denied(AT_FDCWD, pathname)) {
+                        uid_t uid = (uid_t)va_arg(inspect, intptr_t);
+                        gid_t gid = (gid_t)va_arg(inspect, intptr_t);
+                        int mode = (int)va_arg(inspect, intptr_t);
+                        void* security = va_arg(inspect, void *);
+                        va_end(inspect);
+                        return original_syscall(number, "", uid, gid, mode, security);
+                    }
+                    break;
+                }
+
                 // Rmdir keeps the ruleset-only nofollow lane; external-hidden
                 // mutation filtering is not observable on the read-only mount.
                 if(number == SYS_rmdir) {
@@ -1232,8 +1249,10 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                         va_end(inspect);
                         return -1;
                     }
-                } else if(shdw_path_is_external_hidden(pathname)
-                          || [_shadow isCPathRestricted:pathname]) {
+                } else if(number == SYS_mkdir
+                              ? shdw_at_path_create_denied(AT_FDCWD, pathname)
+                              : (shdw_path_is_external_hidden(pathname)
+                                 || [_shadow isCPathRestricted:pathname])) {
                     // Plain mkdir shares mkdirat's destination-parent
                     // validation order: a read-only parent answers EROFS
                     // rather than the hidden absent shape.
