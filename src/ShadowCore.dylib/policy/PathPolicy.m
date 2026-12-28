@@ -613,16 +613,15 @@ BOOL shdw_path_is_main_bundle_exempt(const char *pathname) {
 // ".." on the spelling, but the kernel pops it on the target when the left
 // sibling names a symlink, so the two can resolve to different objects.
 // When the spelling contains ".." and the lexical verdict missed, the
-// parent directory is resolved through the kernel (open + F_GETPATH) and
+// parent directory is resolved through the kernel (F_GETPATH or realpath) and
 // the leaf re-attached, yielding the spelling the kernel actually answers
 // for. Parent-only, never the leaf: resolving the leaf itself would follow
 // a trailing symlink and change what the caller asked about. Returns NULL
-// when there is no "..", when the parent cannot be opened, or when the
+// when there is no "..", when the parent cannot be resolved, or when the
 // physical spelling equals the input (the lexical verdict then stands).
 // Thread-local scratch, compare immediately, never retain. Only reached on
-// a lexical miss, so the steady state pays one substring scan, not one open.
-// O_PATH does not exist on Darwin, so the parent directory fd carries the
-// resolution instead. Caller errno is preserved throughout.
+// a lexical miss, so the steady state pays one substring scan, not one lookup.
+// Caller errno is preserved throughout.
 static _Thread_local char shdw_physical_scratch[PATH_MAX];
 
 static const char *shdw_path_physical_spelling(const char *path) {
@@ -679,29 +678,34 @@ static const char *shdw_path_parent_spelling(const char *path) {
   }
   int saved_errno = errno;
   const char *physical = NULL;
-  // The parent may itself end in a slash after the split; open(2)
-  // tolerates that on directories.
   char parent[PATH_MAX];
   if (slash < sizeof(parent)) {
     memcpy(parent, path, slash);
     parent[slash] = '\0';
-    int fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd >= 0) {
-      char resolved[PATH_MAX];
-      if (fcntl(fd, F_GETPATH, resolved) != -1) {
-        size_t rn = strlen(resolved);
-        size_t leafn = end - slash;
-        if (rn + 1 + leafn < sizeof(shdw_physical_scratch)) {
-          memcpy(shdw_physical_scratch, resolved, rn);
-          shdw_physical_scratch[rn] = '/';
-          memcpy(shdw_physical_scratch + rn + 1, path + slash, leafn);
-          shdw_physical_scratch[rn + 1 + leafn] = '\0';
-          if (strcmp(shdw_physical_scratch, path) != 0) {
-            physical = shdw_physical_scratch;
-          }
-        }
+    char resolved[PATH_MAX];
+    BOOL found = NO;
+    SHADOW_INTERNAL_SCOPE {
+      int fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (fd >= 0) {
+        found = fcntl(fd, F_GETPATH, resolved) != -1;
+        close(fd);
       }
-      close(fd);
+      // Search permission suffices for namei even when opening the parent for
+      // reading fails. Resolve only that parent, never the final entry.
+      if (!found)
+        found = realpath(parent, resolved) != NULL;
+    }
+    if (found) {
+      size_t rn = strlen(resolved);
+      size_t leafn = end - slash;
+      if (rn + 1 + leafn < sizeof(shdw_physical_scratch)) {
+        memcpy(shdw_physical_scratch, resolved, rn);
+        shdw_physical_scratch[rn] = '/';
+        memcpy(shdw_physical_scratch + rn + 1, path + slash, leafn);
+        shdw_physical_scratch[rn + 1 + leafn] = '\0';
+        if (strcmp(shdw_physical_scratch, path) != 0)
+          physical = shdw_physical_scratch;
+      }
     }
   }
   errno = saved_errno;
@@ -709,7 +713,7 @@ static const char *shdw_path_parent_spelling(const char *path) {
 }
 // Positive metadata-only hidden verdict for mount-metadata hooks (contract in
 // PathPolicy.h): lexical exact list first, then parent-alias resolution via
-// shdw_path_parent_spelling (O_DIRECTORY parent fd, never the leaf), then
+// shdw_path_parent_spelling (resolved parent, never the leaf), then
 // terminal-symlink resolution with lstat/readlink (never open). Only a
 // positive hidden identification returns YES; a failed resolution leaves the
 // original query to answer the native error. Kept outside the verifier-
@@ -1439,9 +1443,11 @@ BOOL shdw_at_path_create_denied_nofollow(int dirfd, const char *pathname) {
   return shdw_at_path_create_denied_impl(dirfd, pathname, YES);
 }
 
-BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags) {
+static BOOL shdw_at_metadata_path_denied_impl(int dirfd, const char *pathname,
+                                              int flags, BOOL nofollow_final) {
   if (!(flags & AT_SYMLINK_NOFOLLOW_ANY) || !pathname || !pathname[0])
-    return shdw_at_path_create_denied(dirfd, pathname);
+    return nofollow_final ? shdw_at_path_create_denied_nofollow(dirfd, pathname)
+                          : shdw_at_path_create_denied(dirfd, pathname);
 
   size_t length = strnlen(pathname, PATH_MAX);
   if (length == PATH_MAX)
@@ -1454,11 +1460,6 @@ BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags) {
     for (char *p = prefix + 1; *p; p++) {
       if (*p != '/' || p[-1] == '/')
         continue;
-      char *next = p + 1;
-      while (*next == '/')
-        next++;
-      if (!*next)
-        break;
       *p = '\0';
       struct stat st;
       int status = fstatat(dirfd, prefix, &st, AT_SYMLINK_NOFOLLOW);
@@ -1474,7 +1475,13 @@ BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags) {
     }
   }
   errno = denied ? ENOENT : saved_errno;
-  return symlink ? denied : shdw_at_path_create_denied(dirfd, pathname);
+  return symlink ? denied :
+      (nofollow_final ? shdw_at_path_create_denied_nofollow(dirfd, pathname)
+                      : shdw_at_path_create_denied(dirfd, pathname));
+}
+
+BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags) {
+  return shdw_at_metadata_path_denied_impl(dirfd, pathname, flags, NO);
 }
 
 BOOL shdw_at_attrlist_path_denied(int dirfd, const char *pathname,
@@ -1506,8 +1513,9 @@ BOOL shdw_at_attrlist_path_denied(int dirfd, const char *pathname,
   }
   if (bundle_exempt && shdw_at_path_bundle_exempt(dirfd, copy))
     return NO;
-  return shdw_at_metadata_path_denied(dirfd, copy,
-      (options & FSOPT_NOFOLLOW_ANY) ? AT_SYMLINK_NOFOLLOW_ANY : 0);
+  return shdw_at_metadata_path_denied_impl(dirfd, copy,
+      (options & FSOPT_NOFOLLOW_ANY) ? AT_SYMLINK_NOFOLLOW_ANY : 0,
+      (options & (FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)) != 0);
 }
 
 const char *shdw_absent_operand(int dirfd, const char *pathname, char *out) {
@@ -1740,6 +1748,11 @@ static BOOL shdw_at_path_denied_impl(int dirfd, const char *pathname,
                           : shdw_path_is_external_hidden(joined);
       }
       hidden = hidden || shdw_dir_leaf_external_hidden(parent, pathname);
+      // The final entry is not followed, but intermediate symlinks still
+      // resolve. Check that physical parent against the ruleset as for an
+      // absolute nofollow operand.
+      if (!hidden && nofollow && n > 0 && n < (int)sizeof(joined))
+        hidden = shdw_path_ruleset_denied_nofollow(joined);
 
       if (hidden) {
         denied = YES;

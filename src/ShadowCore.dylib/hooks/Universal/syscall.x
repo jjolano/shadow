@@ -1352,10 +1352,14 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 BOOL creates = NO;
                 int flags = 0;
                 if(number == SYS_open || number == SYS_open_nocancel ||
-                   number == SYS_open_extended || number == SYS_open_dprotected_np) {
+                    number == SYS_open_extended || number == SYS_open_dprotected_np) {
                     flags = (int)va_arg(inspect, intptr_t);
                     creates = (flags & O_CREAT) != 0;
                 }
+                // Invalid access mode is rejected before namei, without opening
+                // or modifying the hidden object. Let the kernel report it.
+                if(number == SYS_open_extended && (flags & O_ACCMODE) == O_ACCMODE)
+                    break;
                 int length = creates ? shdw_at_create_path_length(AT_FDCWD, pathname) : 0;
                 if(length < 0 && (number == SYS_open || number == SYS_open_nocancel)) {
                     mode_t mode = (mode_t)va_arg(inspect, intptr_t);

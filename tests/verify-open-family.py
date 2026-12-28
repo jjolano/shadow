@@ -40,7 +40,9 @@ create_length = brace_body(policy, "int shdw_at_create_path_length(")
 submit_helpers = "\n".join(brace_body(source, signature) for source, signature in (
     (policy, "BOOL shdw_at_path_create_denied("),
     (policy, "BOOL shdw_at_path_create_denied_nofollow("),
+    (policy, "static BOOL shdw_at_metadata_path_denied_impl("),
     (policy, "BOOL shdw_at_metadata_path_denied("),
+    (policy, "BOOL shdw_at_attrlist_path_denied("),
     (policy, "const char *shdw_absent_operand("),
     (policy, "const char *shdw_rename_submit_path("),
     (policy, "const char *shdw_link_submit_destination("),
@@ -64,6 +66,20 @@ typedef bool BOOL;
 #define YES true
 #define NO false
 #define AT_SYMLINK_NOFOLLOW_ANY 0x0800
+#define FSOPT_NOFOLLOW 0x00000001
+#define FSOPT_NOFOLLOW_ANY 0x00000800
+typedef size_t vm_size_t;
+typedef uintptr_t vm_address_t;
+typedef int kern_return_t;
+#define KERN_SUCCESS 0
+#define mach_task_self() 0
+static int vm_read_overwrite(int task, vm_address_t src, size_t n, vm_address_t dst, vm_size_t *copied) {
+    (void)task; memcpy((void *)dst, (void *)src, n); *copied = n; return KERN_SUCCESS;
+}
+static int shdw_copy_path(const char *src, char *dst) {
+    if(strlen(src) >= PATH_MAX) return -1;
+    strcpy(dst, src); return 0;
+}
 typedef void* test_filesec_t;
 #define filesec_t test_filesec_t
 #define shdw_stat64_t struct stat
@@ -95,7 +111,7 @@ static bool shdw_at_path_denied(int dirfd, const char* path) {
         snprintf(parent, sizeof(parent), "%s", path);
     }
     bool denied = under(parent, "/hidden") || is_restricted(parent) ||
-                  under(parent, "/ok/hiddenlink/child");
+                  under(parent, "/ok/hiddenlink");
     if(denied) errno = ENOENT;
     return denied;
 }
@@ -406,6 +422,21 @@ int main(void) {
     assert(replaced_utimensat(AT_FDCWD, "/hidden/link/child", NULL, AT_SYMLINK_NOFOLLOW_ANY) == -1 && errno == ENOENT);
     assert(replaced_utimensat(AT_FDCWD, "/ok/link/child", NULL, AT_SYMLINK_NOFOLLOW_ANY) == -1 && errno == ELOOP);
     assert(replaced_utimensat(AT_FDCWD, "/ok/hiddenlink/child", NULL, AT_SYMLINK_NOFOLLOW_ANY) == -1 && errno == ELOOP);
+    // Attrlist nofollow classifies the final link, not its hidden target.
+    assert(shdw_at_metadata_path_denied_impl(AT_FDCWD, "/ok/hiddenlink", 0, NO));
+    assert(!shdw_at_metadata_path_denied_impl(AT_FDCWD, "/ok/hiddenlink", 0, YES));
+    assert(!shdw_at_metadata_path_denied_impl(AT_FDCWD, "/ok/hiddenlink", AT_SYMLINK_NOFOLLOW_ANY, YES));
+    assert(!shdw_at_metadata_path_denied_impl(AT_FDCWD, "/ok/hiddenlink/child", AT_SYMLINK_NOFOLLOW_ANY, YES));
+    assert(!shdw_at_metadata_path_denied_impl(AT_FDCWD, "/ok/hiddenlink/", AT_SYMLINK_NOFOLLOW_ANY, YES));
+    assert(shdw_at_metadata_path_denied_impl(AT_FDCWD, "/hidden/link/", AT_SYMLINK_NOFOLLOW_ANY, YES));
+    assert(shdw_at_metadata_path_denied_impl(AT_FDCWD, "/hidden/link/child", AT_SYMLINK_NOFOLLOW_ANY, YES));
+    for(int getter = 0; getter <= 1; getter++) {
+        assert(shdw_at_attrlist_path_denied(AT_FDCWD, "/ok/hiddenlink", 0, getter));
+        assert(!shdw_at_attrlist_path_denied(AT_FDCWD, "/ok/hiddenlink", FSOPT_NOFOLLOW, getter));
+        assert(!shdw_at_attrlist_path_denied(AT_FDCWD, "/ok/hiddenlink", FSOPT_NOFOLLOW_ANY, getter));
+        assert(!shdw_at_attrlist_path_denied(AT_FDCWD, "/ok/hiddenlink/child", FSOPT_NOFOLLOW_ANY, getter));
+        assert(shdw_at_attrlist_path_denied(AT_FDCWD, "/hidden/link/child", FSOPT_NOFOLLOW_ANY, getter));
+    }
     memcpy(overlong, "/ok/", 4); memset(overlong + 4, 'x', 256); overlong[260] = 0;
     replaced_chmod(overlong, 0);
     assert(from_ptr == overlong);

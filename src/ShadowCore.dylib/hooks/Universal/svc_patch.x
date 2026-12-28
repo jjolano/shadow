@@ -368,6 +368,11 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
        cat == SHADW_RAW_CAT_PATHOFF) {
         const char* path = (const char*)a0;
 
+        // Invalid access mode is rejected before namei and cannot open the
+        // object; preserve that kernel error on inline svc as on syscall(2).
+        if((int)sysno == SYS_open_extended && ((int)a1 & O_ACCMODE) == O_ACCMODE)
+            return 0;
+
         if(!path || !path[0]) {
             return 0;
         }

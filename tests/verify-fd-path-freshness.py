@@ -34,6 +34,7 @@ assert not re.search(anchor_pattern("CFRelease(nil) is a no-op"), libc)
 
 
 resolver = brace_body(source, "shdw_dirfd_status_t shdw_resolve_dirfd_path(int dirfd") + "\n"
+parent_spelling = brace_body(source, "static const char *shdw_path_parent_spelling(const char *path) {") + "\n"
 at_path = section(source, "static BOOL shdw_at_path_denied_impl(int dirfd", "BOOL shdw_fd_path_restricted")
 at_path = at_path.replace("@autoreleasepool {", "{")
 fd_path = section(source, "BOOL shdw_fd_path_restricted", "BOOL shdw_fd_path_bundle_exempt")
@@ -217,6 +218,27 @@ static bool is_at_restricted(const char* parent, const char* path) {
     return is_restricted(parent) || is_restricted(path);
 }
 
+static const char *shdw_path_parent_spelling(const char *path);
+static bool shdw_path_ruleset_denied_nofollow(const char* path) {
+    const char *resolved = shdw_path_parent_spelling(path);
+    return is_restricted(path) || is_restricted(resolved);
+}
+
+// Model a searchable but unreadable directory behind an intermediate link.
+static unsigned parent_lookups;
+static int unreadable_open(const char *path, int flags) {
+    (void)path; (void)flags; errno = EACCES; return -1;
+}
+static char *metadata_realpath(const char *path, char *resolved) {
+    parent_lookups++;
+    if(!strcmp(path, "/allowed/parent/alias/")) {
+        strcpy(resolved, "/restricted/unreadable");
+        return resolved;
+    }
+    errno = ENOENT;
+    return NULL;
+}
+
 static bool shdw_path_is_external_hidden(const char* path) {
     return path && !strncmp(path, "/hidden", strlen("/hidden"));
 }
@@ -365,6 +387,11 @@ int main(void) {
     options = shdw_readdir_options(&stream, &denied);
     assert(options && !strcmp(options, "/allowed/parent") && !denied && errno == EBUSY);
     assert(!shdw_at_path_denied(10, "child") && errno == EBUSY);
+    unsigned lookups = parent_lookups;
+    assert(shdw_at_path_denied_nofollow(10, "alias/child") && errno == ENOENT);
+    assert(parent_lookups > lookups);
+    errno = EBUSY;
+    assert(!shdw_at_path_denied_nofollow(10, "alias") && errno == EBUSY);
     paths[10] = "/restricted/parent";
     options = shdw_readdir_options(&stream, &denied);
     assert(options && !strcmp(options, "/restricted/parent") && !denied && errno == EBUSY);
@@ -463,7 +490,12 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="shadow-fd-freshness-") as tmp:
     test = Path(tmp) / "test.c"
     executable = Path(tmp) / "test"
-    test.write_text(prefix + resolver + cwd_join + at_path + fd_path + fd_bundle_exempt + readdir + union_span + post_span + libc_fstat + libc_readdir_r + libc_readdir + suffix)
+    test.write_text(prefix + resolver + cwd_join +
+                    "\nstatic _Thread_local char shdw_physical_scratch[PATH_MAX];\n"
+                    "#define SHADOW_INTERNAL_SCOPE if(1)\n"
+                    "#define open unreadable_open\n#define realpath metadata_realpath\n" +
+                    parent_spelling + "\n#undef open\n#undef realpath\n" +
+                    at_path + fd_path + fd_bundle_exempt + readdir + union_span + post_span + libc_fstat + libc_readdir_r + libc_readdir + suffix)
     subprocess.run([
         os.environ.get("CC", "cc"), "-D_GNU_SOURCE", "-std=c11", "-Wall", "-Wextra",
         str(test), "-o", str(executable),
