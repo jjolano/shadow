@@ -47,6 +47,7 @@ chunk = brace_body(source, "static void shdw_svc_patch_jit_chunk(")
 install = brace_body(source, "void shdw_svc_patch_install(void)")
 decision = brace_body(source, "static shdw_svc_jit_decision_t shdw_svc_jit_protect_decision(")
 untrack = brace_body(source, "void shdw_svc_jit_untrack_range(")
+scan_icache = brace_body(source, "void shdw_svc_scan_icache_range(")
 
 assert "mach_vm_read_overwrite" in preflight, \
     "JIT preflight must read through mach_vm_read_overwrite"
@@ -150,6 +151,28 @@ assert "replaced_pthread_jit_write_with_callback_np" in syscall_source and \
 assert "shdw_svc_jit_track_range" in source and \
        "shdw_svc_jit_track_range" in syscall_source, \
     "MAP_JIT mappings must be tracked for toggle-time rescanning"
+assert "shdw_svc_scan_icache_range" in source and \
+       "shdw_svc_scan_icache_range" in syscall_source, \
+    "sys_icache_invalidate hook must scan the flushed page range"
+assert "shdw_svc_jit_protect_after(" in scan_icache, \
+    "cache-range scan must reuse the post-transition JIT scanner"
+icache_hook = brace_body(
+    syscall_source,
+    "static void replaced_sys_icache_invalidate(void *address, size_t length) {",
+)
+assert "isCallerExternal()" in icache_hook, \
+    "sys_icache_invalidate hook must ignore Shadow-internal flushes"
+assert "shdw_svc_jit_dispatch_enter(" in icache_hook and \
+       "shdw_svc_jit_dispatch_leave(" in icache_hook, \
+    "sys_icache_invalidate hook must share the scanner recursion guard"
+assert anchor(icache_hook, "original_sys_icache_invalidate(") < \
+       anchor(icache_hook, "shdw_svc_scan_icache_range("), \
+    "sys_icache_invalidate must flush before rescanning the range"
+assert '"sys_icache_invalidate"' in syscall_source and \
+       '"_sys_icache_invalidate"' in syscall_source, \
+    "syscall.x must resolve and hook the exported sys_icache_invalidate"
+assert 'if(strcmp(name, "sys_icache_invalidate") == 0)' in syscall_source, \
+    "dlsym policy must expose the sys_icache_invalidate replacement"
 request_region = brace_body(source, "static BOOL shdw_svc_jit_request_region(")
 assert "shdw_svc_jit_track_range(" in request_region, \
     "executable transition regions must enter the tracked JIT range table"
@@ -326,6 +349,21 @@ static size_t shdw_svc_page_size(void) { return 0x1000; }
 
 __UNTRACK__
 
+static void *g_scan_address;
+static size_t g_scan_size;
+static vm_prot_t g_scan_prot;
+static int g_scan_calls;
+
+static void shdw_svc_jit_protect_after(void *address, size_t size,
+                                       vm_prot_t protection) {
+    g_scan_address = address;
+    g_scan_size = size;
+    g_scan_prot = protection;
+    g_scan_calls++;
+}
+
+__SCAN_ICACHE__
+
 static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 
 static void test_preflight(void) {
@@ -432,6 +470,39 @@ static void test_untrack_range(void) {
     assert(shdw_svc_jit_range_count == 0);
 }
 
+static void test_scan_icache_range(void) {
+    g_scan_address = NULL;
+    g_scan_size = 0;
+    g_scan_prot = 0;
+    g_scan_calls = 0;
+
+    shdw_svc_scan_icache_range((void *)0x1234, 1);
+    assert(g_scan_calls == 1);
+    assert(g_scan_address == (void *)0x1000);
+    assert(g_scan_size == 0x1000);
+    assert((g_scan_prot & VM_PROT_READ) != 0);
+    assert((g_scan_prot & VM_PROT_EXECUTE) != 0);
+
+    g_scan_calls = 0;
+    shdw_svc_scan_icache_range((void *)0x2000, 0x1000);
+    assert(g_scan_calls == 1);
+    assert(g_scan_address == (void *)0x2000);
+    assert(g_scan_size == 0x1000);
+
+    g_scan_calls = 0;
+    shdw_svc_scan_icache_range((void *)0x2ffc, 8);
+    assert(g_scan_calls == 1);
+    assert(g_scan_address == (void *)0x2000);
+    assert(g_scan_size == 0x2000);
+
+    g_scan_calls = 0;
+    shdw_svc_scan_icache_range(NULL, 0x1000);
+    shdw_svc_scan_icache_range((void *)0x1000, 0);
+    shdw_svc_scan_icache_range((void *)(UINTPTR_MAX - 0x10), 0x100);
+    shdw_svc_scan_icache_range((void *)(UINTPTR_MAX - 0xfff), 1);
+    assert(g_scan_calls == 0);
+}
+
 static void test_image_overlap(void) {
     struct mach_header *mh = make_image("__TEXT", 0x100000000ull, 0x8000);
     g_images[0] = mh;
@@ -458,6 +529,7 @@ int main(void) {
     test_preflight();
     test_protection_decision();
     test_untrack_range();
+    test_scan_icache_range();
     test_image_overlap();
     puts("verify-svc-jit: preflight and image-overlap assertions passed");
     return 0;
@@ -475,6 +547,7 @@ harness = (
     .replace("__PREFLIGHT__", preflight)
     .replace("__OVERLAP__", overlap)
     .replace("__UNTRACK__", untrack)
+    .replace("__SCAN_ICACHE__", scan_icache)
 )
 
 with tempfile.TemporaryDirectory(prefix="shadow-svc-jit-") as tmp:

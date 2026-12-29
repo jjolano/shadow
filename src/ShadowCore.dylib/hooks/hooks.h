@@ -534,10 +534,14 @@ void shdw_svc_patch_install(void);
 // True when the address lies in a JIT stub island mapped by svc_patch.x.
 BOOL shdw_svc_addr_in_island(const void *address);
 // Track anonymous executable mappings (MAP_JIT and pre-existing JIT ranges)
-// so pthread_jit_write_protect_np(1) can rescan their published code.
+// so write-protect toggles, executable transitions and external
+// sys_icache_invalidate publications can rescan their code.
 void shdw_svc_jit_track_range(void *address, size_t size);
 void shdw_svc_jit_untrack_range(void *address, size_t size);
 void shdw_svc_scan_map_jit_pages(void);
+// Rescan the page-rounded range after an external sys_icache_invalidate
+// publication; only anonymous executable regions are admitted.
+void shdw_svc_scan_icache_range(void *address, size_t length);
 
 typedef enum {
   SHDW_SVC_JIT_TRANSITION_NONE = 0,
@@ -553,10 +557,10 @@ shdw_svc_jit_transition_t shdw_svc_jit_protect_before(void *address,
                                                       vm_prot_t protection);
 void shdw_svc_jit_protect_after(void *address, size_t size,
                                 vm_prot_t protection);
-// Reentrancy guard shared by all protection wrappers. enter returns YES for
-// the outermost wrapper on this thread; nested original-call paths skip
-// transitions/guards so libsystem wrappers and Shadow's own JIT chunk writes
-// cannot re-enter the scanner.
+// Reentrancy guard shared by all protection and cache-publication wrappers.
+// enter returns YES for the outermost wrapper on this thread; nested
+// original-call paths skip transitions/guards so libsystem wrappers and
+// Shadow's own JIT chunk writes cannot re-enter the scanner.
 BOOL shdw_svc_jit_dispatch_enter(void);
 void shdw_svc_jit_dispatch_leave(void);
 

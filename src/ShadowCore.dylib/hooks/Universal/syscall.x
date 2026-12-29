@@ -12,6 +12,7 @@
 #import <sys/mount.h>
 #import <sys/event.h>
 #import <sys/mman.h>
+#import <libkern/OSCacheControl.h>
 
 // Forward declaration: shared post-success csops policy, defined in the
 // csops section below (used by the raw SYS_csops dispatch case).
@@ -87,6 +88,8 @@ static int (*original_pthread_jit_write_with_callback_np)(
     shdw_jit_write_callback_fn, void *);
 static int replaced_pthread_jit_write_with_callback_np(
     shdw_jit_write_callback_fn, void *);
+static void (*original_sys_icache_invalidate)(void *, size_t);
+static void replaced_sys_icache_invalidate(void *, size_t);
 #endif
 
 static vm_prot_t shdw_vm_prot_from_posix(int prot) {
@@ -1992,6 +1995,11 @@ void *shdw_sym_policy_lookup_syscall(const char *name) {
             ? (void *)replaced_pthread_jit_write_with_callback_np
             : NULL;
     }
+    if(strcmp(name, "sys_icache_invalidate") == 0) {
+        return original_sys_icache_invalidate
+            ? (void *)replaced_sys_icache_invalidate
+            : NULL;
+    }
 #endif
     if(strcmp(name, "vm_protect") == 0) {
         return shdw_vm_protect_replacement();
@@ -2437,6 +2445,34 @@ static int replaced_pthread_jit_write_with_callback_np(
     return result;
 }
 
+// Plain RWX JITs publish rewritten instructions with an external
+// sys_icache_invalidate call and have no write-protect toggle to observe.
+// Rescan that page-rounded range; the shared dispatch guard keeps Shadow's
+// own instruction-cache invalidations from re-entering the scanner.
+static void replaced_sys_icache_invalidate(void *address, size_t length) {
+    if(!original_sys_icache_invalidate) {
+        return;
+    }
+
+    BOOL outer = shdw_svc_jit_dispatch_enter();
+    if(!outer) {
+        original_sys_icache_invalidate(address, length);
+        shdw_svc_jit_dispatch_leave();
+        return;
+    }
+
+    BOOL external = isCallerExternal();
+    original_sys_icache_invalidate(address, length);
+
+    if(external) {
+        int saved_errno = errno;
+        shdw_svc_scan_icache_range(address, length);
+        errno = saved_errno;
+    }
+
+    shdw_svc_jit_dispatch_leave();
+}
+
 static kern_return_t replaced_mach_vm_map(
     vm_map_t target_task, mach_vm_address_t *address, mach_vm_size_t size,
     mach_vm_offset_t mask, int flags, mem_entry_name_port_t object,
@@ -2763,7 +2799,8 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
     // Direct executable mappings: post-return scan covers bytes already
     // present at return. MAP_JIT pages are rescanned when
     // pthread_jit_write_protect_np(1) publishes writes; plain direct RWX
-    // pages written later have no publish event here. Raw
+    // pages are rescanned when an external sys_icache_invalidate announces
+    // their code is ready. Raw
     // SYS_mmap/SYS_mprotect via syscall(2)/inline svc and the libsystem
     // __mmap/__mprotect raw stubs are covered. The raw stubs are
     // entrypoint-hooked for internal direct branches plus import-rebound;
@@ -2893,6 +2930,18 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         if(!original_pthread_jit_write_with_callback_np) {
             original_pthread_jit_write_with_callback_np =
                 (int (*)(shdw_jit_write_callback_fn, void *))sym_jit_cb;
+        }
+    }
+
+    void* sym_icache =
+        shdw_resolve_libsystem("_sys_icache_invalidate");
+    if(sym_icache) {
+        [hooks hookRebindSymbol:@"sys_icache_invalidate"
+                withReplacement:(void *)replaced_sys_icache_invalidate
+                       outOldPtr:(void **)&original_sys_icache_invalidate];
+        if(!original_sys_icache_invalidate) {
+            original_sys_icache_invalidate =
+                (void (*)(void *, size_t))sym_icache;
         }
     }
 

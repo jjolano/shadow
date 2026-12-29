@@ -5,7 +5,9 @@
 // them. This file scans loaded images' __TEXT for svc sites and redirects
 // each site to a trampoline applying the same path policy as the syscall(2)
 // dispatch. Install also snapshots executable anonymous regions that predate
-// this dylib (JIT ranges). System images are never patched (re-entrancy);
+// this dylib (JIT ranges); later publications rescan on write-protect toggles
+// and external instruction-cache invalidations. System images are never
+// patched (re-entrancy);
 // Shadow's own images are skipped too. Arm64 only: the !__arm64__ (armv7,
 // rootful-legacy)
 // lane is an intentionally empty stub — inline svc sites on 32-bit are NOT
@@ -2507,6 +2509,35 @@ void shdw_svc_jit_protect_after(void *address, size_t size,
     }
 }
 
+// External instruction-cache invalidation is the publication point for plain
+// RWX JIT pages (MAP_JIT pages also publish through the write-protect toggle).
+// Round the caller's range to whole pages so the JIT request_region path can
+// validate the containing anonymous executable mapping.
+void shdw_svc_scan_icache_range(void *address, size_t length) {
+    uintptr_t start = (uintptr_t)address;
+
+    if(!start || !length || start > UINTPTR_MAX - length) {
+        return;
+    }
+
+    uintptr_t end = start + length;
+    size_t page = shdw_svc_page_size();
+    start &= ~(uintptr_t)(page - 1);
+
+    if(end > UINTPTR_MAX - (page - 1)) {
+        return;
+    }
+
+    end = (end + (page - 1)) & ~(uintptr_t)(page - 1);
+
+    if(end <= start) {
+        return;
+    }
+
+    shdw_svc_jit_protect_after((void *)start, (size_t)(end - start),
+                               VM_PROT_READ | VM_PROT_EXECUTE);
+}
+
 static void shdw_svc_scan_preexisting(void) {
     shdw_svc_resolve_jit_write_protect();
 
@@ -2847,6 +2878,11 @@ void shdw_svc_jit_protect_after(void *address, size_t size,
     (void)address;
     (void)size;
     (void)protection;
+}
+
+void shdw_svc_scan_icache_range(void *address, size_t length) {
+    (void)address;
+    (void)length;
 }
 
 static _Thread_local unsigned int shdw_svc_jit_dispatch_depth;
