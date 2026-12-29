@@ -170,7 +170,6 @@ if ! grep -Fq 'SHADW_RAWSYSCALL(SYS_chmod_extended, PATH, XATTR5, 0, 0)' "$DEF" 
     fail "extended mutation syscalls lost their five-argument shape"
 fi
 if ! grep -Fq 'if(cat == SHADW_RAW_CAT_GUARDEDOPEN)' "$svc" ||
-   ! grep -Fq 'saved[18] = (uint64_t)(uintptr_t)"";' "$svc" ||
    ! grep -Fq 'if(cat == SHADW_RAW_CAT_DIRENT)' "$svc" ||
    ! grep -Fq 'syscall((int)sysno, fd, buf, nbytes, basep)' "$svc" ||
    ! grep -Fq 'sysno == SYS_getdirentries);' "$svc"; then

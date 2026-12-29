@@ -1,5 +1,7 @@
 #import "UniversalHooks.h"
 
+#include <string.h>
+
 static Class (*original_NSClassFromString)(NSString* aClassName);
 static Class replaced_NSClassFromString(NSString* aClassName) {
     // C0-2: Shadow's own code sees truth; every other caller is filtered.
@@ -578,4 +580,45 @@ void shdw_universal_hide_classes(SHDWHookSession* hooks) {
 
         [hooks hookFunction:setHookGetClassPtr withReplacement:replaced_objc_setHook_getClass outOldPtr:(void **) &original_objc_setHook_getClass];
     }
+}
+
+// Symbol policy for the class/type-hiding group (see dyld.x's dlsym/CFBundle
+// lookup chains): external lookups resolve to Shadow's replacement so
+// dlsym-prologue and dlsym-vs-GOT checks see the replacement, not the hooked
+// original.
+void* shdw_sym_policy_lookup_objc_hide(const char* name) {
+    if(!name) return NULL;
+    if(strcmp(name, "NSClassFromString") == 0)
+        return original_NSClassFromString ? (void*)replaced_NSClassFromString : NULL;
+    if(strcmp(name, "objc_getClass") == 0)
+        return original_objc_getClass ? (void*)replaced_objc_getClass : NULL;
+    if(strcmp(name, "objc_lookUpClass") == 0)
+        return original_objc_lookUpClass ? (void*)replaced_objc_lookUpClass : NULL;
+    if(strcmp(name, "objc_getMetaClass") == 0)
+        return original_objc_getMetaClass ? (void*)replaced_objc_getMetaClass : NULL;
+    if(strcmp(name, "objc_getClassList") == 0)
+        return original_objc_getClassList ? (void*)replaced_objc_getClassList : NULL;
+    if(strcmp(name, "objc_copyClassList") == 0)
+        return original_objc_copyClassList ? (void*)replaced_objc_copyClassList : NULL;
+    if(strcmp(name, "class_copyMethodList") == 0)
+        return original_class_copyMethodList ? (void*)replaced_class_copyMethodList : NULL;
+    if(strcmp(name, "class_getInstanceMethod") == 0)
+        return original_class_getInstanceMethod ? (void*)replaced_class_getInstanceMethod : NULL;
+    if(strcmp(name, "class_getClassMethod") == 0)
+        return original_class_getClassMethod ? (void*)replaced_class_getClassMethod : NULL;
+    if(strcmp(name, "objc_enumerateClasses") == 0)
+        return original_objc_enumerateClasses ? (void*)replaced_objc_enumerateClasses : NULL;
+    if(strcmp(name, "_method_getImplementationAndName") == 0)
+        return original_method_getImplementationAndName ? (void*)replaced_method_getImplementationAndName : NULL;
+    if(strcmp(name, "class_getMethodImplementation_stret") == 0)
+        return original_class_getMethodImplementation_stret ? (void*)replaced_class_getMethodImplementation_stret : NULL;
+    if(strcmp(name, "objc_copyClassesForImage") == 0)
+        return original_objc_copyClassesForImage ? (void*)replaced_objc_copyClassesForImage : NULL;
+    if(strcmp(name, "objc_copyClassNamesForImageHeader") == 0)
+        return original_objc_copyClassNamesForImageHeader ? (void*)replaced_objc_copyClassNamesForImageHeader : NULL;
+    if(strcmp(name, "objc_setHook_getImageName") == 0)
+        return original_objc_setHook_getImageName ? (void*)replaced_objc_setHook_getImageName : NULL;
+    if(strcmp(name, "objc_setHook_getClass") == 0)
+        return original_objc_setHook_getClass ? (void*)replaced_objc_setHook_getClass : NULL;
+    return NULL;
 }

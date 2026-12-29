@@ -34,6 +34,12 @@ static long (*original_syscall)(int number, ...);
 static int (*original___sysctl)(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
 static int (*original_sysctlbyname)(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
 static int (*original___sysctlbyname)(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen);
+static int (*original_csops)(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
+static int replaced_csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
+static int (*original_csops_audittoken)(pid_t pid, unsigned int ops, void* useraddr, size_t usersize, audit_token_t* token);
+static int replaced_csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, size_t usersize, audit_token_t* token);
+static char*** (*original_NSGetEnviron)(void);
+static char*** replaced_NSGetEnviron(void);
 
 #if defined(__arm64__)
 static int (*original_mprotect)(void *, size_t, int);
@@ -1217,6 +1223,17 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 int prot = (int)va_arg(inspect, intptr_t);
                 mp_protection = shdw_vm_prot_from_posix(prot);
 
+                if(prot & PROT_WRITE) {
+                    kern_return_t guard = shdw_import_slot_guard(
+                        ext, mach_task_self(), (uint64_t)(uintptr_t)mp_addr,
+                        (uint64_t)mp_len, FALSE, mp_protection);
+                    if(guard != KERN_SUCCESS) {
+                        va_end(inspect);
+                        errno = EACCES;
+                        return -1;
+                    }
+                }
+
                 if(prot & PROT_EXEC) {
                     int saved_errno = errno;
                     mp_transition = shdw_svc_jit_protect_before(
@@ -1954,6 +1971,17 @@ void *shdw_sym_policy_lookup_syscall(const char *name) {
             return (void *)replaced_syscall;
         }
     }
+    if(strcmp(name, "csops") == 0) {
+        return original_csops ? (void *)replaced_csops : NULL;
+    }
+    if(strcmp(name, "csops_audittoken") == 0) {
+        return original_csops_audittoken
+            ? (void *)replaced_csops_audittoken
+            : NULL;
+    }
+    if(strcmp(name, "_NSGetEnviron") == 0) {
+        return original_NSGetEnviron ? (void *)replaced_NSGetEnviron : NULL;
+    }
 #if defined(__arm64__)
     if(strcmp(name, "mprotect") == 0) {
         return original_mprotect ? (void *)replaced_mprotect : NULL;
@@ -2571,6 +2599,16 @@ static int shdw_mprotect_impl(shdw_mprotect_fn original, BOOL external,
         return -1;
     }
 
+    if(external && (prot & PROT_WRITE)) {
+        kern_return_t guard = shdw_import_slot_guard(
+            YES, mach_task_self(), (uint64_t)(uintptr_t)address, (uint64_t)size,
+            FALSE, shdw_vm_prot_from_posix(prot));
+        if(guard != KERN_SUCCESS) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+
     shdw_svc_jit_transition_t transition = SHDW_SVC_JIT_TRANSITION_NONE;
     vm_prot_t protection = 0;
 
@@ -2648,6 +2686,8 @@ void shdw_universal_sysctl_exports_install(SHDWHookSession* hooks) {
         [hooks hookRebindSymbol:@"sysctlbyname"
                 withReplacement:(void *)replaced_sysctlbyname
                        outOldPtr:NULL];
+        SHDWRememberHookedIMPRemap((const void *)replaced_sysctlbyname,
+                                   (const void *)original_sysctlbyname);
         SHDWRebindClassicBindSlots("sysctlbyname",
                                    (void *)replaced_sysctlbyname,
                                    (void *)original_sysctlbyname);
@@ -2661,6 +2701,8 @@ void shdw_universal_sysctl_exports_install(SHDWHookSession* hooks) {
         [hooks hookRebindSymbol:@"__sysctlbyname"
                 withReplacement:(void *)replaced___sysctlbyname
                        outOldPtr:NULL];
+        SHDWRememberHookedIMPRemap((const void *)replaced___sysctlbyname,
+                                   (const void *)original___sysctlbyname);
         SHDWRebindClassicBindSlots("__sysctlbyname",
                                    (void *)replaced___sysctlbyname,
                                    (void *)original___sysctlbyname);
@@ -2674,6 +2716,8 @@ void shdw_universal_sysctl_exports_install(SHDWHookSession* hooks) {
         [hooks hookRebindSymbol:@"__sysctl"
                 withReplacement:(void *)replaced___sysctl
                        outOldPtr:NULL];
+        SHDWRememberHookedIMPRemap((const void *)replaced___sysctl,
+                                   (const void *)original___sysctl);
         SHDWRebindClassicBindSlots("__sysctl",
                                    (void *)replaced___sysctl,
                                    (void *)original___sysctl);
@@ -2712,6 +2756,8 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         if(!original_syscall) {
             original_syscall = (long (*)(int, ...))sym_syscall;
         }
+        SHDWRememberHookedIMPRemap((const void *)replaced_syscall,
+                                   (const void *)original_syscall);
     }
     [hooks hookRebindSymbol:@"csops" withReplacement:replaced_csops outOldPtr:(void **) &original_csops];
 
@@ -2728,6 +2774,8 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         if(!original___syscall) {
             original___syscall = (long (*)(int, ...))sym___syscall;
         }
+        SHDWRememberHookedIMPRemap((const void *)replaced___syscall,
+                                   (const void *)original___syscall);
     }
 
     // Sibling sysctl exports are rebind-lane only (prologue-clean surface).
@@ -2739,7 +2787,7 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         [hooks hookRebindSymbol:@"_csops_audittoken" withReplacement:replaced_csops_audittoken outOldPtr:(void **) &original_csops_audittoken];
     }
 
-    sym_misc = shdw_resolve_libsystem("_NSGetEnviron");
+    sym_misc = shdw_resolve_libsystem("__NSGetEnviron");
     if(sym_misc) {
         [hooks hookRebindSymbol:@"_NSGetEnviron" withReplacement:replaced_NSGetEnviron outOldPtr:(void **) &original_NSGetEnviron];
     }
@@ -2755,7 +2803,12 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
     // shdw_env_real() rather than `environ` (see sandbox.x exec family).
     // Late-loaded detector images get the same rebind via the RebindRepair
     // spec journal replay.
-    shdw_env_capture_real_environ(_NSGetEnviron());
+    char*** real_env_cell = _NSGetEnviron();
+    shdw_env_capture_real_environ(real_env_cell);
+    if(real_env_cell) {
+        SHDWRememberHookedIMPRemap((const void *)&shdw_env_published_array,
+                                   (const void *)real_env_cell);
+    }
     [hooks hookRebindSymbol:@"environ"
             withReplacement:(void*)&shdw_env_published_array
                    outOldPtr:NULL];
@@ -2777,6 +2830,8 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         if(!original_mprotect) {
             original_mprotect = (int (*)(void *, size_t, int))sym_mprotect;
         }
+        SHDWRememberHookedIMPRemap((const void *)replaced_mprotect,
+                                   (const void *)original_mprotect);
     }
 
     void* sym___mprotect = shdw_resolve_libsystem("___mprotect");
@@ -2794,6 +2849,8 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
             original___mprotect =
                 (int (*)(void *, size_t, int))sym___mprotect;
         }
+        SHDWRememberHookedIMPRemap((const void *)replaced___mprotect,
+                                   (const void *)original___mprotect);
     }
 
     // Direct executable mappings: post-return scan covers bytes already
@@ -2815,6 +2872,8 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
             original_mmap =
                 (void *(*)(void *, size_t, int, int, int, off_t))sym_mmap;
         }
+        SHDWRememberHookedIMPRemap((const void *)replaced_mmap,
+                                   (const void *)original_mmap);
     }
 
     void* sym___mmap = shdw_resolve_libsystem("___mmap");
@@ -2832,6 +2891,8 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
             original___mmap =
                 (void *(*)(void *, size_t, int, int, int, off_t))sym___mmap;
         }
+        SHDWRememberHookedIMPRemap((const void *)replaced___mmap,
+                                   (const void *)original___mmap);
     }
 
     void* sym_mach_vm_map = shdw_resolve_libsystem("_mach_vm_map");
@@ -2846,6 +2907,8 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
                 memory_object_offset_t, boolean_t, vm_prot_t, vm_prot_t,
                 vm_inherit_t))sym_mach_vm_map;
         }
+        SHDWRememberHookedIMPRemap((const void *)replaced_mach_vm_map,
+                                   (const void *)original_mach_vm_map);
     }
 
     void* sym_mach_vm_map_trap =
@@ -2866,6 +2929,9 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
                                    mach_vm_size_t, mach_vm_offset_t, int,
                                    vm_prot_t))sym_mach_vm_map_trap;
         }
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_kernelrpc_mach_vm_map_trap,
+            (const void *)original_kernelrpc_mach_vm_map_trap);
     }
 
     void* sym_mach_vm_allocate_trap =
@@ -2887,6 +2953,9 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
                                    mach_vm_size_t,
                                    int))sym_mach_vm_allocate_trap;
         }
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_kernelrpc_mach_vm_allocate_trap,
+            (const void *)original_kernelrpc_mach_vm_allocate_trap);
     }
 
     void* sym_mach_vm_deallocate_trap =
@@ -2907,6 +2976,9 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
                 (kern_return_t (*)(mach_port_name_t, mach_vm_address_t,
                                    mach_vm_size_t))sym_mach_vm_deallocate_trap;
         }
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_kernelrpc_mach_vm_deallocate_trap,
+            (const void *)original_kernelrpc_mach_vm_deallocate_trap);
     }
 
     void* sym_jit_wp =
@@ -2919,6 +2991,9 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
             original_pthread_jit_write_protect_np =
                 (void (*)(int))sym_jit_wp;
         }
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_pthread_jit_write_protect_np,
+            (const void *)original_pthread_jit_write_protect_np);
     }
 
     void* sym_jit_cb =
@@ -2931,6 +3006,9 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
             original_pthread_jit_write_with_callback_np =
                 (int (*)(shdw_jit_write_callback_fn, void *))sym_jit_cb;
         }
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_pthread_jit_write_with_callback_np,
+            (const void *)original_pthread_jit_write_with_callback_np);
     }
 
     void* sym_icache =
@@ -2943,6 +3021,8 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
             original_sys_icache_invalidate =
                 (void (*)(void *, size_t))sym_icache;
         }
+        SHDWRememberHookedIMPRemap((const void *)replaced_sys_icache_invalidate,
+                                   (const void *)original_sys_icache_invalidate);
     }
 
     shdw_universal_vm_protect_transition_install(hooks);

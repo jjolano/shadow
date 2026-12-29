@@ -4226,7 +4226,7 @@ void* shdw_sym_policy_lookup_libc(const char* name) {
         }
     }
 
-    return NULL;
+    return shdw_sym_policy_lookup_libc_envvar(name);
 }
 
 // Reverse of the policy lookup: given a replacement address (what dlsym hands

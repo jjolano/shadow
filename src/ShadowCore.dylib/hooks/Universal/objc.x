@@ -436,3 +436,21 @@ void shdw_universal_objc_rebind_image(SHDWHookSession* hooks, const void* imageH
                    outOldPtr:NULL
               inCallerImage:imageHeader];
 }
+
+// Symbol policy for the ObjC-introspection group (see dyld.x's dlsym/CFBundle
+// lookup chains): external lookups resolve to Shadow's replacement once the
+// hook installed, so dlsym never hands out an inline-patched original entry.
+void* shdw_sym_policy_lookup_objc(const char* name) {
+    if(!name) return NULL;
+    if(strcmp(name, "class_getImageName") == 0)
+        return original_class_getImageName ? (void*)replaced_class_getImageName : NULL;
+    if(strcmp(name, "objc_copyClassNamesForImage") == 0)
+        return original_objc_copyClassNamesForImage ? (void*)replaced_objc_copyClassNamesForImage : NULL;
+    if(strcmp(name, "objc_copyImageNames") == 0)
+        return original_objc_copyImageNames ? (void*)replaced_objc_copyImageNames : NULL;
+    if(strcmp(name, "class_getMethodImplementation") == 0)
+        return original_class_getMethodImplementation ? (void*)replaced_class_getMethodImplementation : NULL;
+    if(strcmp(name, "imp_getBlock") == 0)
+        return original_imp_getBlock ? (void*)replaced_imp_getBlock : NULL;
+    return NULL;
+}

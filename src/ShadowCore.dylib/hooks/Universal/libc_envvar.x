@@ -71,3 +71,14 @@ void shdw_universal_envvars_c(SHDWHookSession* hooks) {
         withReplacement:replaced_putenv
               outOldPtr:(void **)&original_putenv];
 }
+
+void* shdw_sym_policy_lookup_libc_envvar(const char* name) {
+    if(!name) return NULL;
+    if(original_setenv && strcmp(name, "setenv") == 0)
+        return (void*)replaced_setenv;
+    if(original_unsetenv && strcmp(name, "unsetenv") == 0)
+        return (void*)replaced_unsetenv;
+    if(original_putenv && strcmp(name, "putenv") == 0)
+        return (void*)replaced_putenv;
+    return NULL;
+}

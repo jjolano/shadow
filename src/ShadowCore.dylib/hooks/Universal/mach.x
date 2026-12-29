@@ -445,8 +445,11 @@ static const shdw_sym_policy_entry_t shdw_mach_sym_policy_table[] = {
     { "bootstrap_look_up2", (void*)&replaced_bootstrap_look_up2, (void* const*)&original_bootstrap_look_up2 },
     { "bootstrap_look_up3", (void*)&replaced_bootstrap_look_up3, (void* const*)&original_bootstrap_look_up3 },
     { "bootstrap_look_up_per_user", (void*)&replaced_bootstrap_look_up_per_user, (void* const*)&original_bootstrap_look_up_per_user },
+    { "mach_msg", (void*)&replaced_mach_msg, (void* const*)&original_mach_msg },
     { "mach_port_names", (void*)&replaced_mach_port_names, (void* const*)&original_mach_port_names },
     { "pid_for_task", (void*)&replaced_pid_for_task, (void* const*)&original_pid_for_task },
+    { "xpc_pipe_routine", (void*)&replaced_xpc_pipe_routine, (void* const*)&original_xpc_pipe_routine },
+    { "xpc_pipe_routine_with_flags", (void*)&replaced_xpc_pipe_routine_with_flags, (void* const*)&original_xpc_pipe_routine_with_flags },
 };
 
 void* shdw_sym_policy_lookup_mach(const char* name) {

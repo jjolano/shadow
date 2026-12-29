@@ -72,10 +72,13 @@
 //
 // Rebinds self-heal against anti-fishhook undos: every rebind journals its
 // import slots (SHDWHookSession.m) and specs (RebindRepair.x); slot stores
-// are re-applied on image events + detector escalation, and late-loaded
-// images get a scoped replay. The vm_protect/mach_vm_protect guard
-// (ImportSlotProtection.x) stays narrow by design — repair, not blocking,
-// covers exotic writers.
+// are re-applied on image events, detector escalation, and external
+// dlsym/dladdr/vm_region lookups, and late-loaded images get a scoped replay.
+// The shared import-slot write guard (ImportSlotProtection.x: vm_protect /
+// mach_vm_protect, mprotect, raw SYS_mprotect, inline-svc mprotect) refuses
+// external write grants against read-only pages containing a journaled slot
+// (including setMaximum bumps and the RW|COPY fishhook shape), then trips
+// escalation and queues repair; already-writable pages keep native behavior.
 //
 // ---------------------------------------------------------------------------
 
@@ -525,7 +528,7 @@ int shdw_getattrlistbulk_filter(void *attrBuf, size_t attrBufSize, int count,
 #define SHADW_FSOPT_LIST_SNAPSHOTS 0x00000010
 
 // Raw svc #0x80 interception (hooks/Universal/svc_patch.x): scans loaded
-// images' __TEXT and pre-existing executable anonymous regions for inline svc
+// images' instruction sections and executable anonymous regions for inline svc
 // sites and redirects them through a naked trampoline that applies the same
 // path policy as the syscall(2) dispatch (synthetic ENOENT for restricted
 // paths, original svc otherwise). Called from the universal syscall installer,
@@ -570,6 +573,15 @@ void shdw_svc_jit_dispatch_leave(void);
 void *shdw_vm_protect_replacement(void);
 void *shdw_mach_vm_protect_replacement(void);
 void *shdw_kernelrpc_mach_vm_protect_trap_replacement(void);
+// Anti-fishhook write guard shared by the Mach vm_protect hooks and the
+// POSIX mprotect/syscall lanes. Returns KERN_PROTECTION_FAILURE (and trips
+// escalation + queues slot repair) when an external write grant targets a
+// read-only page containing a journaled import slot; KERN_SUCCESS otherwise.
+// Implemented in hooks/Universal/ImportSlotProtection.x.
+kern_return_t shdw_import_slot_guard(BOOL external, task_t task,
+                                     uint64_t address, uint64_t size,
+                                     boolean_t setMaximum,
+                                     vm_prot_t protection);
 
 // YES when the return address lies inside the Security.framework image.
 // Used by the csops policy: Security constructs its own code-identity views
@@ -947,6 +959,11 @@ void *shdw_sym_policy_lookup_mach(const char *name);
 void *shdw_sym_policy_lookup_sandbox(const char *name);
 void *shdw_sym_policy_lookup_mem(const char *name);
 void *shdw_sym_policy_lookup_syscall(const char *name);
+void *shdw_sym_policy_lookup_objc(const char *name);
+void *shdw_sym_policy_lookup_objc_hide(const char *name);
+void *shdw_sym_policy_lookup_objc_methodimpl(const char *name);
+void *shdw_sym_policy_lookup_libc_envvar(const char *name);
+void *shdw_sym_policy_lookup_dyld_internal(const char *name);
 // Reverse map: hooked-libc replacement address -> original function address,
 // so dladdr on a dlsym-returned replacement resolves to the system image.
 void *shdw_sym_original_for_replacement_libc(const void *addr);

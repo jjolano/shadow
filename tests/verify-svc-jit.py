@@ -43,7 +43,9 @@ is_instruction = brace_body(source, "static inline BOOL shdw_svc_is_instruction(
 preflight = brace_body(source, "static shdw_svc_preflight_result_t shdw_svc_preflight_has_site(")
 overlap = brace_body(source, "static BOOL shdw_svc_range_overlaps_image(")
 scan = brace_body(source, "static void shdw_svc_scan_preexisting(void)")
-chunk = brace_body(source, "static void shdw_svc_patch_jit_chunk(")
+chunk = brace_body(source, "static void shdw_svc_patch_jit_chunk_internal(")
+patch_chunk = brace_body(source, "static void shdw_svc_patch_jit_chunk(")
+publish_island = brace_body(source, "static BOOL shdw_svc_island_publish(")
 install = brace_body(source, "void shdw_svc_patch_install(void)")
 decision = brace_body(source, "static shdw_svc_jit_decision_t shdw_svc_jit_protect_decision(")
 untrack = brace_body(source, "void shdw_svc_jit_untrack_range(")
@@ -213,6 +215,7 @@ HARNESS = r"""
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -363,6 +366,59 @@ static void shdw_svc_jit_protect_after(void *address, size_t size,
 }
 
 __SCAN_ICACHE__
+
+typedef uintptr_t vm_address_t;
+typedef size_t vm_size_t;
+#define FALSE 0
+typedef struct {
+    uint8_t *base;
+    size_t size;
+    _Atomic BOOL active;
+    BOOL map_jit;
+} shdw_svc_jit_island_t;
+
+static shdw_svc_jit_island_t g_island = {(uint8_t *)0x8000, 0x1000, YES, NO};
+static vm_prot_t g_island_prot = VM_PROT_READ | VM_PROT_WRITE;
+static unsigned g_internal_depth;
+static BOOL g_published;
+
+#define SHADOW_INTERNAL_SCOPE \
+    for (BOOL once = (++g_internal_depth, YES); once; once = NO, --g_internal_depth)
+
+static kern_return_t vm_protect(int task, vm_address_t addr, vm_size_t size,
+                                BOOL maximum, vm_prot_t prot) {
+    if(task != mach_task_self() || addr != (uintptr_t)g_island.base ||
+       size != g_island.size || maximum) {
+        return KERN_FAILURE;
+    }
+    g_island_prot = prot;
+    return KERN_SUCCESS;
+}
+
+static BOOL shdw_svc_region_executable(uintptr_t addr, size_t size) {
+    // External queries skip active islands, even after the VM grants RX.
+    return g_internal_depth && addr == (uintptr_t)g_island.base &&
+           size == g_island.size && (g_island_prot & VM_PROT_EXECUTE);
+}
+
+__PUBLISH_ISLAND__
+
+static void shdw_svc_patch_jit_chunk_internal(uintptr_t addr, size_t size,
+                                              uintptr_t base, size_t span,
+                                              vm_prot_t prot, BOOL before) {
+    (void)addr; (void)size; (void)base; (void)span; (void)prot; (void)before;
+    g_published = shdw_svc_island_publish(&g_island);
+}
+
+__PATCH_CHUNK__
+
+static void test_jit_island_publication(void) {
+    shdw_svc_patch_jit_chunk(0x4000, 0x1000, 0x4000, 0x1000,
+                             VM_PROT_READ | VM_PROT_WRITE, YES);
+    assert(g_published);
+    assert(g_island_prot == (VM_PROT_READ | VM_PROT_EXECUTE));
+    assert(!shdw_svc_region_executable((uintptr_t)g_island.base, g_island.size));
+}
 
 static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 
@@ -531,7 +587,8 @@ int main(void) {
     test_untrack_range();
     test_scan_icache_range();
     test_image_overlap();
-    puts("verify-svc-jit: preflight and image-overlap assertions passed");
+    test_jit_island_publication();
+    puts("verify-svc-jit: preflight, image overlap and island publication passed");
     return 0;
 }
 """
@@ -548,6 +605,8 @@ harness = (
     .replace("__OVERLAP__", overlap)
     .replace("__UNTRACK__", untrack)
     .replace("__SCAN_ICACHE__", scan_icache)
+    .replace("__PUBLISH_ISLAND__", publish_island)
+    .replace("__PATCH_CHUNK__", patch_chunk)
 )
 
 with tempfile.TemporaryDirectory(prefix="shadow-svc-jit-") as tmp:

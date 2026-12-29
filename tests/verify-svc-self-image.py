@@ -18,6 +18,7 @@ source = SOURCE.read_text()
 
 
 skip = brace_body(source, "static BOOL shdw_svc_skip_image(")
+patch_image = brace_body(source, "static void shdw_svc_patch_image(")
 callback = brace_body(source, "static void shdw_svc_image_add(")
 install = brace_body(source, "void shdw_svc_patch_install(void)")
 
@@ -42,16 +43,55 @@ typedef int BOOL;
 #define NO 0
 #define YES 1
 
-struct mach_header { int marker; };
+typedef int vm_prot_t;
+#define VM_PROT_READ 1
+#define VM_PROT_EXECUTE 4
+#define MH_MAGIC_64 0xfeedfacf
+#define CPU_TYPE_ARM64 0x0100000c
+#define LC_SEGMENT_64 0x19
+#define S_ATTR_PURE_INSTRUCTIONS 0x80000000
+#define S_ATTR_SOME_INSTRUCTIONS 0x00000400
+#define SVC 0xd4001001
+#define BRANCH 0x14000000
+
+struct mach_header {
+    uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags;
+};
+struct mach_header_64 { struct mach_header prefix; uint32_t reserved; };
+struct load_command { uint32_t cmd, cmdsize; };
+struct segment_command_64 {
+    uint32_t cmd, cmdsize;
+    char segname[16];
+    uint64_t vmaddr, vmsize, fileoff, filesize;
+    vm_prot_t maxprot, initprot;
+    uint32_t nsects, flags;
+};
+struct section_64 {
+    char sectname[16], segname[16];
+    uint64_t addr, size;
+    uint32_t offset, align, reloff, nreloc, flags, reserved1, reserved2, reserved3;
+};
 typedef struct { const char *dli_fname; void *dli_fbase; } Dl_info;
 
+struct fixture_image {
+    struct mach_header_64 header;
+    struct segment_command_64 text;
+    struct section_64 sections[5];
+    struct segment_command_64 data;
+    struct section_64 data_section;
+    uint32_t words[6];
+};
+
+static const intptr_t slide = 0x4000;
 static const struct mach_header *shdw_svc_own_image = NULL;
-static struct mach_header self_header, app_header;
+static struct fixture_image self_image, app_image;
+#define self_header self_image.header.prefix
+#define app_header app_image.header.prefix
 static const struct mach_header *images[2];
 static const char *paths[2];
 static uint32_t image_count;
-static int image_count_calls, registrations, patches, preexisting_scans;
-static const struct mach_header *replay_header, *last_patched;
+static int image_count_calls, registrations, preexisting_scans;
+static const struct mach_header *replay_header;
 static int dladdr_ok;
 static const struct mach_header *dladdr_header;
 static _Atomic BOOL shdw_svc_jit_transitions_enabled;
@@ -73,12 +113,12 @@ static BOOL shdw_svc_skip_image(const char *path) {
     return !path || strncmp(path, "/bundle/", 8) != 0;
 }
 
-static void shdw_svc_patch_image(const struct mach_header *mh, intptr_t slide,
-                                 const char *path) {
-    (void)slide;
+static void shdw_svc_patch_memory(uintptr_t addr, size_t size, const char *path) {
     (void)path;
-    patches++;
-    last_patched = mh;
+    uint32_t *words = (uint32_t *)addr;
+    for(size_t i = 0; i < size / sizeof(*words); i++) {
+        if(words[i] == SVC) words[i] = BRANCH;
+    }
 }
 
 static void shdw_svc_scan_preexisting(void) {
@@ -96,7 +136,7 @@ static void shdw_svc_image_add(const struct mach_header *mh, intptr_t slide);
 static void _dyld_register_func_for_add_image(
     void (*callback)(const struct mach_header *, intptr_t)) {
     registrations++;
-    callback(replay_header, 0);
+    callback(replay_header, slide);
 }
 
 static void set_image(const struct mach_header *mh, const char *path) {
@@ -107,7 +147,44 @@ static void set_image(const struct mach_header *mh, const char *path) {
 '''
 
 suffix = r'''
+static void init_image(struct fixture_image *image) {
+    const uint64_t base = (uintptr_t)image - slide;
+    (void)memset(image, 0, sizeof(*image));
+    image->header.prefix = (struct mach_header){
+        .magic = MH_MAGIC_64, .cputype = CPU_TYPE_ARM64, .ncmds = 2,
+        .sizeofcmds = offsetof(struct fixture_image, words) - sizeof(image->header),
+    };
+    uint64_t text_size = offsetof(struct fixture_image, words) + 4 * sizeof(uint32_t);
+    image->text = (struct segment_command_64){
+        .cmd = LC_SEGMENT_64, .cmdsize = sizeof(image->text) + sizeof(image->sections),
+        .segname = "__TEXT", .vmaddr = base, .vmsize = offsetof(struct fixture_image, words) +
+            sizeof(image->words), .filesize = text_size,
+        .initprot = VM_PROT_READ | VM_PROT_EXECUTE, .nsects = 5,
+    };
+    for(size_t i = 0; i < 5; i++) {
+        image->sections[i] = (struct section_64){
+            .addr = (uintptr_t)&image->words[i] - slide,
+            .size = sizeof(uint32_t), .flags = S_ATTR_PURE_INSTRUCTIONS,
+        };
+    }
+    image->sections[1].flags = 0;  // SVC-looking word in constant data
+    image->sections[2].flags = S_ATTR_SOME_INSTRUCTIONS;
+    image->data_section = image->sections[4];
+    image->data_section.addr += sizeof(uint32_t);
+    image->data = (struct segment_command_64){
+        .cmd = LC_SEGMENT_64, .cmdsize = sizeof(image->data) + sizeof(image->data_section),
+        .segname = "__DATA", .vmaddr = image->data_section.addr,
+        .vmsize = sizeof(uint32_t), .filesize = sizeof(uint32_t),
+        .initprot = VM_PROT_READ, .nsects = 1,
+    };
+    for(size_t i = 0; i < sizeof(image->words) / sizeof(image->words[0]); i++) {
+        image->words[i] = SVC;
+    }
+}
+
 int main(void) {
+    init_image(&self_image);
+    init_image(&app_image);
     set_image(&self_header, "/bundle/ShadowCore.dylib");
     replay_header = &self_header;
 
@@ -116,7 +193,7 @@ int main(void) {
     shdw_svc_patch_install();
     assert(registrations == 0);
     assert(image_count_calls == 0);
-    assert(patches == 0);
+    assert(self_image.words[0] == SVC);
     assert(preexisting_scans == 0);
     assert(shdw_svc_own_image == NULL);
 
@@ -128,25 +205,35 @@ int main(void) {
     assert(registrations == 1);
     assert(shdw_svc_own_image == &self_header);
     assert(image_count_calls == 0);
-    assert(patches == 0);
+    assert(self_image.words[0] == SVC);
     assert(preexisting_scans == 1);
     assert(shdw_svc_jit_transitions_enabled == YES);
 
     /* Defensive callback behavior is safe even if identity becomes unavailable. */
     shdw_svc_own_image = NULL;
-    shdw_svc_image_add(&self_header, 0);
+    shdw_svc_image_add(&self_header, slide);
     assert(image_count_calls == 0);
-    assert(patches == 0);
+    assert(self_image.words[0] == SVC);
 
     /* A different image beneath the app bundle remains admitted. */
     shdw_svc_own_image = &self_header;
     set_image(&app_header, "/bundle/Detector.dylib");
-    shdw_svc_image_add(&app_header, 0);
+    shdw_svc_image_add(&app_header, slide);
     assert(image_count_calls == 1);
-    assert(patches == 1);
-    assert(last_patched == &app_header);
+    assert(app_image.words[0] == BRANCH && app_image.words[3] == BRANCH);
+    assert(app_image.words[1] == SVC && app_image.words[2] == SVC);
+    assert(app_image.words[4] == SVC && app_image.words[5] == SVC);
 
-    puts("verify-svc-self-image: scanner admission assertions passed");
+    init_image(&app_image);
+    app_image.text.nsects++;
+    shdw_svc_patch_image(&app_header, slide, "/bundle/Detector.dylib");
+    assert(app_image.words[0] == SVC);
+    app_image.text.nsects--;
+    app_header.sizeofcmds = app_image.text.cmdsize - 8;
+    shdw_svc_patch_image(&app_header, slide, "/bundle/Detector.dylib");
+    assert(app_image.words[0] == SVC);
+
+    puts("verify-svc-self-image: scanner admission and section checks passed");
     return 0;
 }
 '''
@@ -154,7 +241,7 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="shadow-svc-self-image-") as tmp:
     test = Path(tmp) / "test.c"
     executable = Path(tmp) / "test"
-    test.write_text(prefix + callback + "\n\n" + install + suffix)
+    test.write_text("\n".join([prefix, patch_image, callback, install, suffix]))
     subprocess.run([
         os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
         str(test), "-o", str(executable),

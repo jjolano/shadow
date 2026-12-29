@@ -139,8 +139,9 @@ typedef struct {
   const void *original;
 } SHDWHookedIMPRemap;
 
-static SHDWHookedIMPRemap gSHDWHookedIMPRemaps[256];
+static SHDWHookedIMPRemap gSHDWHookedIMPRemaps[1024];
 static uint32_t gSHDWHookedIMPRemapCount;
+static BOOL gSHDWHookedIMPRemapOverflowed;
 
 void SHDWRememberHookedIMPRemap(const void *replacement, const void *original) {
   if (!replacement || !original || replacement == original)
@@ -150,8 +151,15 @@ void SHDWRememberHookedIMPRemap(const void *replacement, const void *original) {
     if (gSHDWHookedIMPRemaps[i].replacement == (uintptr_t)replacement)
       return;
   }
-  if (count == sizeof(gSHDWHookedIMPRemaps) / sizeof(gSHDWHookedIMPRemaps[0]))
+  if (count == sizeof(gSHDWHookedIMPRemaps) / sizeof(gSHDWHookedIMPRemaps[0])) {
+    if (!__atomic_exchange_n(&gSHDWHookedIMPRemapOverflowed, YES,
+                             __ATOMIC_ACQ_REL)) {
+      NSLog(@"[Shadow] hooked IMP remap table full (%u) — dladdr origin "
+            @"metadata dropped",
+            count);
+    }
     return;
+  }
   gSHDWHookedIMPRemaps[count] =
       (SHDWHookedIMPRemap){(uintptr_t)replacement, original};
   __atomic_store_n(&gSHDWHookedIMPRemapCount, count + 1, __ATOMIC_RELEASE);
@@ -459,6 +467,18 @@ static BOOL shdw_apply_hook_spec_once(
     }
     *oldPtr = original;
     shdw_note_published_cell(oldPtr);
+  }
+  if (spec->target_kind == HK_TARGET_FUNCTION_ADDRESS) {
+    // Address-target origins are the pre-hook entry the caller supplied.
+    // oldPtr here is the engine's callable continuation for an inline patch,
+    // not an origin and must never be registered as one.
+    SHDWRememberHookedIMPRemap(spec->replacement,
+                               (const void *)spec->target.address.address);
+  } else if (spec->target_kind == HK_TARGET_FUNCTION_SYMBOL && oldPtr &&
+             *oldPtr) {
+    // Symbol-target oldPtr is the direct predecessor (the rebind lane leaves
+    // the original bytes intact); record it for dladdr origin resolution.
+    SHDWRememberHookedIMPRemap(spec->replacement, *oldPtr);
   }
   installed = YES;
 

@@ -1,5 +1,7 @@
 #import "UniversalHooks.h"
 
+#include <string.h>
+
 IMP (*original_method_getImplementation)(Method m);
 
 // Logos %hook bodies install through HookKit directly, so the session's
@@ -36,6 +38,11 @@ void shdw_universal_objc_methodimpl(SHDWHookSession* hooks) {
     [hooks hookRebindSymbol:@"method_getImplementation"
             withReplacement:replaced_method_getImplementation_detector
                    outOldPtr:NULL];
+    if(original_method_getImplementation) {
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_method_getImplementation_detector,
+            (const void *)original_method_getImplementation);
+    }
 }
 
 void shdw_universal_objc_methodimpl_detector(SHDWHookSession* hooks) {
@@ -56,4 +63,17 @@ void shdw_universal_objc_methodimpl_rebind_image(SHDWHookSession* hooks, const v
             withReplacement:replaced_method_getImplementation_detector
                    outOldPtr:NULL
               inCallerImage:imageHeader];
+    if(original_method_getImplementation) {
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_method_getImplementation_detector,
+            (const void *)original_method_getImplementation);
+    }
+}
+
+void* shdw_sym_policy_lookup_objc_methodimpl(const char* name) {
+    if(!name) return NULL;
+    if(strcmp(name, "method_getImplementation") == 0)
+        return original_method_getImplementation
+            ? (void*)replaced_method_getImplementation_detector : NULL;
+    return NULL;
 }

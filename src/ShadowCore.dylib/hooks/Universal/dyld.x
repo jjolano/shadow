@@ -1676,6 +1676,14 @@ static void* replaced_dlsym(void* handle, const char* symbol) {
         return original_dlsym(handle, symbol);
     }
 
+    // A detector can undo a GOT rebind with a direct store and query the
+    // loader before the next image/escalation event repairs it. Check-then-
+    // store repair on the external lookup path closes that window once the
+    // detector write policy is engaged.
+    if(shdw_detector_write_policy_is_enabled()) {
+        SHDWRebindRepairSlots();
+    }
+
     // Hooked system APIs resolve to their replacement regardless of handle —
     // a specific libdyld handle is a dlsym bypass exactly like RTLD_NEXT.
     if(symbol) {
@@ -1768,6 +1776,18 @@ static void* replaced_dlsym(void* handle, const char* symbol) {
         if(!extra) {
             extra = shdw_sym_policy_lookup_iokit(symbol);
         }
+        if(!extra) {
+            extra = shdw_sym_policy_lookup_objc(symbol);
+        }
+        if(!extra) {
+            extra = shdw_sym_policy_lookup_objc_methodimpl(symbol);
+        }
+        if(!extra) {
+            extra = shdw_sym_policy_lookup_objc_hide(symbol);
+        }
+        if(!extra) {
+            extra = shdw_sym_policy_lookup_dyld_internal(symbol);
+        }
 
         if(extra) {
             return extra;
@@ -1839,6 +1859,10 @@ static int (*original_dladdr)(const void* addr, Dl_info* info);
 static int replaced_dladdr(const void* addr, Dl_info* info) {
     // Each loader operation clears the thread's error state up front.
     _shdw_dyld_error_tls = NULL;
+
+    if(isCallerExternal() && shdw_detector_write_policy_is_enabled()) {
+        SHDWRebindRepairSlots();
+    }
 
     const void* remapped = SHDWRemapDladdrAddress(addr, __builtin_return_address(0));
     if(remapped) {
@@ -1990,6 +2014,18 @@ static void* shdw_cfbundle_attributed(void* addr, CFStringRef symbolName) {
 
             if(!extra) {
                 extra = shdw_sym_policy_lookup_iokit(name);
+            }
+            if(!extra) {
+                extra = shdw_sym_policy_lookup_objc(name);
+            }
+            if(!extra) {
+                extra = shdw_sym_policy_lookup_objc_methodimpl(name);
+            }
+            if(!extra) {
+                extra = shdw_sym_policy_lookup_objc_hide(name);
+            }
+            if(!extra) {
+                extra = shdw_sym_policy_lookup_dyld_internal(name);
             }
 
             if(extra) {
@@ -3201,6 +3237,8 @@ void shdw_universal_dyld(SHDWHookSession* hooks) {
     }
 }
 
+static BOOL gShdwDlopenFromEntryHooked = NO;
+
 void shdw_universal_dynamic_libraries_extra(SHDWHookSession* hooks) {
     // dlopen hook code from Choicy
     NSString* libdyldImage = @"/usr/lib/system/libdyld.dylib";
@@ -3225,9 +3263,21 @@ void shdw_universal_dynamic_libraries_extra(SHDWHookSession* hooks) {
         void* dlopen_from_ptr = dlsym(libdyldHandle, "dlopen_from");
 
         if(dlopen_from_ptr) {
-            [hooks hookFunction:dlopen_from_ptr withReplacement:replaced_dlopen_internal outOldPtr:(void **) &original_dlopen_internal];
+            BOOL installed = [hooks hookFunction:dlopen_from_ptr withReplacement:replaced_dlopen_internal outOldPtr:(void **) &original_dlopen_internal];
+            if(installed) {
+                gShdwDlopenFromEntryHooked = YES;
+            }
         }
     }
+}
+
+void* shdw_sym_policy_lookup_dyld_internal(const char* name) {
+    if(!name) return NULL;
+    if(strcmp(name, "dlopen_from") == 0 && gShdwDlopenFromEntryHooked &&
+       original_dlopen_internal) {
+        return (void*)replaced_dlopen_internal;
+    }
+    return NULL;
 }
 
 static void shdw_install_cfbundle_hook(SHDWHookSession* hooks, NSString* symbol,

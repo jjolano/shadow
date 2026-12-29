@@ -1,5 +1,6 @@
 #import "UniversalHooks.h"
 #import "sym_policy.h"
+#import "../../policy/PathPolicy.h"
 
 #ifndef VM_MAP_READ_NULL
 typedef vm_map_t vm_map_read_t;
@@ -27,6 +28,9 @@ typedef vm_map_t vm_map_read_t;
 // like an ordinary system __TEXT instead of an injected or skipped region.
 static kern_return_t (*original_vm_region_64)(vm_map_read_t target_task, vm_address_t* address, vm_size_t* size, vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t* infoCnt, mach_port_t* object_name);
 static kern_return_t replaced_vm_region_64(vm_map_read_t target_task, vm_address_t* address, vm_size_t* size, vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t* infoCnt, mach_port_t* object_name) {
+    if(isCallerExternal() && shdw_detector_write_policy_is_enabled()) {
+        SHDWRebindRepairSlots();
+    }
     vm_address_t queryAddr = address ? *address : 0;
     for(;;) {
         kern_return_t result = original_vm_region_64(target_task, address, size, flavor, info, infoCnt, object_name);

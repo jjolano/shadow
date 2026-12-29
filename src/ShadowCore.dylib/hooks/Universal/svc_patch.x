@@ -2,7 +2,7 @@
 
 // Raw svc interception: inline `svc` syscalls never pass through libc
 // wrappers, so the syscall(2)/__syscall(2) hooks in syscall.x cannot see
-// them. This file scans loaded images' __TEXT for svc sites and redirects
+// them. This file scans loaded images' instruction sections and redirects
 // each site to a trampoline applying the same path policy as the syscall(2)
 // dispatch. Install also snapshots executable anonymous regions that predate
 // this dylib (JIT ranges); later publications rescan on write-protect toggles
@@ -25,6 +25,7 @@
 #import "path_rewrite.h"
 
 #import <libkern/OSCacheControl.h>
+#import <mach-o/loader.h>
 #import <pthread.h>
 #import <sys/event.h>
 #import <sys/syscall.h>
@@ -97,7 +98,7 @@ static BOOL shdw_svc_try_rewrite(const char* path, size_t moff, int sysno, uint6
 // Runs with the app's registers saved on the stack (see the trampoline
 // asm). A normal C function: may clobber x0-x18/lr freely, must preserve
 // x19-x28 (the compiler does). The precheck returns zero = allow, positive
-// errno = synthesize an error, or -1 = route ACCESSX through its C helper.
+// errno = synthesize an error, or -2 = return the result stored in saved x0.
 // Plain C linkage (Logos emits ObjC .m, no mangling), so the inline-asm
 // `bl` symbols resolve.
 // Run ACCESSX through syscall(2) from ShadowCore itself: the syscall hook
@@ -117,13 +118,8 @@ static int shdw_svc_accessx_snapshot_error(
     return ENOENT;
 }
 
-__attribute__((used, noinline)) int shdw_svc_accessx(
-    const void *entries, size_t size, int *results, uid_t uid,
-    uintptr_t caller_lr) {
-    if(!shdw_caller_is_external((const void*)caller_lr)) {
-        return ENOENT;
-    }
-
+static int shdw_svc_accessx(const void *entries, size_t size, int *results,
+                            uid_t uid) {
     int caller_errno = errno;
     int private_results[128] = {0};
     void *snapshot = NULL;
@@ -186,10 +182,18 @@ static size_t shdw_svc_raw_page_round(size_t size) {
 }
 
 static int shdw_svc_raw_mprotect(uint64_t a0, uint64_t a1, uint64_t a2,
-                                 uint64_t *saved) {
+                                 uint64_t *out_result) {
     int prot = (int)a2;
 
-    if(!saved || !(prot & PROT_EXEC)) {
+    if(prot & PROT_WRITE) {
+        vm_prot_t write_prot = shdw_svc_raw_vm_prot(prot);
+        if(shdw_import_slot_guard(YES, mach_task_self(), a0, a1, FALSE,
+                                  write_prot) != KERN_SUCCESS) {
+            return EACCES;
+        }
+    }
+
+    if(!(prot & PROT_EXEC)) {
         return 0;
     }
 
@@ -212,29 +216,26 @@ static int shdw_svc_raw_mprotect(uint64_t a0, uint64_t a1, uint64_t a2,
                                    protection);
     }
 
-    saved[18] = 0;
+    *out_result = 0;
     errno = caller_errno;
     return -2;
 }
 
-static int shdw_svc_raw_mmap(uint64_t a0, uint64_t a1, uint64_t a2,
-                             uint64_t *saved) {
-    int prot = (int)a2;
+static int shdw_svc_raw_mmap(const uint64_t *args, uint64_t *out_result) {
+    int prot = (int)args[2];
 
-    if(!saved || !(prot & PROT_EXEC)) {
+    if(!(prot & PROT_EXEC)) {
         return 0;
     }
 
-    // Trampoline save layout: x0 at [18] (result slot), x3 at [17],
-    // x4 at [14], x5 at [15].
-    int flags = (int)saved[17];
-    int fd = (int)saved[14];
-    off_t offset = (off_t)saved[15];
-    size_t length = (size_t)a1;
+    int flags = (int)args[3];
+    int fd = (int)args[4];
+    off_t offset = (off_t)args[5];
+    size_t length = (size_t)args[1];
     int caller_errno = errno;
     vm_prot_t protection = shdw_svc_raw_vm_prot(prot);
 
-    void *mapped = mmap((void *)(uintptr_t)a0, length, prot, flags, fd,
+    void *mapped = mmap((void *)(uintptr_t)args[0], length, prot, flags, fd,
                         offset);
     int operation_errno = errno;
 
@@ -253,55 +254,49 @@ static int shdw_svc_raw_mmap(uint64_t a0, uint64_t a1, uint64_t a2,
         shdw_svc_jit_protect_after(mapped, span, protection);
     }
 
-    saved[18] = (uint64_t)(uintptr_t)mapped;
+    *out_result = (uint64_t)(uintptr_t)mapped;
     errno = caller_errno;
     return -2;
 }
 
-__attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_t a0, uint64_t a1, uint64_t a2, uintptr_t caller_lr, uint64_t *saved) {
-    // The patched site is in app/detector code by construction (system and
-    // Shadow images are never scanned), but keep the same caller gate the
-    // libc hooks use — the return address is passed explicitly because
-    // isCallerExternal()'s builtin read would see the trampoline's own
-    // (ShadowCore) address.
-    if(!shdw_caller_is_external((const void*)caller_lr)) {
-        return 0;
-    }
-
-    shdw_raw_syscall_category_t cat = shdw_raw_syscall_category((int)sysno);
+static int shdw_svc_apply_policy(int sysno, uint64_t *args,
+                                 uint64_t *out_result) {
+    uint64_t a0 = args[0], a1 = args[1], a2 = args[2];
+    shdw_raw_syscall_category_t cat = shdw_raw_syscall_category(sysno);
 
     if(cat == SHADW_RAW_CAT_MPROTECT) {
-        return shdw_svc_raw_mprotect(a0, a1, a2, saved);
+        return shdw_svc_raw_mprotect(a0, a1, a2, out_result);
     }
     if(cat == SHADW_RAW_CAT_MMAP) {
-        return shdw_svc_raw_mmap(a0, a1, a2, saved);
+        return shdw_svc_raw_mmap(args, out_result);
     }
 
     if(cat == SHADW_RAW_CAT_ACCESSX) {
-        // The trampoline routes this external call through the shared
-        // snapshot/private-results/filter/copyout path after the policy gate.
-        return -1;
+        int error = shdw_svc_accessx((const void*)a0, (size_t)a1, (int*)a2,
+                                      (uid_t)args[3]);
+        if(error) {
+            return error;
+        }
+        *out_result = 0;
+        return -2;
     }
 
     if(cat == SHADW_RAW_CAT_GUARDEDOPEN) {
         // Inline svc guarded_open_np/dprotected: same external-hidden,
         // ruleset and O_CREAT write policy as the syscall(2) forwarders.
-        // Submit "" through the saved x0 slot so the kernel's guard argument
+        // Submit "" through the first argument so the kernel's guard argument
         // validation still runs first and the absent-path error shape holds.
         const char* path = (const char*)a0;
         if(!path || !path[0]) {
             return 0;
         }
-        int flags = saved ? (int)saved[17] : 0;
+        int flags = (int)args[3];
         int length = (flags & O_CREAT) ? shdw_at_create_path_length(AT_FDCWD, path) : 0;
         if(length > 0) return 0;
         if(length < 0 || ((flags & O_CREAT) && shdw_detector_c_write_path_denied(path)) ||
            shdw_path_is_external_hidden(path) ||
            [_shadow isCPathRestricted:path]) {
-            if(!saved) {
-                return ENOENT;
-            }
-            saved[18] = (uint64_t)(uintptr_t)"";
+            args[0] = (uint64_t)(uintptr_t)"";
             return 0;
         }
         return 0;
@@ -316,7 +311,7 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         int fd = (int)a0;
         char* buf = (char*)a1;
         size_t nbytes = (size_t)a2;
-        off_t* basep = saved ? (off_t*)(uintptr_t)saved[17] : NULL;
+        off_t* basep = (off_t*)(uintptr_t)args[3];
         int caller_errno = errno;
         long result = syscall((int)sysno, fd, buf, nbytes, basep);
         int result_errno = errno;
@@ -344,10 +339,10 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         }
 
         errno = caller_errno;
-        if(result < 0 || !saved) {
+        if(result < 0) {
             return result_errno ? result_errno : EIO;
         }
-        saved[18] = (uint64_t)result;
+        *out_result = (uint64_t)result;
         return -2;
     }
 
@@ -362,8 +357,7 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
            shdw_is_jb_probe(path)) {
             shdw_detector_detected("svc");
         }
-        if(saved) goto forward;
-        return 0;
+        goto forward;
     }
 
     if(cat == SHADW_RAW_CAT_PATH || cat == SHADW_RAW_CAT_PATH3I ||
@@ -399,11 +393,10 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
             creates = ((int)a1 & O_CREAT) != 0;
         int length = creates ? shdw_at_create_path_length(AT_FDCWD, path) : 0;
         // Absent operand: the kernel still validates arguments before lookup.
-        if(length < 0 && saved) {
-            saved[18] = (uint64_t)(uintptr_t)"";
+        if(length < 0) {
+            args[0] = (uint64_t)(uintptr_t)"";
             return 0;
         }
-        if(length < 0) return ENOENT;
         if(length > 0) return 0;
 
         // Same predicate PAIR as the libc/syscall(2) path hooks: the ruleset
@@ -412,7 +405,7 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         if((int)sysno == SYS_mkdir_extended || (int)sysno == SYS_mkfifo_extended) {
             // A denial takes the shared dispatch: it keeps the kernel's
             // argument validation and maps the absent errno (EROFS).
-            if(saved && shdw_at_path_create_denied(AT_FDCWD, path))
+            if(shdw_at_path_create_denied(AT_FDCWD, path))
                 goto forward;
             return 0;
         }
@@ -425,7 +418,6 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
            (int)sysno == SYS_listxattr || (int)sysno == SYS_setxattr ||
            (int)sysno == SYS_removexattr || (int)sysno == SYS_chmod_extended) {
             if(!shdw_at_path_create_denied(AT_FDCWD, path)) return 0;
-            if(!saved) return ENOENT;
             goto forward;
         }
 
@@ -441,8 +433,8 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
             return 0;
         }
 
-        if((int)sysno == SYS_open_dprotected_np && saved) {
-            saved[18] = (uint64_t)(uintptr_t)"";
+        if((int)sysno == SYS_open_dprotected_np) {
+            args[0] = (uint64_t)(uintptr_t)"";
             return 0;
         }
 
@@ -476,9 +468,8 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
 
         // Same forward as the plain-path metadata lane above.
         if((int)sysno == SYS_fchmodat || (int)sysno == SYS_fchownat) {
-            int flags = (int)sysno == SYS_fchmodat && saved ? (int)saved[17] : 0;
+            int flags = (int)sysno == SYS_fchmodat ? (int)args[3] : 0;
             if(!shdw_at_metadata_path_denied((int)a0, path, flags)) return 0;
-            if(!saved) return ENOENT;
             goto forward;
         }
 
@@ -492,12 +483,11 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
         if((int)sysno == SYS_openat || (int)sysno == SYS_openat_nocancel)
             creates = ((int)a2 & O_CREAT) != 0;
         int length = creates ? shdw_at_create_path_length((int)a0, path) : 0;
-        if(length < 0 && saved) {
-            if(path[0] == '/') saved[18] = (uint64_t)(int64_t)AT_FDCWD;
-            saved[19] = (uint64_t)(uintptr_t)"";
+        if(length < 0) {
+            if(path[0] == '/') args[0] = (uint64_t)(int64_t)AT_FDCWD;
+            args[1] = (uint64_t)(uintptr_t)"";
             return 0;
         }
-        if(length < 0) return ENOENT;
         if(length > 0) return 0;
 
         // Same dirfd-aware policy as the syscall(2) dispatch (sets errno on
@@ -552,9 +542,8 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
 
     if(cat == SHADW_RAW_CAT_KEVENT || cat == SHADW_RAW_CAT_KEVENT64) {
         // Inline-svc kevent(363)/kevent64(369): same EVFILT_PROC-only ESRCH
-        // as the libc + syscall(2) hooks. The trampoline carries only
-        // (sysno, a0=kq, a1=changelist, a2=nchanges) — sufficient, the policy
-        // keys on the changelist head. The 64-bit changelist is scanned with
+        // as the libc + syscall(2) hooks. The policy keys on the changelist
+        // head. The 64-bit changelist is scanned with
         // its own type (struct kevent64_s layout verified against the SDK
         // sys/event.h: ident u64 @0, filter s16 @8 — 48-byte elements), never
         // as struct kevent. Self-pid and non-PROC filters pass through;
@@ -585,148 +574,98 @@ __attribute__((used, noinline)) int shdw_svc_should_deny(uint64_t sysno, uint64_
     // shares the raw syscall dispatch's policy and after-success filters.
     // Route the external inline call through it so no category falls through
     // to an unchecked original svc.
-    if(cat == SHADW_RAW_CAT_NONE || !saved) {
+    if(cat == SHADW_RAW_CAT_NONE) {
         return 0;
     }
 forward:;
     int forward_errno = 0;
-    long forwarded = shdw_svc_raw_forward((int)sysno, (uint64_t)a0,
-                                          (uint64_t)a1, (uint64_t)a2,
-                                          saved[17], saved[14], saved[15],
-                                          saved[12], saved[13],
-                                          &forward_errno);
+    long forwarded = shdw_svc_raw_forward(sysno, a0, a1, a2, args[3], args[4],
+                                          args[5], args[6], args[7], &forward_errno);
     if(forwarded == -1 && forward_errno) {
         return forward_errno;
     }
-    saved[18] = (uint64_t)forwarded;
+    *out_result = (uint64_t)forwarded;
     return -2;
 }
 
+__attribute__((used, noinline)) static int
+shdw_svc_should_deny(uint64_t *saved, uintptr_t caller) {
+    uint64_t selector = saved[16];
+    // XNU dispatches negative trap selectors separately from BSD syscalls.
+    if((int32_t)selector < 0 || !shdw_caller_is_external((const void*)caller)) {
+        return 0;
+    }
+
+    // XNU takes the low 16 bits of the BSD number. With x16 == 0 the number
+    // is in x0 and up to eight arguments follow in x1..x8. Keep x0 separate
+    // from the argument window: rewrites must not change the selector.
+    BOOL indirect = selector == 0;
+    return shdw_svc_apply_policy((uint16_t)(indirect ? saved[0] : selector),
+                                 saved + indirect, saved);
+}
+
 // --- Naked trampolines ------------------------------------------------------
-// XNU ignores svc's immediate, so one canonical trampoline handles every
-// encoding. Save all caller-saved registers + x16 (syscall
-// number) + lr, ask the helper, then either synthesize the errno return
-// (x0 = helper's errno, carry set — Darwin's kernel error convention) or
-// restore and execute the original svc.
-#define SHADW_SVC_TRAMPOLINE_BODY(LR_SLOT) \
+// Save registers in order so the C helper can use a view of the argument
+// registers and update the original frame without copying it.
+#define SHADW_SVC_RESTORE_REGS \
+    "ldp x0, x1, [sp], #16\n" \
+    "ldp x2, x3, [sp], #16\n" \
+    "ldp x4, x5, [sp], #16\n" \
+    "ldp x6, x7, [sp], #16\n" \
+    "ldp x8, x9, [sp], #16\n" \
+    "ldp x10, x11, [sp], #16\n" \
+    "ldp x12, x13, [sp], #16\n" \
+    "ldp x14, x15, [sp], #16\n" \
+    "ldp x16, x17, [sp], #16\n" \
+    "ldp x18, lr, [sp], #16\n"
+
+#define SHADW_SVC_TRAMPOLINE_BODY(CALLER_SLOT) \
     __asm__ volatile( \
-        "stp x0, x1, [sp, #-16]!\n" \
-        "stp x2, x3, [sp, #-16]!\n" \
-        "stp x4, x5, [sp, #-16]!\n" \
-        "stp x6, x7, [sp, #-16]!\n" \
-        "stp x8, x9, [sp, #-16]!\n" \
-        "stp x10, x11, [sp, #-16]!\n" \
-        "stp x12, x13, [sp, #-16]!\n" \
-        "stp x14, x15, [sp, #-16]!\n" \
-        "stp x16, x17, [sp, #-16]!\n" \
         "stp x18, lr, [sp, #-16]!\n" \
-        /* x0 = sysno (x16), x1 = a0, x2 = a1, x3 = a2, x4 = caller lr */ \
-        "mov x2, x1\n" \
-        "mov x1, x0\n" \
-        "mov x0, x16\n" \
-        /* Ten 16-byte pushes above (x0/x1 .. x18/lr): the saved x2 slot is */ \
-        /* at sp+128 (saved x3 is at sp+136). a2 must be the third syscall */ \
-        /* argument (openat flags, kevent nchanges), not x3. */ \
-        "ldr x3, [sp, #128]\n" \
-        /* x4 = caller address for the external-caller gate. A site entered */ \
-        /* with B (or BL) leaves its continuation in lr, so the shared */ \
-        /* trampoline reads the saved lr (slot 8); a site routed through a */ \
-        /* per-site stub passes the site in x17 (slot 24) because the stub's */ \
-        /* own bl overwrote lr. */ \
-        "ldr x4, [sp, #" LR_SLOT "]\n" \
-"mov x5, sp\n" \
-"bl _shdw_svc_should_deny\n" \
-"cmn w0, #2\n" \
-"b.eq 5f\n" \
-"cmn w0, #1\n" \
-"b.eq 3f\n" \
-"cbz w0, 1f\n" \
-/* deny: x0 holds errno; set carry and preserve x0. */ \
-"2:\n" \
-"mov x1, #0x20000000\n" \
-"msr nzcv, x1\n" \
-"ldp x18, lr, [sp], #16\n" \
-"ldp x16, x17, [sp], #16\n" \
-"ldp x14, x15, [sp], #16\n" \
-"ldp x12, x13, [sp], #16\n" \
-"ldp x10, x11, [sp], #16\n" \
-"ldp x8, x9, [sp], #16\n" \
-"ldp x6, x7, [sp], #16\n" \
-"ldp x4, x5, [sp], #16\n" \
-"ldp x2, x3, [sp], #16\n" \
-"ldr x1, [sp, #8]\n" \
-"add sp, sp, #16\n" \
-"ret\n" \
-/* ACCESSX helper performs the syscall and returns errno (or zero). */ \
-"3:\n" \
-"ldr x0, [sp, #144]\n" \
-"ldr x1, [sp, #152]\n" \
-"ldr x2, [sp, #128]\n" \
-"ldr x3, [sp, #136]\n" \
-"ldr x4, [sp, #" LR_SLOT "]\n" \
-"bl _shdw_svc_accessx\n" \
-"cbz w0, 4f\n" \
-"b 2b\n" \
-"4:\n" \
-"msr nzcv, xzr\n" \
-"ldp x18, lr, [sp], #16\n" \
-"ldp x16, x17, [sp], #16\n" \
-"ldp x14, x15, [sp], #16\n" \
-"ldp x12, x13, [sp], #16\n" \
-"ldp x10, x11, [sp], #16\n" \
-"ldp x8, x9, [sp], #16\n" \
-"ldp x6, x7, [sp], #16\n" \
-"ldp x4, x5, [sp], #16\n" \
-"ldp x2, x3, [sp], #16\n" \
-"ldr x1, [sp, #8]\n" \
-"add sp, sp, #16\n" \
-"mov x0, #0\n" \
-"ret\n" \
-/* raw mprotect/mmap emulation: result is in the saved x0 slot. */ \
-"5:\n" \
-"msr nzcv, xzr\n" \
-"ldp x18, lr, [sp], #16\n" \
-"ldp x16, x17, [sp], #16\n" \
-"ldp x14, x15, [sp], #16\n" \
-"ldp x12, x13, [sp], #16\n" \
-"ldp x10, x11, [sp], #16\n" \
-"ldp x8, x9, [sp], #16\n" \
-"ldp x6, x7, [sp], #16\n" \
-"ldp x4, x5, [sp], #16\n" \
-"ldp x2, x3, [sp], #16\n" \
-"ldr x1, [sp, #8]\n" \
-"ldr x0, [sp, #0]\n" \
-"add sp, sp, #16\n" \
-"ret\n" \
-"1:\n" \
-/* allow: restore everything, execute the original svc */ \
-"ldp x18, lr, [sp], #16\n" \
-"ldp x16, x17, [sp], #16\n" \
-"ldp x14, x15, [sp], #16\n" \
-"ldp x12, x13, [sp], #16\n" \
-"ldp x10, x11, [sp], #16\n" \
-"ldp x8, x9, [sp], #16\n" \
-"ldp x6, x7, [sp], #16\n" \
-"ldp x4, x5, [sp], #16\n" \
-"ldp x2, x3, [sp], #16\n" \
-"ldp x0, x1, [sp], #16\n" \
+        "stp x16, x17, [sp, #-16]!\n" \
+        "stp x14, x15, [sp, #-16]!\n" \
+        "stp x12, x13, [sp, #-16]!\n" \
+        "stp x10, x11, [sp, #-16]!\n" \
+        "stp x8, x9, [sp, #-16]!\n" \
+        "stp x6, x7, [sp, #-16]!\n" \
+        "stp x4, x5, [sp, #-16]!\n" \
+        "stp x2, x3, [sp, #-16]!\n" \
+        "stp x0, x1, [sp, #-16]!\n" \
+        "mov x0, sp\n" \
+        "ldr x1, [sp, #" CALLER_SLOT "]\n" \
+        "bl _shdw_svc_should_deny\n" \
+        "cbz w0, 1f\n" \
+        "cmn w0, #2\n" \
+        "b.eq 2f\n" \
+        /* Synthetic error: x0 = errno, x1 = 0, carry set. */ \
+        "uxtw x0, w0\n" \
+        "str x0, [sp]\n" \
+        "mov x1, #0x20000000\n" \
+        "b 3f\n" \
+        /* Emulated success: x0 already holds the result, carry clear. */ \
+        "2:\n" \
+        "mov x1, xzr\n" \
+        "3:\n" \
+        "msr nzcv, x1\n" \
+        "str xzr, [sp, #8]\n" \
+        SHADW_SVC_RESTORE_REGS \
+        "ret\n" \
+        "1:\n" \
+        SHADW_SVC_RESTORE_REGS \
         "svc #0x80\n" \
         "ret\n" \
     )
 
-#define SHADW_SVC_TRAMPOLINE(NAME, LR_SLOT) \
-__attribute__((naked, used, noinline)) static void NAME(void) { \
-    SHADW_SVC_TRAMPOLINE_BODY(LR_SLOT); \
+__attribute__((naked, used, noinline)) static void shdw_svc_trampoline_80(void) {
+    SHADW_SVC_TRAMPOLINE_BODY("152"); // saved lr
 }
-
-SHADW_SVC_TRAMPOLINE(shdw_svc_trampoline_80, "8")
 
 // Entry used by the per-site stubs below. Hidden rather than static because
 // the stub template is a file-scope asm block and cannot reference a local
 // symbol; -fvisibility=hidden keeps it image-local.
 __attribute__((naked, used, noinline, visibility("hidden"))) void
 shdw_svc_trampoline_stub_entry(void) {
-    SHADW_SVC_TRAMPOLINE_BODY("24");
+    SHADW_SVC_TRAMPOLINE_BODY("136"); // saved x17, the site address
 }
 
 // `ret` (x30). The trampoline has no other return encoding to handle: it only
@@ -917,7 +856,9 @@ static BOOL shdw_svc_stub_arena_open(void) {
 
 static void shdw_svc_stub_arena_close(void) {
     if(!shdw_svc_stub_arena_protect(NO)) {
-        atomic_fetch_add_explicit(&shdw_svc_stub_skipped, 1, memory_order_relaxed);
+        // Existing branches may already point into this arena. Do not
+        // resume suspended threads with their code pages non-executable.
+        __builtin_trap();
     }
 }
 
@@ -1216,11 +1157,9 @@ static void shdw_svc_resume_others(thread_act_array_t threads,
     }
 }
 
-// Patch one executable range. The read-only preflight happens while other
-// threads run; only the final vm_protect/write/reprotect sequence stops them.
-// scan_size may be smaller than protect_size for a Mach-O __TEXT segment.
+// Patch one instruction section. VM protections operate on the enclosing
+// pages, but only instructions within the section are examined or rewritten.
 static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
-                                  size_t protect_size, vm_prot_t original_prot,
                                   const char* where) {
     if(!shdw_svc_range_has_site(addr, scan_size)) {
         return;
@@ -1243,7 +1182,6 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
         return;
     }
 
-    vm_prot_t restore_prot = original_prot;
     vm_region_basic_info_data_64_t current_info;
     mach_msg_type_number_t current_info_count = VM_REGION_BASIC_INFO_COUNT_64;
     vm_address_t current_region = addr;
@@ -1260,34 +1198,31 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
         mach_port_deallocate(mach_task_self(), current_object);
     }
 
-    if(current_kr == KERN_SUCCESS) {
-        if(!(current_info.protection & VM_PROT_EXECUTE)) {
-            shdw_svc_resume_others(threads, thread_count, current);
-            shdw_svc_dispose_thread_list(threads, thread_count, current);
-            pthread_mutex_unlock(&shdw_svc_patch_lock);
-            return;
-        }
-
-        // Re-read protection after stopping the world so a racing mprotect
-        // cannot be undone by restoring stale preflight state.
-        restore_prot = current_info.protection;
+    const vm_prot_t rx = VM_PROT_READ | VM_PROT_EXECUTE;
+    if(current_kr != KERN_SUCCESS || current_region > addr ||
+       (current_info.protection & rx) != rx) {
+        shdw_svc_resume_others(threads, thread_count, current);
+        shdw_svc_dispose_thread_list(threads, thread_count, current);
+        pthread_mutex_unlock(&shdw_svc_patch_lock);
+        return;
     }
 
-    // Code-signed __TEXT's max_protection is r-x, so a plain vm_protect
+    // Code-signed text's max_protection is r-x, so a plain vm_protect
     // READ|WRITE is denied (KERN_PROTECTION_FAILURE) — the same wall dyld.x's
     // load-command rewrite hits. Request VM_PROT_COPY, which forces a private
     // copy-on-write mapping and raises max_protection to include WRITE; only
     // the written site pages materialize, the rest stay shared. Falls back
     // to plain RW on kernels that reject COPY here; fail-soft either way.
-    BOOL protected_for_write = vm_protect(mach_task_self(), addr, protect_size,
+    BOOL protected_for_write = vm_protect(mach_task_self(), addr, scan_size,
                                           FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS;
 
     if(!protected_for_write) {
-        protected_for_write = vm_protect(mach_task_self(), addr, protect_size,
+        protected_for_write = vm_protect(mach_task_self(), addr, scan_size,
                                          FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS;
     }
 
     BOOL restore_failed = NO;
+    BOOL arena_open = NO;
 
     if(protected_for_write) {
         uint32_t* words = (uint32_t*)addr;
@@ -1296,9 +1231,9 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
         // Stubs are written while every other thread is stopped, and the pool
         // goes back to RX before they resume: a thread already executing a
         // stub can never see its page turn writable.
-        BOOL arena_open = shdw_svc_stub_arena_open();
+        arena_open = shdw_svc_stub_arena_open();
 
-        for(size_t w = 0; w < nwords; w++) {
+        for(size_t w = 0; arena_open && w < nwords; w++) {
             uint32_t insn = words[w];
 
             if(shdw_svc_is_instruction(insn)) {
@@ -1336,13 +1271,14 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
         }
 
         // Restore execute permission before any other thread can run again.
-        if(vm_protect(mach_task_self(), addr, protect_size, FALSE, restore_prot) != KERN_SUCCESS) {
+        if(vm_protect(mach_task_self(), addr, scan_size, FALSE, current_info.protection) != KERN_SUCCESS) {
             restore_failed = YES;
             // Keep a failed exact restore from leaving an executable page
             // permanently non-executable. The fallback intentionally favors
             // liveness over preserving an unusual extra protection bit.
-            vm_protect(mach_task_self(), addr, protect_size, FALSE,
-                       VM_PROT_READ | VM_PROT_EXECUTE);
+            if(vm_protect(mach_task_self(), addr, scan_size, FALSE, rx) != KERN_SUCCESS) {
+                __builtin_trap();
+            }
         }
     }
 
@@ -1350,6 +1286,9 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
     shdw_svc_dispose_thread_list(threads, thread_count, current);
     pthread_mutex_unlock(&shdw_svc_patch_lock);
 
+    if(protected_for_write && !arena_open) {
+        NSLog(@"[Shadow][svc] stub arena unavailable in %s; left sites unchanged", where);
+    }
     if(restore_failed) {
         NSLog(@"[Shadow][svc] protection restore failed in %s (fallback RX)", where);
     }
@@ -2080,11 +2019,11 @@ static void shdw_svc_resolve_jit_write_protect(void) {
     }
 }
 
-static void shdw_svc_patch_jit_chunk(uintptr_t addr, size_t size,
-                                     uintptr_t expected_base,
-                                     size_t expected_size,
-                                     vm_prot_t expected_prot,
-                                     BOOL pre_publish) {
+static void shdw_svc_patch_jit_chunk_internal(uintptr_t addr, size_t size,
+                                              uintptr_t expected_base,
+                                              size_t expected_size,
+                                              vm_prot_t expected_prot,
+                                              BOOL pre_publish) {
     if(size < 4 || addr > UINTPTR_MAX - size) {
         return;
     }
@@ -2320,6 +2259,19 @@ static void shdw_svc_patch_jit_chunk(uintptr_t addr, size_t size,
     if(!write_ok || publish_failed || local_skips) {
         NSLog(@"[Shadow][svc] jit chunk %p+%zu: %u patched, %u skipped",
               (void *)addr, size, patched, local_skips);
+    }
+}
+
+static void shdw_svc_patch_jit_chunk(uintptr_t addr, size_t size,
+                                     uintptr_t expected_base,
+                                     size_t expected_size,
+                                     vm_prot_t expected_prot,
+                                     BOOL pre_publish) {
+    // The patcher must see the real VM map, including its own stub island.
+    // Enter before suspending threads so scope setup runs outside that window.
+    SHADOW_INTERNAL_SCOPE {
+        shdw_svc_patch_jit_chunk_internal(addr, size, expected_base, expected_size,
+                                          expected_prot, pre_publish);
     }
 }
 
@@ -2748,46 +2700,49 @@ void shdw_svc_scan_map_jit_pages(void) {
     }
 }
 
-// Scans one image's __TEXT for svc sites and redirects them to the matching
-// trampoline. vm_protect fail-soft dance mirrors dyld.x's memory-hiding
-// patch: query the original protection, add write, patch, invalidate the
-// icache, restore. Idempotent: patched sites are bl instructions, so a
-// re-scan never matches them.
 static void shdw_svc_patch_image(const struct mach_header* mh, intptr_t slide, const char* path) {
     if(mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_ARM64) {
         return;
     }
 
-    const struct load_command* lc = (const struct load_command*)((const char*)mh + sizeof(struct mach_header_64));
+    const uint8_t *command = (const uint8_t*)mh + sizeof(struct mach_header_64);
+    size_t remaining = mh->sizeofcmds;
 
-    for(uint32_t i = 0; i < mh->ncmds; i++) {
-        if(lc->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+    for(uint32_t i = 0; i < mh->ncmds && remaining >= sizeof(struct load_command); i++) {
+        const struct load_command *lc = (const struct load_command*)command;
+        size_t size = lc->cmdsize;
+        if(size < sizeof(*lc) || size > remaining || size % 8) {
+            return;
+        }
 
-            if(strcmp(seg->segname, "__TEXT") == 0 && seg->filesize >= 4) {
-                uintptr_t base = (uintptr_t)seg->vmaddr + (uintptr_t)slide;
-                size_t size = seg->filesize;
+        if(lc->cmd == LC_SEGMENT_64 && size >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg = (const struct segment_command_64*)lc;
+            const struct section_64 *sections = (const struct section_64*)(seg + 1);
+            const vm_prot_t rx = VM_PROT_READ | VM_PROT_EXECUTE;
 
-                vm_region_basic_info_data_64_t info;
-                mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
-                vm_address_t region = base;
-                vm_size_t region_size = 0;
-                mach_port_t object_name = MACH_PORT_NULL;
-                vm_prot_t original_prot = VM_PROT_READ | VM_PROT_EXECUTE;
+            if((seg->initprot & rx) == rx &&
+               seg->nsects <= (size - sizeof(*seg)) / sizeof(*sections)) {
+                uint64_t span = seg->filesize < seg->vmsize ? seg->filesize : seg->vmsize;
+                for(uint32_t j = 0; j < seg->nsects; j++) {
+                    const struct section_64 *sec = &sections[j];
+                    // SOME_INSTRUCTIONS alone does not exclude data words.
+                    if(!(sec->flags & S_ATTR_PURE_INSTRUCTIONS) ||
+                       sec->addr < seg->vmaddr || sec->size < sizeof(uint32_t)) {
+                        continue;
+                    }
 
-                kern_return_t region_kr = vm_region_64(mach_task_self(), &region, &region_size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &info_count, &object_name);
-                shdw_svc_dispose_object(&object_name);
-
-                if(region_kr == KERN_SUCCESS) {
-                    original_prot = info.protection;
+                    uint64_t offset = sec->addr - seg->vmaddr;
+                    uintptr_t addr = (uintptr_t)sec->addr + (uintptr_t)slide;
+                    if(offset < span && sec->size <= span - offset &&
+                       addr && addr % sizeof(uint32_t) == 0) {
+                        shdw_svc_patch_memory(addr, (size_t)sec->size, path);
+                    }
                 }
-
-                shdw_svc_patch_memory(base, size, seg->vmsize, original_prot, path);
-                return;
             }
         }
 
-        lc = (const struct load_command*)((const char*)lc + lc->cmdsize);
+        command += size;
+        remaining -= size;
     }
 }
 

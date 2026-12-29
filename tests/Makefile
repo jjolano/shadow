@@ -32,6 +32,12 @@ verify-proc-policy:
 verify-svc-self-image:
 	python3 verify-svc-self-image.py
 
+verify-svc-arena:
+	python3 verify-svc-arena.py
+
+verify-svc-dispatch:
+	python3 verify-svc-dispatch.py
+
 verify-svc-jit:
 	python3 verify-svc-jit.py
 
@@ -51,6 +57,9 @@ verify-procargs-filter:
 verify-rebind-repair:
 	@bin=$$(mktemp /tmp/shadow-rebind-XXXXXX); trap 'rm -f "$$bin"' EXIT; \
 	$(CC) -std=c99 -Wall -Wextra -pthread -o "$$bin" verify-rebind-repair.c && "$$bin"
+
+verify-import-slot-guard:
+	python3 verify-import-slot-guard.py
 
 verify-copy-source-policy:
 	python3 verify-copy-source-policy.py

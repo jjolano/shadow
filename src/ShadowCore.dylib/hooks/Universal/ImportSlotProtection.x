@@ -16,26 +16,50 @@ static _Atomic BOOL shdw_vm_protect_hook_installed;
 static _Atomic BOOL shdw_mach_vm_protect_hook_installed;
 static _Atomic BOOL shdw_kernelrpc_mach_vm_protect_trap_hook_installed;
 
-// Anti-fishhook writes use this copy-on-write protection before replacing a
-// lazy/non-lazy import slot. Refuse it only when the requested range actually
-// overlaps a slot Shadow rebound; ordinary vm_protect/mach_vm_protect/fishhook
-// users keep native behavior.
+// Slot cells live on pages that are writable at install time or made
+// copy-on-write temporarily; at rest __DATA_CONST slots are read-only. A
+// write grant against a slot page that is already writable is an ordinary
+// permission change, not an attempt to unlock the slot.
+static BOOL shdw_import_slot_page_is_writable(uintptr_t address) {
+    vm_address_t region = (vm_address_t)address;
+    vm_size_t region_size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object_name = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(
+        mach_task_self(), &region, &region_size, VM_REGION_BASIC_INFO_64,
+        (vm_region_info_t)&info, &info_count, &object_name);
+    if(object_name != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), object_name);
+    }
+    return kr == KERN_SUCCESS && (info.protection & VM_PROT_WRITE);
+}
+
+// Anti-fishhook writes unlock a read-only import-slot page before replacing a
+// lazy/non-lazy slot. Refuse any write-granting change — including the
+// canonical VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY fishhook shape and
+// setMaximum bumps — when the range overlaps a slot Shadow rebound and the
+// containing page is still read-only; ordinary writes to writable pages keep
+// native behavior.
 static BOOL shdw_is_import_slot_rewrite(task_t task, uint64_t address,
                                         uint64_t size, boolean_t setMaximum,
                                         vm_prot_t protection) {
-    if(task != mach_task_self() || setMaximum ||
-       protection != (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) ||
-       address > UINTPTR_MAX || size > SIZE_MAX) {
+    (void)setMaximum;
+    if(task != mach_task_self() || address > UINTPTR_MAX ||
+       size > SIZE_MAX || !(protection & VM_PROT_WRITE)) {
         return NO;
     }
-    return SHDWRangeOverlapsProtectedImportSlots((uintptr_t)address,
-                                                 (size_t)size);
+    if(!SHDWRangeOverlapsProtectedImportSlots((uintptr_t)address,
+                                              (size_t)size)) {
+        return NO;
+    }
+    return !shdw_import_slot_page_is_writable((uintptr_t)address);
 }
 
-static kern_return_t shdw_import_slot_guard(BOOL external, task_t task,
-                                            uint64_t address, uint64_t size,
-                                            boolean_t setMaximum,
-                                            vm_prot_t protection) {
+kern_return_t shdw_import_slot_guard(BOOL external, task_t task,
+                                     uint64_t address, uint64_t size,
+                                     boolean_t setMaximum,
+                                     vm_prot_t protection) {
     if(!external ||
        !atomic_load_explicit(&shdw_import_guard_active, memory_order_acquire) ||
        !shdw_is_import_slot_rewrite(task, address, size, setMaximum,
@@ -250,6 +274,8 @@ static BOOL shdw_install_vm_protect_hook(SHDWHookSession* hooks) {
         ))dlsym(RTLD_DEFAULT, SHDW_IMPORT_GUARD_SYMBOL);
     }
     if(!original_vm_protect_imports) return NO;
+    SHDWRememberHookedIMPRemap((const void *)replaced_vm_protect_imports,
+                               (const void *)original_vm_protect_imports);
 
     BOOL installed =
         [hooks hookRebindSymbol:[NSString stringWithUTF8String:SHDW_IMPORT_GUARD_SYMBOL]

@@ -694,32 +694,59 @@ int replaced_ioctl(int fd, unsigned long request, ...) {
 
 void shdw_universal_antidebugging_rebind_image(SHDWHookSession* hooks, const void* imageHeader) {
     if(!imageHeader) return;
-    if(original_sysctl)
+    if(original_sysctl) {
         [hooks hookRebindSymbol:@"sysctl" withReplacement:replaced_sysctl outOldPtr:NULL inCallerImage:imageHeader];
+        SHDWRememberHookedIMPRemap((const void *)replaced_sysctl,
+                                   (const void *)original_sysctl);
+    }
     if(!resolved_getppid)
         resolved_getppid = dlsym(RTLD_DEFAULT, "getppid");
-    if(original_getppid || resolved_getppid)
+    if(original_getppid || resolved_getppid) {
         [hooks hookRebindSymbol:@"getppid" withReplacement:replaced_getppid outOldPtr:NULL inCallerImage:imageHeader];
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_getppid,
+            (const void *)(original_getppid ?: resolved_getppid));
+    }
     if(!resolved_getuid)
         resolved_getuid = dlsym(RTLD_DEFAULT, "getuid");
-    if(original_getuid || resolved_getuid)
+    if(original_getuid || resolved_getuid) {
         [hooks hookRebindSymbol:@"getuid" withReplacement:replaced_getuid outOldPtr:NULL inCallerImage:imageHeader];
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_getuid,
+            (const void *)(original_getuid ?: resolved_getuid));
+    }
     if(!resolved_geteuid)
         resolved_geteuid = dlsym(RTLD_DEFAULT, "geteuid");
-    if(original_geteuid || resolved_geteuid)
+    if(original_geteuid || resolved_geteuid) {
         [hooks hookRebindSymbol:@"geteuid" withReplacement:replaced_geteuid outOldPtr:NULL inCallerImage:imageHeader];
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_geteuid,
+            (const void *)(original_geteuid ?: resolved_geteuid));
+    }
     if(!resolved_getgid)
         resolved_getgid = dlsym(RTLD_DEFAULT, "getgid");
-    if(original_getgid || resolved_getgid)
+    if(original_getgid || resolved_getgid) {
         [hooks hookRebindSymbol:@"getgid" withReplacement:replaced_getgid outOldPtr:NULL inCallerImage:imageHeader];
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_getgid,
+            (const void *)(original_getgid ?: resolved_getgid));
+    }
     if(!resolved_getegid)
         resolved_getegid = dlsym(RTLD_DEFAULT, "getegid");
-    if(original_getegid || resolved_getegid)
+    if(original_getegid || resolved_getegid) {
         [hooks hookRebindSymbol:@"getegid" withReplacement:replaced_getegid outOldPtr:NULL inCallerImage:imageHeader];
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_getegid,
+            (const void *)(original_getegid ?: resolved_getegid));
+    }
     if(!resolved_issetugid)
         resolved_issetugid = dlsym(RTLD_DEFAULT, "issetugid");
-    if(original_issetugid || resolved_issetugid)
+    if(original_issetugid || resolved_issetugid) {
         [hooks hookRebindSymbol:@"issetugid" withReplacement:replaced_issetugid outOldPtr:NULL inCallerImage:imageHeader];
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_issetugid,
+            (const void *)(original_issetugid ?: resolved_issetugid));
+    }
 }
 
 void shdw_universal_antidebugging(SHDWHookSession* hooks) {

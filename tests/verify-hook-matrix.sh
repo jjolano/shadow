@@ -467,4 +467,70 @@ if ! grep -q 'SHDWRequestUniversalFeatures' src/ShadowCore.dylib/hooks/Adapters/
  exit 1
 fi
 
+# Prologue-safety contract: every literal hookFunction: replacement in the
+# universal hook layer must have a dlsym/CFBundle policy lookup entry (or be
+# table/descriptor-driven), so an external dlsym resolves to the clean
+# replacement instead of the inline-patched original entrypoint.
+if ! python3 - <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path('src/ShadowCore.dylib/hooks/Universal')
+files = sorted(root.glob('*.x'))
+texts = {path: path.read_text() for path in files}
+all_text = '\n'.join(texts.values())
+covered = set()
+
+for match in re.finditer(
+    r'static const (?:shdw_sym_policy_entry_t|shdw_hook_desc_t)\s+\w+\[\]\s*=\s*\{.*?\n\};',
+    all_text,
+    re.S,
+):
+    covered |= set(re.findall(r'\b(?:shdw_)?replaced_[A-Za-z0-9_]+', match.group(0)))
+
+for match in re.finditer(
+    r'void\s*\*\s*shdw_sym_policy_lookup_\w+\(const char\s*\*\s*name\)\s*\{.*?\n\}',
+    all_text,
+    re.S,
+):
+    covered |= set(re.findall(r'\b(?:shdw_)?replaced_[A-Za-z0-9_]+', match.group(0)))
+
+mem = (root / 'mem.x').read_text()
+macro = re.search(r'#define SHDW_MEM_HOOKS\(X\)(?:.*\\\n)+', mem)
+if macro:
+    covered |= {
+        'replaced_' + name for name in re.findall(r'X\((\w+)\)', macro.group(0))
+    }
+
+offenders = []
+for path in files:
+    text = texts[path]
+    for match in re.finditer(r'hookFunction\s*:', text):
+        end = text.find('];', match.end())
+        if end < 0:
+            end = match.end() + 400
+        stmt = ' '.join(text[match.start():end + 2].split())
+        repl_match = re.search(r'withReplacement:(.*?)\s+outOldPtr:', stmt)
+        if not repl_match:
+            continue
+        repl = repl_match.group(1).strip()
+        repl = re.sub(r'^\([^()]*\)', '', repl).strip().lstrip('&')
+        repl = re.sub(r'^\([^()]*\)', '', repl).strip()
+        if not re.fullmatch(r'(?:shdw_)?replaced_[A-Za-z0-9_]+', repl):
+            continue
+        if repl not in covered:
+            line = text.count('\n', 0, match.start()) + 1
+            offenders.append(f'{path}:{line}: {repl}')
+
+if offenders:
+    for offender in offenders:
+        print('POLICY MISS: inline hook target has no dlsym lookup:', offender)
+    sys.exit(1)
+PY
+then
+ echo 'HOOK MATRIX DRIFT: inline hook replacement lacks a dlsym policy entry'
+ rc=1
+fi
+
 exit $rc

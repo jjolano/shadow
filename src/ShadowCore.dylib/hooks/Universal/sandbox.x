@@ -907,11 +907,23 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
     [hooks hookRebindSymbol:@"task_for_pid" withReplacement:replaced_task_for_pid outOldPtr:(void **) &original_task_for_pid];
     [hooks hookFunction:sigaction withReplacement:replaced_sigaction outOldPtr:(void **) &original_sigaction];
 
+    // These four forward through original_execve/original_execvp, so no output
+    // cell is needed, but the dlsym policy returns their replacements
+    // unconditionally — record the entry origin for dladdr even if the inline
+    // install is refused.
+    SHDWRememberHookedIMPRemap((const void *)replaced_execle,
+                               (const void *)execle);
+    SHDWRememberHookedIMPRemap((const void *)replaced_execlp,
+                               (const void *)execlp);
+    SHDWRememberHookedIMPRemap((const void *)replaced_execl,
+                               (const void *)execl);
     [hooks hookFunction:execle withReplacement:replaced_execle outOldPtr:NULL];
     [hooks hookFunction:execlp withReplacement:replaced_execlp outOldPtr:NULL];
     [hooks hookFunction:execl withReplacement:replaced_execl outOldPtr:NULL];
     [hooks hookFunction:execve withReplacement:replaced_execve outOldPtr:(void **) &original_execve];
     [hooks hookFunction:execvp withReplacement:replaced_execvp outOldPtr:(void **) &original_execvp];
+    SHDWRememberHookedIMPRemap((const void *)replaced_execv,
+                               (const void *)execv);
     [hooks hookFunction:execv withReplacement:replaced_execv outOldPtr:NULL];
     if(![hooks hookFunction:posix_spawn withReplacement:replaced_posix_spawn outOldPtr:(void **) &original_posix_spawn]) {
         [hooks hookRebindSymbol:@"posix_spawn" withReplacement:replaced_posix_spawn outOldPtr:(void **) &original_posix_spawn];
