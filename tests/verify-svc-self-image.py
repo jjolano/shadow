@@ -18,6 +18,8 @@ source = SOURCE.read_text()
 
 
 skip = brace_body(source, "static BOOL shdw_svc_skip_image(")
+addr_in_data = brace_body(source, "static BOOL shdw_svc_addr_in_data(")
+data_in_code = brace_body(source, "static BOOL shdw_svc_image_data_in_code(")
 patch_image = brace_body(source, "static void shdw_svc_patch_image(")
 callback = brace_body(source, "static void shdw_svc_image_add(")
 install = brace_body(source, "void shdw_svc_patch_install(void)")
@@ -49,8 +51,10 @@ typedef int vm_prot_t;
 #define MH_MAGIC_64 0xfeedfacf
 #define CPU_TYPE_ARM64 0x0100000c
 #define LC_SEGMENT_64 0x19
+#define LC_DATA_IN_CODE 0x29
 #define S_ATTR_PURE_INSTRUCTIONS 0x80000000
 #define S_ATTR_SOME_INSTRUCTIONS 0x00000400
+#define DICE_KIND_DATA 1
 #define SVC 0xd4001001
 #define BRANCH 0x14000000
 
@@ -71,6 +75,8 @@ struct section_64 {
     uint64_t addr, size;
     uint32_t offset, align, reloff, nreloc, flags, reserved1, reserved2, reserved3;
 };
+struct linkedit_data_command { uint32_t cmd, cmdsize, dataoff, datasize; };
+struct data_in_code_entry { uint32_t offset; uint16_t length, kind; };
 typedef struct { const char *dli_fname; void *dli_fbase; } Dl_info;
 
 struct fixture_image {
@@ -79,6 +85,9 @@ struct fixture_image {
     struct section_64 sections[5];
     struct segment_command_64 data;
     struct section_64 data_section;
+    struct segment_command_64 linkedit;
+    struct linkedit_data_command data_code;
+    struct data_in_code_entry dice[1];
     uint32_t words[6];
 };
 
@@ -113,12 +122,23 @@ static BOOL shdw_svc_skip_image(const char *path) {
     return !path || strncmp(path, "/bundle/", 8) != 0;
 }
 
-static void shdw_svc_patch_memory(uintptr_t addr, size_t size, const char *path) {
+static void shdw_svc_patch_memory(uintptr_t addr, size_t size,
+                                  const struct data_in_code_entry *data,
+                                  size_t data_count, uintptr_t data_origin,
+                                  const char *path) {
     (void)path;
     uint32_t *words = (uint32_t *)addr;
     for(size_t i = 0; i < size / sizeof(*words); i++) {
-        if(words[i] == SVC) words[i] = BRANCH;
+        uintptr_t site = addr + i * sizeof(*words);
+        int in_data = 0;
+        for(size_t j = 0; data && j < data_count; j++) {
+            uint64_t start = data_origin + data[j].offset;
+            uint64_t end = start + data[j].length;
+            if(site >= start && site < end) in_data = 1;
+        }
+        if(!in_data && words[i] == SVC) words[i] = BRANCH;
     }
+    (void)data_count;
 }
 
 static void shdw_svc_scan_preexisting(void) {
@@ -149,33 +169,58 @@ static void set_image(const struct mach_header *mh, const char *path) {
 suffix = r'''
 static void init_image(struct fixture_image *image) {
     const uint64_t base = (uintptr_t)image - slide;
+    const uint64_t word_base = (uintptr_t)&image->words[0] - slide;
     (void)memset(image, 0, sizeof(*image));
     image->header.prefix = (struct mach_header){
-        .magic = MH_MAGIC_64, .cputype = CPU_TYPE_ARM64, .ncmds = 2,
-        .sizeofcmds = offsetof(struct fixture_image, words) - sizeof(image->header),
+        .magic = MH_MAGIC_64, .cputype = CPU_TYPE_ARM64, .ncmds = 4,
+        .sizeofcmds = offsetof(struct fixture_image, dice) - sizeof(image->header),
     };
-    uint64_t text_size = offsetof(struct fixture_image, words) + 4 * sizeof(uint32_t);
+    uint64_t text_size = offsetof(struct fixture_image, words) + 5 * sizeof(uint32_t);
     image->text = (struct segment_command_64){
         .cmd = LC_SEGMENT_64, .cmdsize = sizeof(image->text) + sizeof(image->sections),
-        .segname = "__TEXT", .vmaddr = base, .vmsize = offsetof(struct fixture_image, words) +
-            sizeof(image->words), .filesize = text_size,
+        .segname = "__TEXT", .vmaddr = base, .vmsize = text_size, .filesize = text_size,
         .initprot = VM_PROT_READ | VM_PROT_EXECUTE, .nsects = 5,
     };
-    for(size_t i = 0; i < 5; i++) {
-        image->sections[i] = (struct section_64){
-            .addr = (uintptr_t)&image->words[i] - slide,
-            .size = sizeof(uint32_t), .flags = S_ATTR_PURE_INSTRUCTIONS,
-        };
-    }
-    image->sections[1].flags = 0;  // SVC-looking word in constant data
-    image->sections[2].flags = S_ATTR_SOME_INSTRUCTIONS;
-    image->data_section = image->sections[4];
-    image->data_section.addr += sizeof(uint32_t);
+    image->sections[0] = (struct section_64){
+        .addr = word_base, .size = sizeof(uint32_t),
+        .flags = S_ATTR_PURE_INSTRUCTIONS,
+    };
+    image->sections[1] = (struct section_64){
+        .addr = word_base + sizeof(uint32_t), .size = sizeof(uint32_t), .flags = 0,
+    };
+    image->sections[2] = (struct section_64){
+        .addr = word_base + 2 * sizeof(uint32_t), .size = 2 * sizeof(uint32_t),
+        .flags = S_ATTR_SOME_INSTRUCTIONS,
+    };
+    image->sections[3] = (struct section_64){
+        .addr = word_base + 4 * sizeof(uint32_t), .size = sizeof(uint32_t),
+        .flags = S_ATTR_PURE_INSTRUCTIONS,
+    };
+    image->sections[4] = (struct section_64){
+        .addr = word_base + 5 * sizeof(uint32_t), .size = sizeof(uint32_t),
+        .flags = S_ATTR_PURE_INSTRUCTIONS,
+    };
     image->data = (struct segment_command_64){
         .cmd = LC_SEGMENT_64, .cmdsize = sizeof(image->data) + sizeof(image->data_section),
-        .segname = "__DATA", .vmaddr = image->data_section.addr,
+        .segname = "__DATA", .vmaddr = word_base + 5 * sizeof(uint32_t),
         .vmsize = sizeof(uint32_t), .filesize = sizeof(uint32_t),
         .initprot = VM_PROT_READ, .nsects = 1,
+    };
+    image->data_section = image->sections[4];
+    image->linkedit = (struct segment_command_64){
+        .cmd = LC_SEGMENT_64, .cmdsize = sizeof(image->linkedit), .segname = "__LINKEDIT",
+        .vmaddr = (uint64_t)((uintptr_t)&image->dice - slide),
+        .vmsize = sizeof(image->dice), .fileoff = offsetof(struct fixture_image, dice),
+        .filesize = sizeof(image->dice), .initprot = VM_PROT_READ,
+    };
+    image->data_code = (struct linkedit_data_command){
+        .cmd = LC_DATA_IN_CODE, .cmdsize = sizeof(struct linkedit_data_command),
+        .dataoff = offsetof(struct fixture_image, dice),
+        .datasize = sizeof(image->dice),
+    };
+    image->dice[0] = (struct data_in_code_entry){
+        .offset = offsetof(struct fixture_image, words) + 2 * sizeof(uint32_t),
+        .length = sizeof(uint32_t), .kind = DICE_KIND_DATA,
     };
     for(size_t i = 0; i < sizeof(image->words) / sizeof(image->words[0]); i++) {
         image->words[i] = SVC;
@@ -185,6 +230,10 @@ static void init_image(struct fixture_image *image) {
 int main(void) {
     init_image(&self_image);
     init_image(&app_image);
+    assert(shdw_svc_addr_in_data((uintptr_t)&app_image.words[2], app_image.dice,
+                                1, (uintptr_t)&app_image.header));
+    assert(!shdw_svc_addr_in_data((uintptr_t)&app_image.words[3], app_image.dice,
+                                  1, (uintptr_t)&app_image.header));
     set_image(&self_header, "/bundle/ShadowCore.dylib");
     replay_header = &self_header;
 
@@ -221,8 +270,26 @@ int main(void) {
     shdw_svc_image_add(&app_header, slide);
     assert(image_count_calls == 1);
     assert(app_image.words[0] == BRANCH && app_image.words[3] == BRANCH);
+    assert(app_image.words[4] == BRANCH);
     assert(app_image.words[1] == SVC && app_image.words[2] == SVC);
-    assert(app_image.words[4] == SVC && app_image.words[5] == SVC);
+    assert(app_image.words[5] == SVC);
+
+    init_image(&app_image);
+    app_image.header.prefix.ncmds = 3;  // no LC_DATA_IN_CODE
+    shdw_svc_patch_image(&app_header, slide, "/bundle/Detector.dylib");
+    assert(app_image.words[0] == BRANCH && app_image.words[3] == SVC);
+    assert(app_image.words[4] == BRANCH && app_image.words[2] == SVC);
+
+    init_image(&app_image);
+    app_image.data_code.datasize = 7;  // malformed metadata
+    shdw_svc_patch_image(&app_header, slide, "/bundle/Detector.dylib");
+    assert(app_image.words[0] == BRANCH && app_image.words[3] == SVC);
+
+    init_image(&app_image);
+    app_image.data_code.datasize = 0;  // empty table must not enable SOME-only scans
+    shdw_svc_patch_image(&app_header, slide, "/bundle/Detector.dylib");
+    assert(app_image.words[0] == BRANCH && app_image.words[4] == BRANCH);
+    assert(app_image.words[3] == SVC);
 
     init_image(&app_image);
     app_image.text.nsects++;
@@ -233,7 +300,7 @@ int main(void) {
     shdw_svc_patch_image(&app_header, slide, "/bundle/Detector.dylib");
     assert(app_image.words[0] == SVC);
 
-    puts("verify-svc-self-image: scanner admission and section checks passed");
+    puts("verify-svc-self-image: scanner admission and data-in-code checks passed");
     return 0;
 }
 '''
@@ -241,7 +308,8 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="shadow-svc-self-image-") as tmp:
     test = Path(tmp) / "test.c"
     executable = Path(tmp) / "test"
-    test.write_text("\n".join([prefix, patch_image, callback, install, suffix]))
+    test.write_text("\n".join([prefix, addr_in_data, data_in_code, patch_image,
+                               callback, install, suffix]))
     subprocess.run([
         os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
         str(test), "-o", str(executable),

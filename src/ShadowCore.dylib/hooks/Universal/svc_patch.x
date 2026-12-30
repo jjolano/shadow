@@ -674,6 +674,61 @@ shdw_svc_trampoline_stub_entry(void) {
 #define SHDW_SVC_RET 0xD65F03C0U
 #define SHDW_SVC_B 0x14000000U
 #define SHDW_SVC_BL 0x94000000U
+#define SHDW_SVC_BRANCH_BACK 0x8000000ULL
+#define SHDW_SVC_BRANCH_FWD 0x7FFFFFCULL
+
+// One page of far stubs sits within +/-128 MB of the code it serves. Islands
+// are hidden from external VM queries like any other patched range.
+typedef struct {
+    uint8_t *base;
+    size_t size;
+    size_t used;
+    _Atomic BOOL active;
+    BOOL map_jit;
+    BOOL mach_allocated;
+} shdw_svc_jit_island_t;
+
+#define SHDW_SVC_JIT_ISLAND_MAX 32U
+
+static shdw_svc_jit_island_t shdw_svc_jit_islands[SHDW_SVC_JIT_ISLAND_MAX];
+
+typedef void (*shdw_svc_jit_write_protect_fn)(int);
+static shdw_svc_jit_write_protect_fn shdw_svc_jit_write_protect;
+
+static shdw_svc_jit_island_t *shdw_svc_island_prepare_near(uintptr_t start,
+                                                            uintptr_t end);
+static uintptr_t shdw_svc_island_add_stub(shdw_svc_jit_island_t *island,
+                                          uintptr_t site, uint32_t insn);
+static BOOL shdw_svc_region_executable(uintptr_t addr, size_t size);
+static void shdw_svc_island_discard(shdw_svc_jit_island_t *island);
+static void shdw_svc_resolve_jit_write_protect(void);
+static BOOL shdw_svc_patch_site_to_island(uintptr_t site, uintptr_t stub,
+                                          uint32_t original_insn);
+
+static inline BOOL shdw_svc_branch_reaches(uintptr_t from, uintptr_t to) {
+    int64_t delta = (int64_t)to - (int64_t)from;
+    return delta >= -(int64_t)SHDW_SVC_BRANCH_BACK &&
+           delta <= (int64_t)SHDW_SVC_BRANCH_FWD;
+}
+
+static BOOL shdw_svc_island_publish(shdw_svc_jit_island_t *island) {
+    if(!island ||
+       !atomic_load_explicit(&island->active, memory_order_acquire) ||
+       !island->base) {
+        return NO;
+    }
+
+    if(island->map_jit) {
+        return shdw_svc_region_executable((uintptr_t)island->base, island->size);
+    }
+
+    if(vm_protect(mach_task_self(), (vm_address_t)island->base, island->size,
+                  FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+        return NO;
+    }
+
+    return shdw_svc_region_executable((uintptr_t)island->base, island->size);
+}
 
 // --- Per-site continuation stubs --------------------------------------------
 // A patched site whose fallthrough is not `svc; ret` must resume at site+4,
@@ -862,54 +917,44 @@ static void shdw_svc_stub_arena_close(void) {
     }
 }
 
-static uintptr_t shdw_svc_stub_reserve(void) {
-    size_t bytes = (size_t)(shdw_svc_stub_template_end - shdw_svc_stub_template);
-    bytes = (bytes + 7U) & ~(size_t)7U;
+// Build (or reuse semantics aside, one stub per site) the continuation stub
+// for one site. Returns 0 when the pool cannot be placed.
+static uintptr_t shdw_svc_stub_for_site(uintptr_t site) {
+    size_t size = (size_t)(shdw_svc_stub_template_end - shdw_svc_stub_template);
+    size = (size + 7U) & ~(size_t)7U;
 
-    if(shdw_svc_stub_used + bytes > SHDW_SVC_STUB_ARENA_BYTES) {
+    if(shdw_svc_stub_used > SHDW_SVC_STUB_ARENA_BYTES ||
+       size > SHDW_SVC_STUB_ARENA_BYTES - shdw_svc_stub_used) {
         return 0;
     }
 
     uintptr_t slot = (uintptr_t)&shdw_svc_stub_arena[shdw_svc_stub_used];
-    shdw_svc_stub_used += bytes;
-    return slot;
-}
-
-// Build (or reuse semantics aside, one stub per site) the continuation stub
-// for one site. Returns 0 when the pool cannot be placed.
-static uintptr_t shdw_svc_stub_for_site(uintptr_t site) {
-    uintptr_t slot = shdw_svc_stub_reserve();
-
-    if(!slot) {
-        atomic_fetch_add_explicit(&shdw_svc_stub_skipped, 1, memory_order_relaxed);
-        return 0;
-    }
-
-    size_t size = (size_t)(shdw_svc_stub_template_end - shdw_svc_stub_template);
     size_t off_bl = (size_t)(shdw_svc_stub_template_bl - shdw_svc_stub_template);
     size_t off_site = (size_t)(shdw_svc_stub_template_site - shdw_svc_stub_template);
     size_t off_ret = (size_t)(shdw_svc_stub_template_ret - shdw_svc_stub_template);
 
-    memcpy((void*)slot, shdw_svc_stub_template, size);
-    *(uint64_t*)((uint8_t*)slot + off_site) = (uint64_t)site;
-
     uintptr_t bl_site = slot + off_bl;
     uintptr_t ret_site = slot + off_ret;
-    int64_t bl_delta = (int64_t)(uintptr_t)shdw_svc_trampoline_stub_entry - (int64_t)bl_site;
 
     // The tail branches straight to site+4 with its displacement fixed up per
     // copy. Reaching the continuation through a hardcoded word plus
     // `ldr x16; br x16` also worked, but it left x16 — the syscall-number
     // register the site just loaded, the one register a site always sets —
     // holding an address after the site, where a native svc leaves it alone.
-    int64_t ret_delta = (int64_t)(site + 4) - (int64_t)ret_site;
-
-    if(bl_delta < -0x8000000LL || bl_delta > 0x7FFFFFCLL ||
-       ret_delta < -0x8000000LL || ret_delta > 0x7FFFFFCLL) {
-        atomic_fetch_add_explicit(&shdw_svc_stub_skipped, 1, memory_order_relaxed);
+    if(!shdw_svc_branch_reaches(site, slot) ||
+       !shdw_svc_branch_reaches(bl_site,
+                                (uintptr_t)shdw_svc_trampoline_stub_entry) ||
+       !shdw_svc_branch_reaches(ret_site, site + 4)) {
         return 0;
     }
 
+    int64_t bl_delta = (int64_t)(uintptr_t)shdw_svc_trampoline_stub_entry - (int64_t)bl_site;
+    int64_t ret_delta = (int64_t)(site + 4) - (int64_t)ret_site;
+
+    shdw_svc_stub_used += size;
+    memcpy((void*)slot, shdw_svc_stub_template,
+           (size_t)(shdw_svc_stub_template_end - shdw_svc_stub_template));
+    *(uint64_t*)((uint8_t*)slot + off_site) = (uint64_t)site;
     *(uint32_t*)bl_site = SHDW_SVC_BL | ((uint32_t)(bl_delta >> 2) & 0x3FFFFFFu);
     *(uint32_t*)ret_site = SHDW_SVC_B | ((uint32_t)(ret_delta >> 2) & 0x3FFFFFFu);
     sys_icache_invalidate((void*)slot, size);
@@ -1015,15 +1060,24 @@ static _Atomic BOOL shdw_svc_far_site_seen = NO;
 // destroying x30 — live whenever the enclosing function is a leaf (see the
 // stub block above). Those sites go through a per-site stub instead, also
 // reached with B, so no patched site ever clobbers x30.
+typedef enum {
+    SHDW_SVC_TRY_PATCHED = 0,
+    SHDW_SVC_TRY_ISLAND,
+    SHDW_SVC_TRY_FAILED
+} shdw_svc_try_result_t;
+
 static BOOL shdw_svc_site_needs_stub(uint32_t fallthrough) {
     return fallthrough != SHDW_SVC_RET;
 }
 
-static void shdw_svc_try_patch_site(uintptr_t site, uint32_t insn,
-                                    uint32_t fallthrough) {
+static shdw_svc_try_result_t shdw_svc_try_patch_site(uintptr_t site,
+                                                     uint32_t insn,
+                                                     uint32_t fallthrough) {
     uintptr_t target = 0;
 
-    if(!shdw_svc_is_instruction(insn)) return;
+    if(!shdw_svc_is_instruction(insn)) {
+        return SHDW_SVC_TRY_FAILED;
+    }
 
     target = (uintptr_t)shdw_svc_trampoline_80;
 
@@ -1033,23 +1087,18 @@ static void shdw_svc_try_patch_site(uintptr_t site, uint32_t insn,
         target = shdw_svc_stub_for_site(site);
 
         if(!target) {
-            return;
+            return SHDW_SVC_TRY_ISLAND;
         }
     }
 
-    // A64 B/BL immediates are relative to the branch instruction's address.
-    int64_t delta = (int64_t)target - (int64_t)site;
-
-    if(delta < -0x8000000LL || delta > 0x7FFFFFCLL) {
-        // Logging while every other thread is stopped can deadlock on a
-        // runtime lock held by one of those threads. The caller reports this
-        // once after the stop-the-world window instead.
-        atomic_store_explicit(&shdw_svc_far_site_seen, YES, memory_order_relaxed);
-        return;
+    if(!shdw_svc_branch_reaches(site, target)) {
+        return SHDW_SVC_TRY_ISLAND;
     }
 
+    int64_t delta = (int64_t)target - (int64_t)site;
     *(uint32_t*)site = SHDW_SVC_B | ((uint32_t)(delta >> 2) & 0x3FFFFFFu);
     sys_icache_invalidate((void*)site, 4);
+    return SHDW_SVC_TRY_PATCHED;
 }
 
 // All image callbacks converge here. The recursive lock handles an unusual
@@ -1057,21 +1106,76 @@ static void shdw_svc_try_patch_site(uintptr_t site, uint32_t insn,
 // the outer suspension counts.
 static pthread_mutex_t shdw_svc_patch_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 
-static BOOL shdw_svc_range_has_site(uintptr_t addr, size_t size) {
-    if(size < 4 || addr > UINTPTR_MAX - size) {
+static BOOL shdw_svc_addr_in_data(uintptr_t address,
+                                  const struct data_in_code_entry *entries,
+                                  size_t count, uintptr_t origin) {
+    if(!entries || !count) {
         return NO;
     }
 
-    const uint32_t* words = (const uint32_t*)addr;
-    size_t nwords = size / 4;
+    for(size_t i = 0; i < count; i++) {
+        uint64_t start = (uint64_t)origin + entries[i].offset;
+        uint64_t end = start + entries[i].length;
 
-    for(size_t w = 0; w < nwords; w++) {
-        if(shdw_svc_is_instruction(words[w])) {
+        if(start < origin || end < start) {
+            continue;
+        }
+        if((uint64_t)address >= start && (uint64_t)address < end) {
             return YES;
         }
     }
 
     return NO;
+}
+
+static size_t shdw_svc_range_site_count(uintptr_t addr, size_t size,
+                                        const struct data_in_code_entry *data,
+                                        size_t data_count, uintptr_t data_origin) {
+    if(size < 4 || addr > UINTPTR_MAX - size) {
+        return 0;
+    }
+
+    const uint32_t* words = (const uint32_t*)addr;
+    size_t nwords = size / 4;
+    size_t count = 0;
+
+    for(size_t w = 0; w < nwords; w++) {
+        if(shdw_svc_is_instruction(words[w]) &&
+           !shdw_svc_addr_in_data(addr + w * sizeof(uint32_t), data, data_count,
+                                  data_origin)) {
+            count++;
+        }
+    }
+
+    return count;
+}
+
+static BOOL shdw_svc_section_reaches_static(uintptr_t addr, size_t size) {
+    if(size < 4 || addr > UINTPTR_MAX - size) {
+        return NO;
+    }
+
+    uintptr_t first = addr;
+    uintptr_t last = addr + size - 4;
+    const uintptr_t targets[] = {
+        (uintptr_t)shdw_svc_stub_arena,
+        (uintptr_t)shdw_svc_stub_arena + SHDW_SVC_STUB_ARENA_BYTES - 4,
+        (uintptr_t)shdw_svc_trampoline_80,
+    };
+
+    for(size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        if(!shdw_svc_branch_reaches(first, targets[i]) ||
+           !shdw_svc_branch_reaches(last, targets[i])) {
+            return NO;
+        }
+    }
+
+    return YES;
+}
+
+static size_t shdw_svc_static_stub_stride(void) {
+    size_t bytes = (size_t)(shdw_svc_stub_template_end - shdw_svc_stub_template);
+    return (bytes + 7U) & ~(size_t)7U;
 }
 
 static void shdw_svc_dispose_thread_list(thread_act_array_t threads,
@@ -1160,17 +1264,47 @@ static void shdw_svc_resume_others(thread_act_array_t threads,
 // Patch one instruction section. VM protections operate on the enclosing
 // pages, but only instructions within the section are examined or rewritten.
 static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
+                                  const struct data_in_code_entry *data,
+                                  size_t data_count, uintptr_t data_origin,
                                   const char* where) {
-    if(!shdw_svc_range_has_site(addr, scan_size)) {
+    size_t site_count = shdw_svc_range_site_count(addr, scan_size, data,
+                                                   data_count, data_origin);
+
+    if(!site_count) {
         return;
     }
 
     pthread_mutex_lock(&shdw_svc_patch_lock);
 
     // Another scanner may have patched the site while this caller waited.
-    if(!shdw_svc_range_has_site(addr, scan_size)) {
+    site_count = shdw_svc_range_site_count(addr, scan_size, data,
+                                           data_count, data_origin);
+
+    if(!site_count) {
         pthread_mutex_unlock(&shdw_svc_patch_lock);
         return;
+    }
+
+    shdw_svc_jit_island_t *island = NULL;
+    size_t stride = shdw_svc_static_stub_stride();
+    size_t available = (shdw_svc_stub_used <= SHDW_SVC_STUB_ARENA_BYTES)
+        ? (SHDW_SVC_STUB_ARENA_BYTES - shdw_svc_stub_used) / stride : 0;
+    BOOL needs_island = !shdw_svc_section_reaches_static(addr, scan_size) ||
+                        site_count > available;
+
+    // ponytail: one dedicated island per section covers about 400 far sites;
+    // add a shared/multi-island allocator only if a real image exceeds that.
+    if(needs_island && addr <= UINTPTR_MAX - scan_size) {
+        island = shdw_svc_island_prepare_near(addr, addr + scan_size);
+
+        if(island && island->map_jit) {
+            shdw_svc_resolve_jit_write_protect();
+
+            if(!shdw_svc_jit_write_protect) {
+                shdw_svc_island_discard(island);
+                island = NULL;
+            }
+        }
     }
 
     thread_act_array_t threads = NULL;
@@ -1178,6 +1312,9 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
     mach_port_t current = MACH_PORT_NULL;
 
     if(!shdw_svc_suspend_others(&threads, &thread_count, &current)) {
+        if(island) {
+            shdw_svc_island_discard(island);
+        }
         pthread_mutex_unlock(&shdw_svc_patch_lock);
         return;
     }
@@ -1201,6 +1338,9 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
     const vm_prot_t rx = VM_PROT_READ | VM_PROT_EXECUTE;
     if(current_kr != KERN_SUCCESS || current_region > addr ||
        (current_info.protection & rx) != rx) {
+        if(island) {
+            shdw_svc_island_discard(island);
+        }
         shdw_svc_resume_others(threads, thread_count, current);
         shdw_svc_dispose_thread_list(threads, thread_count, current);
         pthread_mutex_unlock(&shdw_svc_patch_lock);
@@ -1223,51 +1363,122 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
 
     BOOL restore_failed = NO;
     BOOL arena_open = NO;
+    BOOL write_protect_toggled = NO;
+    uint32_t island_patched = 0;
+    uint32_t local_skips = 0;
+    uint32_t island_stubs = 0;
 
     if(protected_for_write) {
         uint32_t* words = (uint32_t*)addr;
         size_t nwords = scan_size / 4;
+
+        if(island && island->map_jit) {
+            shdw_svc_jit_write_protect(0);
+            write_protect_toggled = YES;
+        }
 
         // Stubs are written while every other thread is stopped, and the pool
         // goes back to RX before they resume: a thread already executing a
         // stub can never see its page turn writable.
         arena_open = shdw_svc_stub_arena_open();
 
-        for(size_t w = 0; arena_open && w < nwords; w++) {
+        for(size_t w = 0; w < nwords; w++) {
             uint32_t insn = words[w];
 
-            if(shdw_svc_is_instruction(insn)) {
-                // Never redirect a constant-x16 ptrace site. The svc helper
-                // can only allow a ptrace call or synthesize an errno — it
-                // cannot neutralize PT_DENY_ATTACH the way the syscall(2)
-                // dispatch does — and redirecting an early anti-debug
-                // initializer's deny_attach through the trampoline hangs
-                // process init (measured iPhone7/iOS 15.8.3: init stalls
-                // with the main binary's deny_attach site redirected,
-                // completes with it left alone). Leaving the site also
-                // matches every prior build's behavior (the helper never
-                // policed PTRACE). Register-x16 sites always patch: their
-                // number is unknowable statically and the kevent probe path
-                // is one of them.
-                if(shdw_svc_site_const_sysno(words, nwords, w) == SYS_ptrace) {
-                    continue;
-                }
-
-                // The instruction after the site decides the route: a
-                // following `ret` returns through the x30 the site saw, so the
-                // shared trampoline can be entered with B. Anything else has to
-                // resume at site+4 and goes through a per-site stub, because BL
-                // would destroy an x30 that a leaf enclosing function still
-                // needs (svc_patch_try_patch_site documents the spin that
-                // caused on device).
-                uint32_t fallthrough = (w + 1 < nwords) ? words[w + 1] : 0;
-
-                shdw_svc_try_patch_site(addr + w * 4, insn, fallthrough);
+            if(!shdw_svc_is_instruction(insn)) {
+                continue;
             }
+
+            uintptr_t site = addr + w * sizeof(uint32_t);
+
+            if(shdw_svc_addr_in_data(site, data, data_count, data_origin)) {
+                continue;
+            }
+
+            // Never redirect a constant-x16 ptrace site. The svc helper
+            // can only allow a ptrace call or synthesize an errno — it
+            // cannot neutralize PT_DENY_ATTACH the way the syscall(2)
+            // dispatch does — and redirecting an early anti-debug
+            // initializer's deny_attach through the trampoline hangs
+            // process init (measured iPhone7/iOS 15.8.3: init stalls
+            // with the main binary's deny_attach site redirected,
+            // completes with it left alone). Leaving the site also
+            // matches every prior build's behavior (the helper never
+            // policed PTRACE). Register-x16 sites always patch: their
+            // number is unknowable statically and the kevent probe path
+            // is one of them.
+            if(shdw_svc_site_const_sysno(words, nwords, w) == SYS_ptrace) {
+                continue;
+            }
+
+            // The instruction after the site decides the route: a
+            // following `ret` returns through the x30 the site saw, so the
+            // shared trampoline can be entered with B. Anything else has to
+            // resume at site+4 and goes through a per-site stub, because BL
+            // would destroy an x30 that a leaf enclosing function still
+            // needs (svc_patch_try_patch_site documents the spin that
+            // caused on device).
+            uint32_t fallthrough = (w + 1 < nwords) ? words[w + 1] : 0;
+            shdw_svc_try_result_t result = SHDW_SVC_TRY_ISLAND;
+
+            if(arena_open) {
+                result = shdw_svc_try_patch_site(site, insn, fallthrough);
+            }
+
+            if(result == SHDW_SVC_TRY_PATCHED) {
+                continue;
+            }
+            if(result == SHDW_SVC_TRY_FAILED) {
+                local_skips++;
+                continue;
+            }
+            if(island && shdw_svc_island_add_stub(island, site, insn)) {
+                island_stubs++;
+                continue;
+            }
+
+            local_skips++;
+            atomic_store_explicit(&shdw_svc_far_site_seen, YES,
+                                  memory_order_relaxed);
         }
 
         if(arena_open) {
             shdw_svc_stub_arena_close();
+        }
+
+        if(write_protect_toggled) {
+            shdw_svc_jit_write_protect(1);
+            write_protect_toggled = NO;
+        }
+
+        if(island && island_stubs) {
+            if(shdw_svc_island_publish(island)) {
+                size_t stub_size = (size_t)(shdw_svc_far_stub_template_end -
+                                            shdw_svc_far_stub_template);
+                size_t island_stride = (stub_size + 7U) & ~(size_t)7U;
+                size_t site_offset = (size_t)(shdw_svc_far_stub_template_site -
+                                              shdw_svc_far_stub_template);
+                size_t insn_offset = (size_t)(shdw_svc_far_stub_template_insn -
+                                              shdw_svc_far_stub_template);
+
+                for(size_t offset = 0;
+                    offset + stub_size <= island->used; offset += island_stride) {
+                    uintptr_t slot = (uintptr_t)island->base + offset;
+                    uintptr_t site = (uintptr_t)*(uint64_t *)(slot + site_offset);
+                    uint32_t original_insn =
+                        (uint32_t)*(uint64_t *)(slot + insn_offset);
+
+                    if(shdw_svc_patch_site_to_island(site, slot, original_insn)) {
+                        island_patched++;
+                    } else {
+                        local_skips++;
+                    }
+                }
+            } else {
+                local_skips += island_stubs;
+                atomic_store_explicit(&shdw_svc_far_site_seen, YES,
+                                      memory_order_relaxed);
+            }
         }
 
         // Restore execute permission before any other thread can run again.
@@ -1282,12 +1493,26 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
         }
     }
 
+    if(write_protect_toggled) {
+        shdw_svc_jit_write_protect(1);
+    }
+    if(island && island_patched) {
+        atomic_fetch_add_explicit(&shdw_svc_stub_placed, island_patched,
+                                  memory_order_relaxed);
+    } else if(island) {
+        shdw_svc_island_discard(island);
+    }
+    if(local_skips) {
+        atomic_fetch_add_explicit(&shdw_svc_stub_skipped, local_skips,
+                                  memory_order_relaxed);
+    }
+
     shdw_svc_resume_others(threads, thread_count, current);
     shdw_svc_dispose_thread_list(threads, thread_count, current);
     pthread_mutex_unlock(&shdw_svc_patch_lock);
 
     if(protected_for_write && !arena_open) {
-        NSLog(@"[Shadow][svc] stub arena unavailable in %s; left sites unchanged", where);
+        NSLog(@"[Shadow][svc] stub arena unavailable in %s; using nearby islands", where);
     }
     if(restore_failed) {
         NSLog(@"[Shadow][svc] protection restore failed in %s (fallback RX)", where);
@@ -1316,25 +1541,8 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
 // dual-mapped JIT page) and uses the same write-protect toggle as MAP_JIT
 // when one is present. Sites outside the static pool's reach get a per-range
 // stub island mapped within the B displacement window.
-typedef struct {
-    uint8_t *base;
-    size_t size;
-    size_t used;
-    _Atomic BOOL active;
-    BOOL map_jit;
-    BOOL mach_allocated;
-} shdw_svc_jit_island_t;
-
-#define SHDW_SVC_JIT_ISLAND_MAX 16U
 #define SHDW_SVC_JIT_CHUNK_BYTES (32UL * 1024UL * 1024UL)
 #define SHDW_SVC_PREFLIGHT_CHUNK (16UL * 1024UL)
-#define SHDW_SVC_BRANCH_BACK 0x8000000ULL
-#define SHDW_SVC_BRANCH_FWD 0x7FFFFFCULL
-
-static shdw_svc_jit_island_t shdw_svc_jit_islands[SHDW_SVC_JIT_ISLAND_MAX];
-
-typedef void (*shdw_svc_jit_write_protect_fn)(int);
-static shdw_svc_jit_write_protect_fn shdw_svc_jit_write_protect;
 
 static size_t shdw_svc_page_size(void) {
     size_t page = (size_t)vm_page_size;
@@ -1908,25 +2116,6 @@ static uintptr_t shdw_svc_island_add_stub(shdw_svc_jit_island_t *island,
     island->used = offset + stride;
     sys_icache_invalidate((void *)slot, size);
     return slot;
-}
-
-static BOOL shdw_svc_island_publish(shdw_svc_jit_island_t *island) {
-    if(!island ||
-       !atomic_load_explicit(&island->active, memory_order_acquire) ||
-       !island->base) {
-        return NO;
-    }
-
-    if(island->map_jit) {
-        return shdw_svc_region_executable((uintptr_t)island->base, island->size);
-    }
-
-    if(vm_protect(mach_task_self(), (vm_address_t)island->base, island->size,
-                  FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
-        return NO;
-    }
-
-    return shdw_svc_region_executable((uintptr_t)island->base, island->size);
 }
 
 static BOOL shdw_svc_patch_site_to_island(uintptr_t site, uintptr_t stub,
@@ -2700,11 +2889,103 @@ void shdw_svc_scan_map_jit_pages(void) {
     }
 }
 
+static BOOL shdw_svc_image_data_in_code(const struct mach_header* mh, intptr_t slide,
+                                        const struct data_in_code_entry **entries,
+                                        size_t *count) {
+    if(entries) {
+        *entries = NULL;
+    }
+    if(count) {
+        *count = 0;
+    }
+
+    uint32_t dataoff = 0;
+    uint32_t datasize = 0;
+    BOOL found = NO;
+    const uint8_t *command = (const uint8_t*)mh + sizeof(struct mach_header_64);
+    size_t remaining = mh->sizeofcmds;
+
+    for(uint32_t i = 0; i < mh->ncmds && remaining >= sizeof(struct load_command); i++) {
+        const struct load_command *lc = (const struct load_command*)command;
+        size_t size = lc->cmdsize;
+
+        if(size < sizeof(*lc) || size > remaining || size % 8) {
+            return NO;
+        }
+        if(lc->cmd == LC_DATA_IN_CODE &&
+           size >= sizeof(struct linkedit_data_command) && !found) {
+            const struct linkedit_data_command *linkedit =
+                (const struct linkedit_data_command*)lc;
+            dataoff = linkedit->dataoff;
+            datasize = linkedit->datasize;
+            found = YES;
+        }
+        command += size;
+        remaining -= size;
+    }
+
+    if(!found || !datasize) {
+        return NO;
+    }
+    if(datasize % sizeof(struct data_in_code_entry) != 0) {
+        return NO;
+    }
+
+    command = (const uint8_t*)mh + sizeof(struct mach_header_64);
+    remaining = mh->sizeofcmds;
+
+    for(uint32_t i = 0; i < mh->ncmds && remaining >= sizeof(struct load_command); i++) {
+        const struct load_command *lc = (const struct load_command*)command;
+        size_t size = lc->cmdsize;
+
+        if(size < sizeof(*lc) || size > remaining || size % 8) {
+            return NO;
+        }
+        if(lc->cmd == LC_SEGMENT_64 && size >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg =
+                (const struct segment_command_64*)lc;
+
+            if(seg->fileoff <= dataoff &&
+               (uint64_t)dataoff - seg->fileoff <= seg->filesize &&
+               (uint64_t)datasize <= seg->filesize -
+                                     ((uint64_t)dataoff - seg->fileoff) &&
+               (uint64_t)dataoff - seg->fileoff <= seg->vmsize &&
+               (uint64_t)datasize <= seg->vmsize -
+                                     ((uint64_t)dataoff - seg->fileoff)) {
+                uint64_t offset = (uint64_t)dataoff - seg->fileoff;
+                uintptr_t base = (uintptr_t)seg->vmaddr + (uintptr_t)slide;
+
+                if(base <= UINTPTR_MAX - (uintptr_t)offset) {
+                    uintptr_t address = base + (uintptr_t)offset;
+
+                    if(address && address % sizeof(uint32_t) == 0) {
+                        if(entries) {
+                            *entries = (const struct data_in_code_entry*)address;
+                        }
+                        if(count) {
+                            *count = datasize / sizeof(struct data_in_code_entry);
+                        }
+                        return YES;
+                    }
+                }
+            }
+        }
+        command += size;
+        remaining -= size;
+    }
+
+    return NO;
+}
+
 static void shdw_svc_patch_image(const struct mach_header* mh, intptr_t slide, const char* path) {
     if(mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_ARM64) {
         return;
     }
 
+    const struct data_in_code_entry *data_entries = NULL;
+    size_t data_count = 0;
+    BOOL has_data_metadata = shdw_svc_image_data_in_code(mh, slide, &data_entries,
+                                                         &data_count);
     const uint8_t *command = (const uint8_t*)mh + sizeof(struct mach_header_64);
     size_t remaining = mh->sizeofcmds;
 
@@ -2725,8 +3006,12 @@ static void shdw_svc_patch_image(const struct mach_header* mh, intptr_t slide, c
                 uint64_t span = seg->filesize < seg->vmsize ? seg->filesize : seg->vmsize;
                 for(uint32_t j = 0; j < seg->nsects; j++) {
                     const struct section_64 *sec = &sections[j];
-                    // SOME_INSTRUCTIONS alone does not exclude data words.
-                    if(!(sec->flags & S_ATTR_PURE_INSTRUCTIONS) ||
+                    BOOL pure = (sec->flags & S_ATTR_PURE_INSTRUCTIONS) != 0;
+                    BOOL mixed = (sec->flags & S_ATTR_SOME_INSTRUCTIONS) != 0;
+
+                    // Mixed sections are only safe with linker data-in-code
+                    // ranges; without metadata leave them untouched.
+                    if((!pure && !(mixed && has_data_metadata)) ||
                        sec->addr < seg->vmaddr || sec->size < sizeof(uint32_t)) {
                         continue;
                     }
@@ -2735,7 +3020,9 @@ static void shdw_svc_patch_image(const struct mach_header* mh, intptr_t slide, c
                     uintptr_t addr = (uintptr_t)sec->addr + (uintptr_t)slide;
                     if(offset < span && sec->size <= span - offset &&
                        addr && addr % sizeof(uint32_t) == 0) {
-                        shdw_svc_patch_memory(addr, (size_t)sec->size, path);
+                        shdw_svc_patch_memory(addr, (size_t)sec->size,
+                                              data_entries, data_count,
+                                              (uintptr_t)mh, path);
                     }
                 }
             }
