@@ -34,6 +34,8 @@ void shdw_universal_import_slot_protection(SHDWHookSession *hooks);
 void shdw_universal_vm_protect_transition_install(SHDWHookSession *hooks);
 void shdw_universal_filesystem_objc(SHDWHookSession *hooks);
 void shdw_universal_hide_apps(SHDWHookSession *hooks);
+void shdw_universal_uttype_declared(SHDWHookSession *hooks);
+void *shdw_sym_policy_lookup_appenv(const char *name);
 void shdw_universal_url_scheme(SHDWHookSession *hooks);
 void shdw_universal_foundation_uikit(SHDWHookSession *hooks);
 void shdw_universal_nsarray(SHDWHookSession *hooks);
@@ -63,7 +65,6 @@ void shdw_universal_objc_rebind_image(SHDWHookSession *hooks,
                                       const void *imageHeader);
 void shdw_universal_objc_methodimpl_rebind_image(SHDWHookSession *hooks,
                                                  const void *imageHeader);
-void shdw_universal_feature_filesystem_metadata(SHDWHookSession *hooks);
 void shdw_universal_feature_symbolic_links(SHDWHookSession *hooks);
 void shdw_universal_feature_launchservices_url_filtering(
     SHDWHookSession *hooks);

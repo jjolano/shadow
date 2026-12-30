@@ -1747,7 +1747,10 @@ static void* replaced_dlsym(void* handle, const char* symbol) {
         // tables (replacements stay static to their files). Consult them so
         // every fishhook-rebound export resolves to its replacement — the
         // GOT-vs-dlsym comparison then agrees for those symbols too.
-        void* extra = shdw_sym_policy_lookup_cfbookmark(symbol);
+        void* extra = shdw_sym_policy_lookup_appenv(symbol);
+        if(!extra) {
+            extra = shdw_sym_policy_lookup_cfbookmark(symbol);
+        }
         if(!extra) {
             extra = shdw_sym_policy_lookup_cfreachable(symbol);
         }
@@ -1986,7 +1989,10 @@ static void* shdw_cfbundle_attributed(void* addr, CFStringRef symbolName) {
 
             // Same per-file fallback as replaced_dlsym: fishhook-rebound
             // libc/mach/sandbox/mem exports resolve to their replacements.
-            void* extra = shdw_sym_policy_lookup_cfbookmark(name);
+            void* extra = shdw_sym_policy_lookup_appenv(name);
+            if(!extra) {
+                extra = shdw_sym_policy_lookup_cfbookmark(name);
+            }
             if(!extra) {
                 extra = shdw_sym_policy_lookup_cfreachable(name);
             }
@@ -2963,6 +2969,19 @@ void shdw_universal_dyld(SHDWHookSession* hooks) {
     [hooks hookRebindSymbol:@"_dyld_image_count" withReplacement:replaced_dyld_image_count outOldPtr:(void **) &original_dyld_image_count];
     [hooks hookRebindSymbol:@"_dyld_get_image_header" withReplacement:replaced_dyld_get_image_header outOldPtr:(void **) &original_dyld_get_image_header];
     [hooks hookRebindSymbol:@"_dyld_get_image_vmaddr_slide" withReplacement:replaced_dyld_get_image_vmaddr_slide outOldPtr:(void **) &original_dyld_get_image_vmaddr_slide];
+    shdw_universal_uttype_declared(hooks);
+    // HookKit's import-slot walk covers __got/__la_symbol_ptr sections, but a
+    // classic bind can also land in a plain __DATA section (TalsecRuntime's
+    // indirect function table imports __dyld_get_image_name this way). Replay
+    // the classic bind stream so those slots reach the filtered APIs too.
+    if(original_dyld_get_image_name)
+        SHDWRebindClassicBindSlots("_dyld_get_image_name", (void *)replaced_dyld_get_image_name, (void *)original_dyld_get_image_name);
+    if(original_dyld_image_count)
+        SHDWRebindClassicBindSlots("_dyld_image_count", (void *)replaced_dyld_image_count, (void *)original_dyld_image_count);
+    if(original_dyld_get_image_header)
+        SHDWRebindClassicBindSlots("_dyld_get_image_header", (void *)replaced_dyld_get_image_header, (void *)original_dyld_get_image_header);
+    if(original_dyld_get_image_vmaddr_slide)
+        SHDWRebindClassicBindSlots("_dyld_get_image_vmaddr_slide", (void *)replaced_dyld_get_image_vmaddr_slide, (void *)original_dyld_get_image_vmaddr_slide);
     [hooks hookRebindSymbol:@"_dyld_register_func_for_add_image" withReplacement:replaced_dyld_register_func_for_add_image outOldPtr:(void **) &original_dyld_register_func_for_add_image];
     [hooks hookRebindSymbol:@"_dyld_register_func_for_remove_image" withReplacement:replaced_dyld_register_func_for_remove_image outOldPtr:(void **) &original_dyld_register_func_for_remove_image];
     [hooks hookRebindSymbol:@"task_info" withReplacement:replaced_task_info outOldPtr:(void **)&original_task_info];

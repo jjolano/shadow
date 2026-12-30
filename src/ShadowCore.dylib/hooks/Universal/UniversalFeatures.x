@@ -10,9 +10,6 @@ void SHDWRequestUniversalFeatures(SHDWUniversalFeatures features,
         shdw_universal_objc_rebind_image(hooks, imageHeader);
         shdw_universal_objc_methodimpl_rebind_image(hooks, imageHeader);
     }
-    if(features & SHDWUniversalFeatureFilesystemMetadata) {
-        shdw_universal_feature_filesystem_metadata(hooks);
-    }
     if(features & SHDWUniversalFeatureSymbolicLinks) {
         shdw_universal_feature_symbolic_links(hooks);
     }

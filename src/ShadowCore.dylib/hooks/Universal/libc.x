@@ -3603,9 +3603,8 @@ typedef struct {
 #define METADATA SHADW_HOOK_GROUP_FEATURE_METADATA
 
 static const shdw_hook_desc_t shdw_libc_hooks[] = {
-    // The narrow metadata feature owns these overlap symbols through the rebind lane.
-    // Installing them again through libc would replace their predecessor with
-    // an already-live entry hook and recurse.
+    // The metadata group owns these symbols; the main libc group must not
+    // install them a second time.
     { "access",                 (void*)&replaced_access,                   (void**)&original_access,                   METADATA, METADATA },
     // Extended-access family: accessx_np and the exported __access_extended
     // syscall stub (dlsym-resolvable). The iOS-15 shared-cache inline patch
@@ -4055,7 +4054,7 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
             }
             [hooks hookRebindSymbol:@"fopen$DARWIN_EXTSN" withReplacement:d->replacement outOldPtr:NULL];
             shdw_libc_rebind_classic_slots(d);
-        // The narrow metadata feature (the adapter's path-query subset):
+        // The metadata subset:
         // try the entrypoint hook first so a saved pointer to the exported
         // function also routes through the replacement; when iOS 15 refuses
         // the shared-cache prologue, fall back to import rebinding and the
@@ -4170,9 +4169,6 @@ void shdw_libc_install_group(SHDWHookSession* hooks, uint32_t group) {
 
 void shdw_universal_filesystem_c(SHDWHookSession* hooks) {
     shdw_libc_install_group(hooks, SHADW_HOOK_GROUP_LIBC);
-}
-
-void shdw_universal_feature_filesystem_metadata(SHDWHookSession* hooks) {
     shdw_libc_install_group(hooks, SHADW_HOOK_GROUP_FEATURE_METADATA);
 }
 

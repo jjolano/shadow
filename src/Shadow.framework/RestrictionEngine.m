@@ -73,7 +73,9 @@ static BOOL shdwIsSandboxExempt(ShadowRestrictionContext context,
 // (a rootful/unsandboxed process legitimately reaches them).
 static BOOL shdwIsSandboxHiddenExactPath(NSString *path) {
   return [path isEqualToString:@"/private/preboot"] ||
-         [path isEqualToString:@"/Library/LaunchDaemons"];
+         [path isEqualToString:@"/Library/LaunchDaemons"] ||
+         [path isEqualToString:@"/.file"] ||
+         [path isEqualToString:@"/usr/sbin/cfprefsd"];
 }
 
 // An App Store binary is signed by Apple and ships no provisioning profile;

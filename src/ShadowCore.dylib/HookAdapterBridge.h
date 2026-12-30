@@ -10,7 +10,6 @@
 
 typedef NS_OPTIONS(NSUInteger, SHDWUniversalFeatures) {
   SHDWUniversalFeatureImageRebinding = 1 << 0,
-  SHDWUniversalFeatureFilesystemMetadata = 1 << 1,
   SHDWUniversalFeatureSymbolicLinks = 1 << 2,
   SHDWUniversalFeatureLaunchServicesURLFiltering = 1 << 3,
 };

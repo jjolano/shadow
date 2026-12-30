@@ -412,8 +412,10 @@ if ! has_tokens "$session_apply" 'spec, oldPtr, backendOverride,' 'spec, oldPtr,
  exit 1
 fi
 
-if ! grep -q 'SHADW_HOOK_GROUP_FEATURE_METADATA' src/ShadowCore.dylib/hooks/Universal/libc.x ||
+filesystem_c=$(sed -n '/^void shdw_universal_filesystem_c(/,/^}/p' src/ShadowCore.dylib/hooks/Universal/libc.x)
+if ! has_tokens "$filesystem_c" 'SHADW_HOOK_GROUP_FEATURE_METADATA' ||
  ! grep -q 'SHDWRequestUniversalFeatures' src/ShadowCore.dylib/hooks/Adapters/IOSSecuritySuite.x ||
+ grep -q 'SHDWUniversalFeatureFilesystemMetadata' src/ShadowCore.dylib/hooks/Adapters/IOSSecuritySuite.x ||
  grep -q 'shdw_universal_' src/ShadowCore.dylib/hooks/Adapters/IOSSecuritySuite.x ||
  ! grep -q 'shdw_universal_import_slot_protection' src/ShadowCore.dylib/shadowcore.x ||
  ! grep -q 'shdw_universal_objc_methodimpl_detector' src/ShadowCore.dylib/shadowcore.x ||
@@ -424,7 +426,7 @@ if ! grep -q 'SHADW_HOOK_GROUP_FEATURE_METADATA' src/ShadowCore.dylib/hooks/Univ
  grep -q 'effectivePrefs\[SHDWUniversalURLSchemeID\] = @NO' src/ShadowCore.dylib/shadowcore.x ||
  ! grep -q 'isApplicationAvailableToOpenURL:(NSURL \*)url error:' src/ShadowCore.dylib/hooks/Universal/AppEnvironment.x ||
  ! grep -q 'VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY' src/ShadowCore.dylib/hooks/Universal/ImportSlotProtection.x; then
- echo 'LIBC DRIFT: IOSSecuritySuite lost its targeted safe filesystem subset'
+ echo 'LIBC DRIFT: shared filesystem or adapter rebind contract changed'
  exit 1
 fi
 if ! grep -q 'strcmp(name, "fork") != 0 || !resolved_fork' src/ShadowCore.dylib/hooks/Universal/sandbox.x; then

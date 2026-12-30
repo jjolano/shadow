@@ -10,7 +10,6 @@ void shdw_adapter_iossecuritysuite(SHDWHookSession* hooks) {
     // overlaps ctor-owned slots and HookKit correctly refuses the whole plan.
     const void* imageHeader = shdw_iossecuritysuite_image_header();
     SHDWRequestUniversalFeatures(SHDWUniversalFeatureImageRebinding |
-                                 SHDWUniversalFeatureFilesystemMetadata |
                                  SHDWUniversalFeatureSymbolicLinks |
                                  SHDWUniversalFeatureLaunchServicesURLFiltering,
                                  hooks, imageHeader);

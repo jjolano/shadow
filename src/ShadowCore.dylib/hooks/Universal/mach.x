@@ -352,15 +352,21 @@ static mach_msg_return_t replaced_mach_msg(mach_msg_header_t* msg, mach_msg_opti
         // "present but not a jailbreak" and log nothing.
         if((option & MACH_RCV_MSG) && shdw_jbserver_send_pending) {
             shdw_jbserver_send_pending = NO;
-            if(receiveLimit >= sizeof(shdw_jbserver_msg_t) + sizeof(uint64_t)) {
+            if(receiveLimit >= sizeof(shdw_jbserver_msg_t)) {
+                // Present a well-formed reply whose status word is non-zero:
+                // the probe checks the word after magic/action for zero and
+                // treats a matching-magic zero-status reply as a live
+                // Dopamine launchd server.
+                memset(msg, 0, receiveLimit);
                 shdw_jbserver_msg_t* base = (shdw_jbserver_msg_t*) msg;
                 base->hdr.msgh_bits = 0;
-                base->hdr.msgh_size = sizeof(shdw_jbserver_msg_t) + sizeof(uint64_t);
+                base->hdr.msgh_size = sizeof(shdw_jbserver_msg_t);
                 base->hdr.msgh_remote_port = MACH_PORT_NULL;
                 base->hdr.msgh_local_port = MACH_PORT_NULL;
+                base->hdr.msgh_voucher_port = MACH_PORT_NULL;
+                base->hdr.msgh_id = 0x400000ce;
                 base->magic = SHDW_JBSERVER_MACH_MAGIC;
-                base->action = 0;
-                *(uint64_t*)((uint8_t*)msg + sizeof(shdw_jbserver_msg_t)) = (uint64_t)-1; // status != 0
+                base->action = (uint64_t)-1;
                 return MACH_MSG_SUCCESS;
             }
             return MACH_RCV_TOO_LARGE;
@@ -428,7 +434,15 @@ void shdw_universal_mach_bootstrap(SHDWHookSession* hooks) {
     // exchange (see replaced_mach_msg). Rebind the import slot so the probe's
     // own mach_msg call routes through us; mach_msg is a shared-cache re-export
     // an entry patch can miss.
-    [hooks hookRebindSymbol:@"mach_msg" withReplacement:(void*)replaced_mach_msg outOldPtr:(void **) &original_mach_msg];
+    void* sym_mach_msg = shdw_resolve_libsystem("_mach_msg");
+    if(sym_mach_msg) {
+        [hooks hookRebindSymbol:@"mach_msg" withReplacement:(void*)replaced_mach_msg outOldPtr:(void **) &original_mach_msg];
+        if(!original_mach_msg) {
+            original_mach_msg = (mach_msg_return_t (*)(mach_msg_header_t*, mach_msg_option_t,
+                mach_msg_size_t, mach_msg_size_t, mach_port_name_t, mach_msg_timeout_t, mach_port_name_t))sym_mach_msg;
+        }
+        SHDWRebindClassicBindSlots("mach_msg", (void*)replaced_mach_msg, sym_mach_msg);
+    }
 }
 
 // Symbol policy for the mach C-function group (see dyld.x's

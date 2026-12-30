@@ -267,6 +267,8 @@ typedef struct {
 } shdw_hidden_artifact_t;
 
 static const shdw_hidden_artifact_t kHiddenSystemArtifacts[] = {
+    {"/.file", "/", ".file"},
+    {"/usr/sbin/cfprefsd", "/usr/sbin", "cfprefsd"},
     {"/usr/lib/systemhook.dylib", "/usr/lib", "systemhook.dylib"},
     {"/usr/lib/sandbox.plist", "/usr/lib", "sandbox.plist"},
     {"/var/log/launchdhook.log", "/var/log", "launchdhook.log"},

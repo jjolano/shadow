@@ -652,7 +652,52 @@ static void shdw_mi_hook_enumeration(SHDWHookSession* hooks, const char* symbol,
                  withReplacement:replacement outOldPtr:original];
 }
 
+static CFURLRef (*shdw_uttype_copy_declaring_bundle_url)(CFStringRef);
+static Boolean (*shdw_original_UTTypeIsDeclared)(CFStringRef);
+static Boolean shdw_replaced_UTTypeIsDeclared(CFStringRef inUTI) {
+    if(isCallerExternal() && inUTI && shdw_uttype_copy_declaring_bundle_url) {
+        CFURLRef bundleURL = shdw_uttype_copy_declaring_bundle_url(inUTI);
+        if(bundleURL) {
+            BOOL restricted = [_shadow isURLRestricted:(__bridge NSURL*)bundleURL];
+            CFRelease(bundleURL);
+            if(restricted) return false;
+        }
+    }
+    return shdw_original_UTTypeIsDeclared ? shdw_original_UTTypeIsDeclared(inUTI) : false;
+}
+
+void* shdw_sym_policy_lookup_appenv(const char* name) {
+    return shdw_original_UTTypeIsDeclared && name &&
+                   strcmp(name, "UTTypeIsDeclared") == 0
+               ? (void*)shdw_replaced_UTTypeIsDeclared
+               : NULL;
+}
+
+void shdw_universal_uttype_declared(SHDWHookSession* hooks) {
+    static BOOL installed = NO;
+    if(installed) return;
+    void* sym = shdw_resolve_libsystem("UTTypeIsDeclared");
+    if(!sym) return;
+    if(!shdw_uttype_copy_declaring_bundle_url) {
+        shdw_uttype_copy_declaring_bundle_url =
+            (CFURLRef (*)(CFStringRef))shdw_resolve_libsystem("UTTypeCopyDeclaringBundleURL");
+    }
+    BOOL entryInstalled =
+        [hooks hookFunction:sym
+            withReplacement:(void*)shdw_replaced_UTTypeIsDeclared
+                  outOldPtr:(void**)&shdw_original_UTTypeIsDeclared];
+    [hooks hookRebindSymbol:@"UTTypeIsDeclared"
+            withReplacement:(void*)shdw_replaced_UTTypeIsDeclared
+                  outOldPtr:entryInstalled ? NULL
+                                           : (void**)&shdw_original_UTTypeIsDeclared];
+    if(!shdw_original_UTTypeIsDeclared) {
+        shdw_original_UTTypeIsDeclared = (Boolean (*)(CFStringRef))sym;
+    }
+    installed = YES;
+}
+
 void shdw_universal_hide_apps(SHDWHookSession* hooks) {
+    shdw_universal_uttype_declared(hooks);
     %init(shadowhook_LSApplicationWorkspace);
     shdw_universal_feature_launchservices_url_filtering(hooks);
 

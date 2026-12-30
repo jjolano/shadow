@@ -931,9 +931,13 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
     if(![hooks hookFunction:posix_spawnp withReplacement:replaced_posix_spawnp outOldPtr:(void **) &original_posix_spawnp]) {
         [hooks hookRebindSymbol:@"posix_spawnp" withReplacement:replaced_posix_spawnp outOldPtr:(void **) &original_posix_spawnp];
     }
-    resolved_fork = fork;
-    if(![hooks hookFunction:fork withReplacement:replaced_fork outOldPtr:(void **) &original_fork]) {
-        [hooks hookRebindSymbol:@"fork" withReplacement:replaced_fork outOldPtr:(void **) &original_fork];
+    void* sym_fork = shdw_resolve_libsystem("_fork");
+    if(sym_fork) {
+        resolved_fork = (pid_t (*)(void))sym_fork;
+        if(![hooks hookFunction:sym_fork withReplacement:replaced_fork outOldPtr:(void **) &original_fork]) {
+            [hooks hookRebindSymbol:@"fork" withReplacement:replaced_fork outOldPtr:(void **) &original_fork];
+        }
+        SHDWRebindClassicBindSlots("fork", (void *)replaced_fork, sym_fork);
     }
     [hooks hookFunction:vfork withReplacement:replaced_vfork outOldPtr:(void **) &original_vfork];
 
@@ -1008,6 +1012,7 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
         if(![hooks hookFunction:sym_connect withReplacement:replaced_connect outOldPtr:(void **) &original_connect]) {
             [hooks hookRebindSymbol:@"connect" withReplacement:replaced_connect outOldPtr:(void **) &original_connect];
         }
+        SHDWRebindClassicBindSlots("connect", (void *)replaced_connect, sym_connect);
     }
 }
 

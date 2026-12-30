@@ -4,6 +4,7 @@
 
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <string.h>
 #include <stdlib.h>
@@ -156,6 +157,25 @@ static void shdw_rebind_write_pointer_slot(uintptr_t address,
     }
 }
 
+static void shdw_rebind_force_pointer_slot(uintptr_t address,
+                                           uintptr_t replacement) {
+    uintptr_t start = 0;
+    uintptr_t span = 0;
+    vm_prot_t original_prot = VM_PROT_READ;
+    if(!shdw_rebind_prepare_slot_write(address, &start, &span,
+                                       &original_prot)) {
+        return;
+    }
+    if(__atomic_load_n((uintptr_t*)address, __ATOMIC_ACQUIRE) != replacement) {
+        __atomic_store_n((uintptr_t*)address, replacement, __ATOMIC_RELEASE);
+    }
+    vm_protect(mach_task_self(), (vm_address_t)start, (vm_size_t)span,
+               FALSE, original_prot);
+    if(__atomic_load_n((uintptr_t*)address, __ATOMIC_ACQUIRE) == replacement) {
+        SHDWRememberBoundSlot(address, replacement);
+    }
+}
+
 // Repair one journaled slot with the same page-protection handling as the
 // install-time writer: __DATA_CONST,__const slots stay read-only at rest, so
 // a raw atomic store would fault when an undo attempt is repaired.
@@ -213,9 +233,23 @@ static void shdw_rebind_classic_image(const struct mach_header* header,
         (const struct load_command*)((const char*)mh + sizeof(*mh));
     shdw_classic_segment_t segments[64];
     size_t segment_count = 0;
+    typedef struct {
+        uint64_t addr;
+        uint64_t size;
+        uint32_t flags;
+        uint32_t reserved1;
+    } shdw_ptr_section_t;
+    shdw_ptr_section_t sections[64];
+    size_t section_count = 0;
     const struct segment_command_64* linkedit = NULL;
     uint32_t bind_off = 0;
     uint32_t bind_size = 0;
+    uint32_t symoff = 0;
+    uint32_t nsyms = 0;
+    uint32_t stroff = 0;
+    uint32_t strsize = 0;
+    uint32_t indirectsymoff = 0;
+    uint32_t indirectsymcount = 0;
 
     for(uint32_t i = 0; i < mh->ncmds; i++) {
         if(lc->cmdsize < sizeof(*lc)) {
@@ -234,33 +268,127 @@ static void shdw_rebind_classic_image(const struct mach_header* header,
             if(strncmp(segment->segname, "__LINKEDIT", 10) == 0) {
                 linkedit = segment;
             }
+            uint32_t nsects = segment->nsects;
+            if(nsects &&
+               sizeof(*segment) + (size_t)nsects * sizeof(struct section_64) >
+                   lc->cmdsize) {
+                return;
+            }
+            const struct section_64* sect =
+                (const struct section_64*)(segment + 1);
+            for(uint32_t j = 0; j < nsects && section_count < sizeof(sections) / sizeof(sections[0]); j++, sect++) {
+                uint32_t type = sect->flags & SECTION_TYPE;
+                if(type != S_LAZY_SYMBOL_POINTERS &&
+                   type != S_NON_LAZY_SYMBOL_POINTERS) {
+                    continue;
+                }
+                sections[section_count++] = (shdw_ptr_section_t){
+                    .addr = sect->addr,
+                    .size = sect->size,
+                    .flags = sect->flags,
+                    .reserved1 = sect->reserved1,
+                };
+            }
         } else if((lc->cmd == LC_DYLD_INFO_ONLY || lc->cmd == LC_DYLD_INFO) &&
                   lc->cmdsize >= sizeof(struct dyld_info_command)) {
             const struct dyld_info_command* info =
                 (const struct dyld_info_command*)lc;
             bind_off = info->bind_off;
             bind_size = info->bind_size;
+        } else if(lc->cmd == LC_SYMTAB &&
+                  lc->cmdsize >= sizeof(struct symtab_command)) {
+            const struct symtab_command* info =
+                (const struct symtab_command*)lc;
+            symoff = info->symoff;
+            nsyms = info->nsyms;
+            stroff = info->stroff;
+            strsize = info->strsize;
+        } else if(lc->cmd == LC_DYSYMTAB &&
+                  lc->cmdsize >= sizeof(struct dysymtab_command)) {
+            const struct dysymtab_command* info =
+                (const struct dysymtab_command*)lc;
+            indirectsymoff = info->indirectsymoff;
+            indirectsymcount = info->nindirectsyms;
         }
         lc = (const struct load_command*)((const char*)lc + lc->cmdsize);
     }
 
-    if(!linkedit || !bind_off || !bind_size ||
-       bind_off < linkedit->fileoff ||
-       (uint64_t)(bind_off - linkedit->fileoff) + bind_size >
-           linkedit->filesize) {
+    if(!linkedit) {
         return;
     }
-    const uint8_t* bind =
+    const uint8_t* linkedit_base =
         (const uint8_t*)(uintptr_t)((uint64_t)linkedit->vmaddr +
-                                    (uint64_t)(intptr_t)slide +
-                                    (uint64_t)(bind_off - linkedit->fileoff));
+                                    (uint64_t)(intptr_t)slide);
     shdw_classic_slot_ctx_t ctx = {
         .wanted = symbol,
         .original = original,
         .replacement = replacement,
     };
-    shdw_classic_bind_iterate(bind, bind_size, segments, segment_count,
-                              (uintptr_t)slide, shdw_classic_slot_visit, &ctx);
+
+    if(bind_off && bind_size &&
+       bind_off >= linkedit->fileoff &&
+       (uint64_t)(bind_off - linkedit->fileoff) + bind_size <=
+           linkedit->filesize) {
+        const uint8_t* bind = linkedit_base + (bind_off - linkedit->fileoff);
+        shdw_classic_bind_iterate(bind, bind_size, segments, segment_count,
+                                  (uintptr_t)slide, shdw_classic_slot_visit, &ctx);
+    }
+
+    // HookKit's rebind plan is all-or-nothing: lazy __la_symbol_ptr slots
+    // still holding their resolver and eager __data binds holding the real
+    // target can disagree, rejecting the whole plan. Walk the indirect
+    // symbol pointer sections ourselves and force matching slots so those
+    // imports reach the same replacement as the classic bind stream.
+    if(section_count && nsyms && strsize && indirectsymcount &&
+       symoff >= linkedit->fileoff && stroff >= linkedit->fileoff &&
+       indirectsymoff >= linkedit->fileoff &&
+       (uint64_t)(symoff - linkedit->fileoff) +
+               (uint64_t)nsyms * sizeof(struct nlist_64) <= linkedit->filesize &&
+       (uint64_t)(stroff - linkedit->fileoff) + strsize <= linkedit->filesize &&
+       (uint64_t)(indirectsymoff - linkedit->fileoff) +
+               (uint64_t)indirectsymcount * sizeof(uint32_t) <= linkedit->filesize) {
+        const struct nlist_64* symtab =
+            (const struct nlist_64*)(linkedit_base +
+                                     (symoff - linkedit->fileoff));
+        const char* strtab =
+            (const char*)(linkedit_base + (stroff - linkedit->fileoff));
+        const uint32_t* indirect =
+            (const uint32_t*)(linkedit_base +
+                              (indirectsymoff - linkedit->fileoff));
+        for(size_t s = 0; s < section_count; s++) {
+            const shdw_ptr_section_t* sec = &sections[s];
+            if(!sec->size || sec->size % sizeof(uintptr_t)) {
+                continue;
+            }
+            uint64_t slots = sec->size / sizeof(uintptr_t);
+            for(uint64_t j = 0; j < slots; j++) {
+                uint64_t idx = (uint64_t)sec->reserved1 + j;
+                if(idx >= indirectsymcount) {
+                    break;
+                }
+                uint32_t symidx = indirect[idx];
+                if((symidx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) ||
+                   symidx >= nsyms) {
+                    continue;
+                }
+                uint32_t strx = symtab[symidx].n_un.n_strx;
+                if(strx >= strsize) {
+                    continue;
+                }
+                const char* name = strtab + strx;
+                size_t maxlen = strsize - strx;
+                size_t len = strnlen(name, maxlen);
+                if(len == maxlen ||
+                   !shdw_rebind_symbol_matches(name, len, ctx.wanted)) {
+                    continue;
+                }
+                uintptr_t slot = (uintptr_t)(sec->addr +
+                                             j * sizeof(uintptr_t) +
+                                             (uint64_t)(intptr_t)slide);
+                shdw_rebind_force_pointer_slot(slot, (uintptr_t)ctx.replacement);
+            }
+        }
+    }
 }
 
 void SHDWRebindClassicBindSlots(const char* symbolName, void* replacement,
