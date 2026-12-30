@@ -17,6 +17,8 @@ SOURCE = ROOT / "src/ShadowCore.dylib/hooks/Universal/svc_patch.x"
 source = SOURCE.read_text()
 
 
+shared_cache = brace_body(source, "static BOOL shdw_svc_image_in_shared_cache(")
+path_in_bundle = brace_body(source, "static BOOL shdw_svc_path_in_main_bundle(")
 skip = brace_body(source, "static BOOL shdw_svc_skip_image(")
 addr_in_data = brace_body(source, "static BOOL shdw_svc_addr_in_data(")
 data_in_code = brace_body(source, "static BOOL shdw_svc_image_data_in_code(")
@@ -24,17 +26,19 @@ patch_image = brace_body(source, "static void shdw_svc_patch_image(")
 callback = brace_body(source, "static void shdw_svc_image_add(")
 install = brace_body(source, "void shdw_svc_patch_install(void)")
 
-# The app-bundle exemption remains a path-policy decision. Scanner identity is
-# separate and must be decided before the callback looks an image up by path.
-bundle_block = brace_body(skip, "if([imagePath isEqualToString:bundlePath]")
-assert re.search(anchor_pattern("return NO;"), bundle_block)
-assert anchor(callback, "if(!shdw_svc_own_image || mh == shdw_svc_own_image)") < anchor(callback, "for(uint32_t")
+# System images are recognized dynamically by shared-cache range, and app
+# images from the main image's dyld path; no jailbreak path allow/deny list.
+assert anchor(skip, "shdw_svc_image_in_shared_cache(") < anchor(skip, "shdw_svc_path_in_main_bundle(")
+assert "/System/" not in skip and "/usr/" not in skip and "procursus" not in skip
+assert anchor(skip, "shdw_is_shadow_runtime_image(") < anchor(skip, "return replaying")
+assert anchor(callback, "if(!mh || !shdw_svc_own_image || mh == shdw_svc_own_image)") < anchor(callback, "for(uint32_t")
 assert anchor(install, "dladdr((const void*)shdw_svc_patch_install, &info)") < anchor(
     install, "_dyld_register_func_for_add_image"
 )
 
 prefix = r'''
 #include <assert.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -104,6 +108,9 @@ static const struct mach_header *replay_header;
 static int dladdr_ok;
 static const struct mach_header *dladdr_header;
 static _Atomic BOOL shdw_svc_jit_transitions_enabled;
+static BOOL shdw_svc_replaying_images = NO;
+static const void *shared_cache_base;
+static size_t shared_cache_length;
 
 static uint32_t _dyld_image_count(void) {
     image_count_calls++;
@@ -115,12 +122,20 @@ static const struct mach_header *_dyld_get_image_header(uint32_t index) {
 }
 
 static const char *_dyld_get_image_name(uint32_t index) {
-    return paths[index];
+    return index < image_count ? paths[index] : NULL;
 }
 
-static BOOL shdw_svc_skip_image(const char *path) {
-    return !path || strncmp(path, "/bundle/", 8) != 0;
+static const void *_dyld_get_shared_cache_range(size_t *length) {
+    if(length) *length = shared_cache_length;
+    return shared_cache_base;
 }
+
+static BOOL shdw_is_shadow_runtime_image(const char *path) {
+    return path && strstr(path, "ShadowCore") != NULL;
+}
+
+static BOOL shdw_svc_skip_image(const struct mach_header *mh, const char *path,
+                                BOOL replaying);
 
 static void shdw_svc_patch_memory(uintptr_t addr, size_t size,
                                   const struct data_in_code_entry *data,
@@ -163,6 +178,14 @@ static void set_image(const struct mach_header *mh, const char *path) {
     image_count = 1;
     images[0] = mh;
     paths[0] = path;
+}
+
+static void set_app_image(const struct mach_header *mh, const char *path) {
+    image_count = 2;
+    images[0] = &self_header;
+    paths[0] = "/bundle/App.app/App";
+    images[1] = mh;
+    paths[1] = path;
 }
 '''
 
@@ -264,15 +287,54 @@ int main(void) {
     assert(image_count_calls == 0);
     assert(self_image.words[0] == SVC);
 
-    /* A different image beneath the app bundle remains admitted. */
+    /* A pre-existing image in the app bundle remains admitted during replay. */
     shdw_svc_own_image = &self_header;
-    set_image(&app_header, "/bundle/Detector.dylib");
+    shdw_svc_replaying_images = YES;
+    set_app_image(&app_header, "/bundle/App.app/Frameworks/Detector.dylib");
     shdw_svc_image_add(&app_header, slide);
-    assert(image_count_calls == 1);
+    assert(image_count_calls > 0);
     assert(app_image.words[0] == BRANCH && app_image.words[3] == BRANCH);
     assert(app_image.words[4] == BRANCH);
     assert(app_image.words[1] == SVC && app_image.words[2] == SVC);
     assert(app_image.words[5] == SVC);
+
+    /* A new standalone detector image is admitted regardless of filesystem
+       location, including jailbreak Library/Frameworks paths. */
+    init_image(&app_image);
+    shdw_svc_replaying_images = NO;
+    set_app_image(&app_header, "/var/jb/Library/Frameworks/Detector.dylib");
+    shdw_svc_image_add(&app_header, slide);
+    assert(app_image.words[0] == BRANCH);
+
+    /* A pre-existing standalone image is launch-chain/platform code. */
+    init_image(&app_image);
+    shdw_svc_replaying_images = YES;
+    set_app_image(&app_header, "/var/jb/Library/Frameworks/Detector.dylib");
+    shdw_svc_image_add(&app_header, slide);
+    assert(app_image.words[0] == SVC);
+
+    /* Shared-cache image headers are skipped even when newly registered. */
+    init_image(&app_image);
+    shdw_svc_replaying_images = NO;
+    shared_cache_base = &app_header;
+    shared_cache_length = 1;
+    set_app_image(&app_header, "/var/jb/Library/Frameworks/Detector.dylib");
+    shdw_svc_image_add(&app_header, slide);
+    shared_cache_base = NULL;
+    shared_cache_length = 0;
+    assert(app_image.words[0] == SVC);
+
+    /* Shadow runtime images remain excluded by identity. */
+    init_image(&app_image);
+    set_app_image(&app_header, "/var/jb/Library/Frameworks/ShadowCore.dylib");
+    shdw_svc_image_add(&app_header, slide);
+    assert(app_image.words[0] == SVC);
+
+    /* A pathless new image still reaches the scanner. */
+    init_image(&app_image);
+    set_image(&app_header, NULL);
+    shdw_svc_image_add(&app_header, slide);
+    assert(app_image.words[0] == BRANCH);
 
     init_image(&app_image);
     app_image.header.prefix.ncmds = 3;  // no LC_DATA_IN_CODE
@@ -308,7 +370,8 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="shadow-svc-self-image-") as tmp:
     test = Path(tmp) / "test.c"
     executable = Path(tmp) / "test"
-    test.write_text("\n".join([prefix, addr_in_data, data_in_code, patch_image,
+    test.write_text("\n".join([prefix, shared_cache, path_in_bundle, skip,
+                               addr_in_data, data_in_code, patch_image,
                                callback, install, suffix]))
     subprocess.run([
         os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",

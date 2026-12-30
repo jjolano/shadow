@@ -124,6 +124,30 @@ assert "replaced_mach_vm_map" in syscall_source and '"mach_vm_map"' in syscall_s
 assert "replaced_kernelrpc_mach_vm_map_trap" in syscall_source and \
        '"_kernelrpc_mach_vm_map_trap"' in syscall_source, \
     "syscall.x must install the raw kernelrpc mach_vm_map trap hook"
+assert "replaced_mach_vm_remap" in syscall_source and \
+       '"mach_vm_remap"' in syscall_source, \
+    "syscall.x must install the mach_vm_remap publication hook"
+assert "replaced_kernelrpc_mach_vm_remap" in syscall_source and \
+       '"__kernelrpc_mach_vm_remap"' in syscall_source and \
+       '"_kernelrpc_mach_vm_remap"' in syscall_source, \
+    "syscall.x must install the raw kernelrpc mach_vm_remap trap hook"
+assert len(re.findall(r"hookFunction:\s*sym_mach_vm_remap_trap", syscall_source)) == 1, \
+    "kernelrpc mach_vm_remap trap must be entrypoint-hooked for direct callers"
+remap_scan = brace_body(syscall_source, "static void shdw_svc_scan_remap_result(")
+assert "shdw_svc_jit_track_range(" in remap_scan and \
+       "shdw_svc_jit_protect_after(" in remap_scan, \
+    "remap publication must track and scan executable remapped ranges"
+assert 'if(strcmp(name, "mach_vm_remap") == 0)' in syscall_source and \
+       'if(strcmp(name, "_kernelrpc_mach_vm_remap") == 0)' in syscall_source, \
+    "dlsym policy must expose the mach_vm_remap replacements"
+assert "replaced_mach_vm_copy" in syscall_source and \
+       '"mach_vm_copy"' in syscall_source and '"_mach_vm_copy"' in syscall_source, \
+    "syscall.x must install the mach_vm_copy publication hook"
+copy_hook = brace_body(syscall_source, "static kern_return_t replaced_mach_vm_copy(\n    vm_map_t target_task")
+assert "shdw_svc_scan_icache_range(" in copy_hook, \
+    "mach_vm_copy must scan the copied executable target range"
+assert 'if(strcmp(name, "mach_vm_copy") == 0)' in syscall_source, \
+    "dlsym policy must expose the mach_vm_copy replacement"
 assert len(re.findall(r"hookFunction:\s*sym_mach_vm_map_trap", syscall_source)) == 1, \
     "kernelrpc mach_vm_map trap must be entrypoint-hooked for direct callers"
 assert "replaced_kernelrpc_mach_vm_allocate_trap" in syscall_source and \

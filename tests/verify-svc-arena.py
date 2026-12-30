@@ -45,8 +45,8 @@ static const uint8_t *const shdw_svc_far_stub_template = &far_template_storage[0
 static const uint8_t *const shdw_svc_far_stub_template_site = &far_template_storage[8];
 static const uint8_t *const shdw_svc_far_stub_template_insn = &far_template_storage[24];
 static const uint8_t *const shdw_svc_far_stub_template_end = &far_template_storage[32];
-static uint8_t island_mem[4096];
-static int island_published, island_discarded;
+static uint8_t island_mem[4096], island_mem2[4096];
+static int island_published, island_discarded, island_prepare_calls;
 typedef struct {
     uint8_t *base;
     size_t size;
@@ -55,7 +55,7 @@ typedef struct {
     BOOL map_jit;
     BOOL mach_allocated;
 } shdw_svc_jit_island_t;
-static shdw_svc_jit_island_t island;
+static shdw_svc_jit_island_t island, island2;
 typedef void (*shdw_svc_jit_write_protect_fn)(int);
 static shdw_svc_jit_write_protect_fn shdw_svc_jit_write_protect;
 static size_t shdw_svc_stub_used;
@@ -71,9 +71,10 @@ typedef struct { vm_prot_t protection; } vm_region_basic_info_data_64_t;
 
 enum { RX = VM_PROT_READ | VM_PROT_EXECUTE, EXACT = RX | 8 };
 enum { OK, OPEN_FAIL, ARENA_RX_FAIL, TEXT_RX_FALLBACK, TEXT_RX_FAIL,
-       ISLAND_CAPACITY, ISLAND_FAR };
+       ISLAND_CAPACITY, ISLAND_FAR, MULTI_ISLAND };
 static int scenario, arena_prot = RX, text_prot = EXACT, resumes;
 static uint32_t site = 1;
+static uint32_t multi_sites[2] = {1, 1};
 static uint8_t shdw_svc_stub_arena[SHDW_SVC_STUB_ARENA_BYTES];
 static pthread_mutex_t shdw_svc_patch_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic BOOL shdw_svc_far_site_seen;
@@ -97,7 +98,7 @@ static kern_return_t vm_protect(mach_port_t task, vm_address_t base,
         if(scenario == OPEN_FAIL || (scenario == ARENA_RX_FAIL && prot == RX)) return 1;
         arena_prot = prot;
     } else {
-        assert(base == (uintptr_t)&site);
+        assert(base == (uintptr_t)&site || base == (uintptr_t)multi_sites);
         if((prot & VM_PROT_EXECUTE) && (scenario == TEXT_RX_FAIL ||
            (scenario == TEXT_RX_FALLBACK && prot == EXACT))) return 1;
         text_prot = prot;
@@ -107,6 +108,7 @@ static kern_return_t vm_protect(mach_port_t task, vm_address_t base,
 static size_t shdw_svc_range_site_count(uintptr_t addr, size_t size,
     const struct data_in_code_entry *data, size_t count, uintptr_t origin) {
     (void)data; (void)count; (void)origin;
+    if(scenario == MULTI_ISLAND) return size >= 8 ? 2 : 0;
     return size >= 4 && *(uint32_t *)addr == 1;
 }
 static BOOL shdw_svc_section_reaches_static(uintptr_t addr, size_t size) {
@@ -120,6 +122,20 @@ static BOOL shdw_svc_addr_in_data(uintptr_t addr, const struct data_in_code_entr
 static void shdw_svc_resolve_jit_write_protect(void) {}
 static shdw_svc_jit_island_t *shdw_svc_island_prepare_near(uintptr_t start, uintptr_t end) {
     (void)start; (void)end;
+    if(scenario == MULTI_ISLAND) {
+        if(island_prepare_calls++ == 0) {
+            memset(&island, 0, sizeof(island));
+            island.base = island_mem;
+            island.size = 32;
+            island.active = true;
+            return &island;
+        }
+        memset(&island2, 0, sizeof(island2));
+        island2.base = island_mem2;
+        island2.size = 32;
+        island2.active = true;
+        return &island2;
+    }
     if(scenario != ISLAND_CAPACITY && scenario != ISLAND_FAR) return NULL;
     memset(&island, 0, sizeof(island));
     island.base = island_mem;
@@ -176,7 +192,8 @@ static shdw_svc_try_result_t shdw_svc_try_patch_site(uintptr_t addr,
     (void)insn; (void)fallthrough;
     assert(arena_prot & VM_PROT_WRITE);
     assert(text_prot & VM_PROT_WRITE);
-    if(scenario == ISLAND_CAPACITY || scenario == ISLAND_FAR)
+    if(scenario == ISLAND_CAPACITY || scenario == ISLAND_FAR ||
+       scenario == MULTI_ISLAND)
         return SHDW_SVC_TRY_ISLAND;
     *(uint32_t *)addr = 2;
     return SHDW_SVC_TRY_PATCHED;
@@ -190,6 +207,15 @@ int main(int argc, char **argv) {
     assert(setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0}) == 0);
     if(scenario == ISLAND_CAPACITY)
         shdw_svc_stub_used = SHDW_SVC_STUB_ARENA_BYTES;
+    if(scenario == MULTI_ISLAND) {
+        shdw_svc_patch_memory((uintptr_t)multi_sites, sizeof(multi_sites),
+                              NULL, 0, 0, "fixture");
+        assert(resumes == 1);
+        assert(multi_sites[0] == 2 && multi_sites[1] == 2);
+        assert(island_published == 2 && island_discarded == 0);
+        assert(island.used == 32 && island2.used == 32);
+        return 0;
+    }
     shdw_svc_patch_memory((uintptr_t)&site, sizeof(site), NULL, 0, 0, "fixture");
     assert(resumes == 1);
     assert(site == (scenario == OPEN_FAIL ? 1u : 2u));
@@ -214,7 +240,7 @@ with tempfile.TemporaryDirectory(prefix="shadow-svc-arena-") as tmp:
     test.write_text("\n".join([fixture, *bodies, main]))
     subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra",
                     "-Werror", "-pthread", str(test), "-o", str(executable)], check=True)
-    for scenario in ("0", "1", "3", "5", "6"):
+    for scenario in ("0", "1", "3", "5", "6", "7"):
         subprocess.run([str(executable), scenario], check=True)
     for scenario in ("2", "4"):
         result = subprocess.run([str(executable), scenario])

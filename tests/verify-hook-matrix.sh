@@ -295,8 +295,8 @@ if grep -Rqs 'shdw_freerasp_start_disabled\|kSHDWFreeRASPStartSymbol' src/Shadow
  ! grep -q 'SHDW_SVC_OPCODE_MASK 0xFFE0001FU' src/ShadowCore.dylib/hooks/Universal/svc_patch.x ||
  ! grep -q 'bl _shdw_svc_should_deny' src/ShadowCore.dylib/hooks/Universal/svc_patch.x ||
  ! grep -q 'target - (int64_t)site' src/ShadowCore.dylib/hooks/Universal/svc_patch.x ||
- ! grep -q '\[NSBundle mainBundle\]\.bundlePath' src/ShadowCore.dylib/hooks/Universal/svc_patch.x ||
- ! grep -q '/procursus/Applications/' src/ShadowCore.dylib/hooks/Universal/svc_patch.x ||
+ ! grep -q 'shdw_svc_image_in_shared_cache(mh)' src/ShadowCore.dylib/hooks/Universal/svc_patch.x ||
+ ! grep -q 'shdw_svc_path_in_main_bundle(path)' src/ShadowCore.dylib/hooks/Universal/svc_patch.x ||
  ! grep -q 'prefs\[SHDWUniversalSyscallID\] = @YES' src/ShadowCore.dylib/hooks/Adapters/FreeRASP.x ||
  ! grep -q 'shdw_detector_c_write_path_denied(pathname)' src/ShadowCore.dylib/hooks/Universal/libc_lowlevel.x ||
  ! grep -q 'shdw_rename_submit_path(AT_FDCWD, new, YES, absentTo)' src/ShadowCore.dylib/hooks/Universal/libc.x ||

@@ -79,6 +79,40 @@ static kern_return_t (*original_kernelrpc_mach_vm_map_trap)(
 static kern_return_t replaced_kernelrpc_mach_vm_map_trap(
     mach_port_name_t, mach_vm_offset_t *, mach_vm_size_t, mach_vm_offset_t,
     int, vm_prot_t);
+extern kern_return_t mach_vm_remap(
+    vm_map_t target_task, mach_vm_address_t *target_address, mach_vm_size_t size,
+    mach_vm_offset_t mask, int flags, vm_map_t src_task,
+    mach_vm_address_t src_address, boolean_t copy, vm_prot_t *cur_protection,
+    vm_prot_t *max_protection, vm_inherit_t inheritance);
+extern kern_return_t _kernelrpc_mach_vm_remap(
+    mach_port_name_t target, mach_vm_address_t *target_address,
+    mach_vm_size_t size, mach_vm_offset_t mask, int flags,
+    mach_port_name_t src_task, mach_vm_address_t src_address, boolean_t copy,
+    vm_prot_t *cur_protection, vm_prot_t *max_protection,
+    vm_inherit_t inheritance);
+extern kern_return_t mach_vm_copy(
+    vm_map_t target_task, mach_vm_address_t target_address, mach_vm_size_t size,
+    mach_vm_address_t source_address);
+static kern_return_t (*original_mach_vm_remap)(
+    vm_map_t, mach_vm_address_t *, mach_vm_size_t, mach_vm_offset_t, int,
+    vm_map_t, mach_vm_address_t, boolean_t, vm_prot_t *, vm_prot_t *,
+    vm_inherit_t);
+static kern_return_t replaced_mach_vm_remap(
+    vm_map_t, mach_vm_address_t *, mach_vm_size_t, mach_vm_offset_t, int,
+    vm_map_t, mach_vm_address_t, boolean_t, vm_prot_t *, vm_prot_t *,
+    vm_inherit_t);
+static kern_return_t (*original_kernelrpc_mach_vm_remap)(
+    mach_port_name_t, mach_vm_address_t *, mach_vm_size_t, mach_vm_offset_t,
+    int, mach_port_name_t, mach_vm_address_t, boolean_t, vm_prot_t *,
+    vm_prot_t *, vm_inherit_t);
+static kern_return_t replaced_kernelrpc_mach_vm_remap(
+    mach_port_name_t, mach_vm_address_t *, mach_vm_size_t, mach_vm_offset_t,
+    int, mach_port_name_t, mach_vm_address_t, boolean_t, vm_prot_t *,
+    vm_prot_t *, vm_inherit_t);
+static kern_return_t (*original_mach_vm_copy)(
+    vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t);
+static kern_return_t replaced_mach_vm_copy(
+    vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t);
 static kern_return_t (*original_kernelrpc_mach_vm_allocate_trap)(
     mach_port_name_t, mach_vm_offset_t *, mach_vm_size_t, int);
 static kern_return_t replaced_kernelrpc_mach_vm_allocate_trap(
@@ -1998,6 +2032,17 @@ void *shdw_sym_policy_lookup_syscall(const char *name) {
     if(strcmp(name, "mach_vm_map") == 0) {
         return original_mach_vm_map ? (void *)replaced_mach_vm_map : NULL;
     }
+    if(strcmp(name, "mach_vm_remap") == 0) {
+        return original_mach_vm_remap ? (void *)replaced_mach_vm_remap : NULL;
+    }
+    if(strcmp(name, "_kernelrpc_mach_vm_remap") == 0) {
+        return original_kernelrpc_mach_vm_remap
+            ? (void *)replaced_kernelrpc_mach_vm_remap
+            : NULL;
+    }
+    if(strcmp(name, "mach_vm_copy") == 0) {
+        return original_mach_vm_copy ? (void *)replaced_mach_vm_copy : NULL;
+    }
     if(strcmp(name, "_kernelrpc_mach_vm_map_trap") == 0) {
         return original_kernelrpc_mach_vm_map_trap
             ? (void *)replaced_kernelrpc_mach_vm_map_trap
@@ -2560,6 +2605,99 @@ static kern_return_t replaced_kernelrpc_mach_vm_map_trap(
     return result;
 }
 
+static void shdw_svc_scan_remap_result(vm_map_t target_task,
+                                       kern_return_t result,
+                                       mach_vm_address_t target_address,
+                                       mach_vm_size_t size,
+                                       vm_prot_t protection) {
+    if(result != KERN_SUCCESS || target_task != mach_task_self() ||
+       !target_address || !(protection & VM_PROT_EXECUTE)) {
+        return;
+    }
+
+    size_t span = shdw_jit_page_round_size((size_t)size);
+    if(!span) {
+        return;
+    }
+
+    int saved_errno = errno;
+    shdw_svc_jit_track_range((void *)(uintptr_t)target_address, span);
+    shdw_svc_jit_protect_after((void *)(uintptr_t)target_address, span,
+                               protection);
+    errno = saved_errno;
+}
+
+static kern_return_t replaced_mach_vm_remap(
+    vm_map_t target_task, mach_vm_address_t *target_address, mach_vm_size_t size,
+    mach_vm_offset_t mask, int flags, vm_map_t src_task,
+    mach_vm_address_t src_address, boolean_t copy, vm_prot_t *cur_protection,
+    vm_prot_t *max_protection, vm_inherit_t inheritance) {
+    BOOL nested = shdw_jit_mmap_in_progress != 0;
+    shdw_jit_mmap_in_progress++;
+    kern_return_t result = original_mach_vm_remap
+        ? original_mach_vm_remap(target_task, target_address, size, mask,
+                                 flags, src_task, src_address, copy,
+                                 cur_protection, max_protection, inheritance)
+        : KERN_FAILURE;
+    if(shdw_jit_mmap_in_progress) {
+        shdw_jit_mmap_in_progress--;
+    }
+
+    if(result == KERN_SUCCESS && !nested && isCallerExternal() &&
+       target_address) {
+        vm_prot_t protection = cur_protection ? *cur_protection
+                                              : (max_protection ? *max_protection : 0);
+        shdw_svc_scan_remap_result(target_task, result, *target_address, size,
+                                   protection);
+    }
+    return result;
+}
+
+static kern_return_t replaced_kernelrpc_mach_vm_remap(
+    mach_port_name_t target, mach_vm_address_t *target_address,
+    mach_vm_size_t size, mach_vm_offset_t mask, int flags,
+    mach_port_name_t src_task, mach_vm_address_t src_address, boolean_t copy,
+    vm_prot_t *cur_protection, vm_prot_t *max_protection,
+    vm_inherit_t inheritance) {
+    BOOL nested = shdw_jit_mmap_in_progress != 0;
+    shdw_jit_mmap_in_progress++;
+    kern_return_t result = original_kernelrpc_mach_vm_remap
+        ? original_kernelrpc_mach_vm_remap(target, target_address, size, mask,
+                                           flags, src_task, src_address, copy,
+                                           cur_protection, max_protection,
+                                           inheritance)
+        : KERN_FAILURE;
+    if(shdw_jit_mmap_in_progress) {
+        shdw_jit_mmap_in_progress--;
+    }
+
+    if(result == KERN_SUCCESS && !nested && isCallerExternal() &&
+       target_address) {
+        vm_prot_t protection = cur_protection ? *cur_protection
+                                              : (max_protection ? *max_protection : 0);
+        shdw_svc_scan_remap_result((vm_map_t)target, result, *target_address,
+                                   size, protection);
+    }
+    return result;
+}
+
+static kern_return_t replaced_mach_vm_copy(
+    vm_map_t target_task, mach_vm_address_t target_address, mach_vm_size_t size,
+    mach_vm_address_t source_address) {
+    kern_return_t result = original_mach_vm_copy
+        ? original_mach_vm_copy(target_task, target_address, size, source_address)
+        : KERN_FAILURE;
+
+    if(result == KERN_SUCCESS && isCallerExternal() &&
+       target_task == mach_task_self() && target_address && size) {
+        size_t span = (size_t)size;
+        int saved_errno = errno;
+        shdw_svc_scan_icache_range((void *)(uintptr_t)target_address, span);
+        errno = saved_errno;
+    }
+    return result;
+}
+
 static kern_return_t replaced_kernelrpc_mach_vm_allocate_trap(
     mach_port_name_t target, mach_vm_offset_t *address, mach_vm_size_t size,
     int flags) {
@@ -2932,6 +3070,60 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         SHDWRememberHookedIMPRemap(
             (const void *)replaced_kernelrpc_mach_vm_map_trap,
             (const void *)original_kernelrpc_mach_vm_map_trap);
+    }
+
+    void* sym_mach_vm_remap = shdw_resolve_libsystem("_mach_vm_remap");
+    if(sym_mach_vm_remap) {
+        [hooks hookRebindSymbol:@"mach_vm_remap"
+                withReplacement:(void *)replaced_mach_vm_remap
+                       outOldPtr:(void **)&original_mach_vm_remap];
+        if(!original_mach_vm_remap) {
+            original_mach_vm_remap = (kern_return_t (*)(
+                vm_map_t, mach_vm_address_t *, mach_vm_size_t,
+                mach_vm_offset_t, int, vm_map_t, mach_vm_address_t,
+                boolean_t, vm_prot_t *, vm_prot_t *,
+                vm_inherit_t))sym_mach_vm_remap;
+        }
+        SHDWRememberHookedIMPRemap((const void *)replaced_mach_vm_remap,
+                                   (const void *)original_mach_vm_remap);
+    }
+
+    void* sym_mach_vm_remap_trap =
+        shdw_resolve_libsystem("__kernelrpc_mach_vm_remap");
+    if(sym_mach_vm_remap_trap) {
+        BOOL entrypointInstalled =
+            [hooks hookFunction:sym_mach_vm_remap_trap
+                  withReplacement:(void *)replaced_kernelrpc_mach_vm_remap
+                         outOldPtr:(void **)&original_kernelrpc_mach_vm_remap];
+        [hooks hookRebindSymbol:@"_kernelrpc_mach_vm_remap"
+                withReplacement:(void *)replaced_kernelrpc_mach_vm_remap
+                       outOldPtr:entrypointInstalled
+                           ? NULL
+                           : (void **)&original_kernelrpc_mach_vm_remap];
+        if(!entrypointInstalled && !original_kernelrpc_mach_vm_remap) {
+            original_kernelrpc_mach_vm_remap = (kern_return_t (*)(
+                mach_port_name_t, mach_vm_address_t *, mach_vm_size_t,
+                mach_vm_offset_t, int, mach_port_name_t, mach_vm_address_t,
+                boolean_t, vm_prot_t *, vm_prot_t *,
+                vm_inherit_t))sym_mach_vm_remap_trap;
+        }
+        SHDWRememberHookedIMPRemap(
+            (const void *)replaced_kernelrpc_mach_vm_remap,
+            (const void *)original_kernelrpc_mach_vm_remap);
+    }
+
+    void* sym_mach_vm_copy = shdw_resolve_libsystem("_mach_vm_copy");
+    if(sym_mach_vm_copy) {
+        [hooks hookRebindSymbol:@"mach_vm_copy"
+                withReplacement:(void *)replaced_mach_vm_copy
+                       outOldPtr:(void **)&original_mach_vm_copy];
+        if(!original_mach_vm_copy) {
+            original_mach_vm_copy = (kern_return_t (*)(
+                vm_map_t, mach_vm_address_t, mach_vm_size_t,
+                mach_vm_address_t))sym_mach_vm_copy;
+        }
+        SHDWRememberHookedIMPRemap((const void *)replaced_mach_vm_copy,
+                                   (const void *)original_mach_vm_copy);
     }
 
     void* sym_mach_vm_allocate_trap =

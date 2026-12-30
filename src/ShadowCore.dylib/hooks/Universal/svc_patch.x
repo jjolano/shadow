@@ -688,7 +688,7 @@ typedef struct {
     BOOL mach_allocated;
 } shdw_svc_jit_island_t;
 
-#define SHDW_SVC_JIT_ISLAND_MAX 32U
+#define SHDW_SVC_JIT_ISLAND_MAX 64U
 
 static shdw_svc_jit_island_t shdw_svc_jit_islands[SHDW_SVC_JIT_ISLAND_MAX];
 
@@ -1007,46 +1007,76 @@ static long shdw_svc_site_const_sysno(const uint32_t* words, size_t nwords, size
 
 // Images that must never be patched (see the file header: recursion safety
 // and trampoline self-protection).
-static BOOL shdw_svc_skip_image(const char* path) {
-    if(!path || !path[0]) {
+static BOOL shdw_svc_image_in_shared_cache(const struct mach_header* mh) {
+    if(!mh) {
         return YES;
     }
 
-    if(strncmp(path, "/System/", 8) == 0) {
-        return YES;
-    }
-
-    if(strncmp(path, "/usr/", 5) == 0) {
-        return YES;
-    }
-
-    NSString* imagePath = [NSString stringWithUTF8String:path];
-    NSString* bundlePath = [NSBundle mainBundle].bundlePath;
-    if([imagePath isEqualToString:bundlePath] ||
-       [imagePath hasPrefix:[bundlePath stringByAppendingString:@"/"]]) {
+    size_t length = 0;
+    const void* base = _dyld_get_shared_cache_range(&length);
+    if(!base || !length) {
         return NO;
     }
 
-    // dyld reports the canonical preboot path for rootless apps while
-    // NSBundle can retain /var/jb. Code inside procursus/Applications is
-    // still app-owned detector code, not a bootstrap library.
-    if(strstr(path, "/procursus/Applications/") != NULL) {
+    uintptr_t start = (uintptr_t)base;
+    if(start > UINTPTR_MAX - length) {
         return NO;
     }
 
-    // Rootless jailbreak root: /var/jb resolves to
-    // /private/preboot/<uuid>/procursus. The jailbreak's own dylibs
-    // (systemhook, HKGum, libroot, ...) are NOT detector code — patching
-    // their svc sites corrupts them and crashes the process.
-    if(strstr(path, "/procursus/") != NULL) {
+    uintptr_t address = (uintptr_t)mh;
+    return address >= start && address < start + length;
+}
+
+// The main executable's image name is the canonical app location on every
+// jailbreak layout (rootful, rootless, roothide). Deriving the bundle root
+// from dyld also avoids NSBundle's /var/jb alias and any vendor path lists.
+static BOOL shdw_svc_path_in_main_bundle(const char* path) {
+    static char root[1024];
+    static size_t root_length;
+    static BOOL initialized = NO;
+
+    if(!initialized) {
+        const char* main_path = _dyld_get_image_name(0);
+        if(main_path && main_path[0] == '/' &&
+           strlen(main_path) < sizeof(root)) {
+            strcpy(root, main_path);
+            char* slash = strrchr(root, '/');
+            if(slash && slash != root) {
+                *slash = '\0';
+                root_length = strlen(root);
+            }
+        }
+        initialized = YES;
+    }
+
+    if(!path || !root_length) {
+        return NO;
+    }
+
+    return strncmp(path, root, root_length) == 0 &&
+           (path[root_length] == '\0' || path[root_length] == '/');
+}
+
+static BOOL shdw_svc_skip_image(const struct mach_header* mh, const char* path,
+                                BOOL replaying) {
+    if(!mh || shdw_svc_image_in_shared_cache(mh)) {
         return YES;
     }
 
-    if(shdw_is_shadow_runtime_image(path)) {
-        return YES;
+    if(path && path[0]) {
+        if(shdw_is_shadow_runtime_image(path)) {
+            return YES;
+        }
+
+        if(shdw_svc_path_in_main_bundle(path)) {
+            return NO;
+        }
     }
 
-    return NO;
+    // Images already loaded when Shadow starts are platform or launch-chain
+    // code. Later images are app/detector code, wherever the jailbreak keeps
+    // them; only shared-cache and Shadow images remain excluded above.
+    return replaying;
 }
 
 // Redirects one image svc site to the canonical trampoline. Idempotent: a
@@ -1285,17 +1315,17 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
         return;
     }
 
-    shdw_svc_jit_island_t *island = NULL;
+    enum { SHDW_SVC_SECTION_ISLANDS = 8 };
+    shdw_svc_jit_island_t *islands[SHDW_SVC_SECTION_ISLANDS] = {0};
+    size_t island_count = 0;
     size_t stride = shdw_svc_static_stub_stride();
     size_t available = (shdw_svc_stub_used <= SHDW_SVC_STUB_ARENA_BYTES)
         ? (SHDW_SVC_STUB_ARENA_BYTES - shdw_svc_stub_used) / stride : 0;
     BOOL needs_island = !shdw_svc_section_reaches_static(addr, scan_size) ||
                         site_count > available;
 
-    // ponytail: one dedicated island per section covers about 400 far sites;
-    // add a shared/multi-island allocator only if a real image exceeds that.
     if(needs_island && addr <= UINTPTR_MAX - scan_size) {
-        island = shdw_svc_island_prepare_near(addr, addr + scan_size);
+        shdw_svc_jit_island_t *island = shdw_svc_island_prepare_near(addr, addr + scan_size);
 
         if(island && island->map_jit) {
             shdw_svc_resolve_jit_write_protect();
@@ -1305,6 +1335,10 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
                 island = NULL;
             }
         }
+
+        if(island) {
+            islands[island_count++] = island;
+        }
     }
 
     thread_act_array_t threads = NULL;
@@ -1312,8 +1346,8 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
     mach_port_t current = MACH_PORT_NULL;
 
     if(!shdw_svc_suspend_others(&threads, &thread_count, &current)) {
-        if(island) {
-            shdw_svc_island_discard(island);
+        for(size_t i = 0; i < island_count; i++) {
+            shdw_svc_island_discard(islands[i]);
         }
         pthread_mutex_unlock(&shdw_svc_patch_lock);
         return;
@@ -1338,8 +1372,8 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
     const vm_prot_t rx = VM_PROT_READ | VM_PROT_EXECUTE;
     if(current_kr != KERN_SUCCESS || current_region > addr ||
        (current_info.protection & rx) != rx) {
-        if(island) {
-            shdw_svc_island_discard(island);
+        for(size_t i = 0; i < island_count; i++) {
+            shdw_svc_island_discard(islands[i]);
         }
         shdw_svc_resume_others(threads, thread_count, current);
         shdw_svc_dispose_thread_list(threads, thread_count, current);
@@ -1372,10 +1406,11 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
         uint32_t* words = (uint32_t*)addr;
         size_t nwords = scan_size / 4;
 
-        if(island && island->map_jit) {
+        if(island_count && islands[0]->map_jit) {
             shdw_svc_jit_write_protect(0);
             write_protect_toggled = YES;
         }
+        shdw_svc_jit_island_t *island = island_count ? islands[island_count - 1] : NULL;
 
         // Stubs are written while every other thread is stopped, and the pool
         // goes back to RX before they resume: a thread already executing a
@@ -1437,6 +1472,31 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
                 continue;
             }
 
+            if(island_count < SHDW_SVC_SECTION_ISLANDS &&
+               addr <= UINTPTR_MAX - scan_size) {
+                shdw_svc_jit_island_t *next =
+                    shdw_svc_island_prepare_near(addr, addr + scan_size);
+                if(next && next->map_jit) {
+                    shdw_svc_resolve_jit_write_protect();
+                    if(!shdw_svc_jit_write_protect) {
+                        shdw_svc_island_discard(next);
+                        next = NULL;
+                    } else if(!write_protect_toggled) {
+                        shdw_svc_jit_write_protect(0);
+                        write_protect_toggled = YES;
+                    }
+                }
+                if(next && shdw_svc_island_add_stub(next, site, insn)) {
+                    islands[island_count++] = next;
+                    island = next;
+                    island_stubs++;
+                    continue;
+                }
+                if(next) {
+                    shdw_svc_island_discard(next);
+                }
+            }
+
             local_skips++;
             atomic_store_explicit(&shdw_svc_far_site_seen, YES,
                                   memory_order_relaxed);
@@ -1451,8 +1511,15 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
             write_protect_toggled = NO;
         }
 
-        if(island && island_stubs) {
-            if(shdw_svc_island_publish(island)) {
+        if(island_count && island_stubs) {
+            BOOL published = YES;
+            for(size_t i = 0; i < island_count; i++) {
+                if(!shdw_svc_island_publish(islands[i])) {
+                    published = NO;
+                    break;
+                }
+            }
+            if(published) {
                 size_t stub_size = (size_t)(shdw_svc_far_stub_template_end -
                                             shdw_svc_far_stub_template);
                 size_t island_stride = (stub_size + 7U) & ~(size_t)7U;
@@ -1461,17 +1528,21 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
                 size_t insn_offset = (size_t)(shdw_svc_far_stub_template_insn -
                                               shdw_svc_far_stub_template);
 
-                for(size_t offset = 0;
-                    offset + stub_size <= island->used; offset += island_stride) {
-                    uintptr_t slot = (uintptr_t)island->base + offset;
-                    uintptr_t site = (uintptr_t)*(uint64_t *)(slot + site_offset);
-                    uint32_t original_insn =
-                        (uint32_t)*(uint64_t *)(slot + insn_offset);
+                for(size_t i = 0; i < island_count; i++) {
+                    shdw_svc_jit_island_t *target = islands[i];
+                    for(size_t offset = 0;
+                        offset + stub_size <= target->used;
+                        offset += island_stride) {
+                        uintptr_t slot = (uintptr_t)target->base + offset;
+                        uintptr_t site = (uintptr_t)*(uint64_t *)(slot + site_offset);
+                        uint32_t original_insn =
+                            (uint32_t)*(uint64_t *)(slot + insn_offset);
 
-                    if(shdw_svc_patch_site_to_island(site, slot, original_insn)) {
-                        island_patched++;
-                    } else {
-                        local_skips++;
+                        if(shdw_svc_patch_site_to_island(site, slot, original_insn)) {
+                            island_patched++;
+                        } else {
+                            local_skips++;
+                        }
                     }
                 }
             } else {
@@ -1496,11 +1567,18 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
     if(write_protect_toggled) {
         shdw_svc_jit_write_protect(1);
     }
-    if(island && island_patched) {
+    if(island_patched) {
         atomic_fetch_add_explicit(&shdw_svc_stub_placed, island_patched,
                                   memory_order_relaxed);
-    } else if(island) {
-        shdw_svc_island_discard(island);
+        for(size_t i = 0; i < island_count; i++) {
+            if(!islands[i]->used) {
+                shdw_svc_island_discard(islands[i]);
+            }
+        }
+    } else {
+        for(size_t i = 0; i < island_count; i++) {
+            shdw_svc_island_discard(islands[i]);
+        }
     }
     if(local_skips) {
         atomic_fetch_add_explicit(&shdw_svc_stub_skipped, local_skips,
@@ -3033,29 +3111,32 @@ static void shdw_svc_patch_image(const struct mach_header* mh, intptr_t slide, c
     }
 }
 
-// Add-image callback: resolve the image path (the callback only carries the
-// header), apply the skip rule, scan. Registered through the REAL dyld
-// registration (the dyld.x hook passes Shadow-internal callers through), so
-// the registration replay covers every already-loaded image — including the
-// app binary — before the app runs.
+// Add-image callback: resolve the image path when dyld exposes one, apply the
+// dynamic admission rule, scan. Registered through the REAL dyld registration
+// (the dyld.x hook passes Shadow-internal callers through), so the replay
+// covers every already-loaded image — including the app binary — before the
+// app runs.
 static const struct mach_header* shdw_svc_own_image = NULL;
+static BOOL shdw_svc_replaying_images = NO;
 
 static void shdw_svc_image_add(const struct mach_header* mh, intptr_t slide) {
-    if(!shdw_svc_own_image || mh == shdw_svc_own_image) {
+    if(!mh || !shdw_svc_own_image || mh == shdw_svc_own_image) {
         return;
     }
 
+    const char* path = NULL;
     for(uint32_t i = 0; i < _dyld_image_count(); i++) {
         if(_dyld_get_image_header(i) == mh) {
-            const char* path = _dyld_get_image_name(i);
-
-            if(path && path[0] && !shdw_svc_skip_image(path)) {
-                shdw_svc_patch_image(mh, slide, path);
-            }
-
-            return;
+            path = _dyld_get_image_name(i);
+            break;
         }
     }
+
+    if(shdw_svc_skip_image(mh, path, shdw_svc_replaying_images)) {
+        return;
+    }
+
+    shdw_svc_patch_image(mh, slide, (path && path[0]) ? path : "<unnamed>");
 }
 
 // Installed from the universal syscall installer, so its preference gates it (the
@@ -3073,8 +3154,10 @@ void shdw_svc_patch_install(void) {
     }
 
     shdw_svc_own_image = (const struct mach_header*)info.dli_fbase;
+    shdw_svc_replaying_images = YES;
     installed = YES;
     _dyld_register_func_for_add_image(shdw_svc_image_add);
+    shdw_svc_replaying_images = NO;
     shdw_svc_scan_preexisting();
     atomic_store_explicit(&shdw_svc_jit_transitions_enabled, YES,
                           memory_order_release);
