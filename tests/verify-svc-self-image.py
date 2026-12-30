@@ -19,6 +19,9 @@ source = SOURCE.read_text()
 
 shared_cache = brace_body(source, "static BOOL shdw_svc_image_in_shared_cache(")
 path_in_bundle = brace_body(source, "static BOOL shdw_svc_path_in_main_bundle(")
+path_basename = brace_body(source, "static const char* shdw_svc_path_basename(")
+dependency_match = brace_body(source, "static BOOL shdw_svc_dependency_matches_path(")
+declared_by_main = brace_body(source, "static BOOL shdw_svc_image_declared_by_main(")
 skip = brace_body(source, "static BOOL shdw_svc_skip_image(")
 addr_in_data = brace_body(source, "static BOOL shdw_svc_addr_in_data(")
 data_in_code = brace_body(source, "static BOOL shdw_svc_image_data_in_code(")
@@ -30,6 +33,8 @@ install = brace_body(source, "void shdw_svc_patch_install(void)")
 # images from the main image's dyld path; no jailbreak path allow/deny list.
 assert anchor(skip, "shdw_svc_image_in_shared_cache(") < anchor(skip, "shdw_svc_path_in_main_bundle(")
 assert "/System/" not in skip and "/usr/" not in skip and "procursus" not in skip
+assert "weak_import" in source and "SHDW_SVC_SECTION_ISLANDS = 32" in source
+assert "shdw_svc_image_declared_by_main(" in skip
 assert anchor(skip, "shdw_is_shadow_runtime_image(") < anchor(skip, "return replaying")
 assert anchor(callback, "if(!mh || !shdw_svc_own_image || mh == shdw_svc_own_image)") < anchor(callback, "for(uint32_t")
 assert anchor(install, "dladdr((const void*)shdw_svc_patch_install, &info)") < anchor(
@@ -104,6 +109,7 @@ static const struct mach_header *images[2];
 static const char *paths[2];
 static uint32_t image_count;
 static int image_count_calls, registrations, preexisting_scans;
+static const struct mach_header *main_header_override;
 static const struct mach_header *replay_header;
 static int dladdr_ok;
 static const struct mach_header *dladdr_header;
@@ -118,6 +124,7 @@ static uint32_t _dyld_image_count(void) {
 }
 
 static const struct mach_header *_dyld_get_image_header(uint32_t index) {
+    if(index == 0 && main_header_override) return main_header_override;
     return images[index];
 }
 
@@ -183,9 +190,34 @@ static void set_image(const struct mach_header *mh, const char *path) {
 static void set_app_image(const struct mach_header *mh, const char *path) {
     image_count = 2;
     images[0] = &self_header;
-    paths[0] = "/bundle/App.app/App";
+    paths[0] = "/bundle/App.app/PlugIns/Ext.appex/Ext";
     images[1] = mh;
     paths[1] = path;
+}
+
+struct main_dylib_fixture {
+    struct mach_header_64 header;
+    uint32_t cmd, cmdsize, name_offset, timestamp;
+    uint32_t current_version, compatibility_version;
+    char name[96];
+};
+
+static struct main_dylib_fixture main_dylib_load;
+
+static void set_main_dependency(const char *name) {
+    (void)memset(&main_dylib_load, 0, sizeof(main_dylib_load));
+    main_dylib_load.header.prefix.magic = MH_MAGIC_64;
+    main_dylib_load.header.prefix.cputype = CPU_TYPE_ARM64;
+    main_dylib_load.header.prefix.ncmds = 1;
+    main_dylib_load.cmd = 0x0c;  // LC_LOAD_DYLIB
+    main_dylib_load.name_offset = 24;
+    size_t length = strlen(name);
+    if(length >= sizeof(main_dylib_load.name)) length = sizeof(main_dylib_load.name) - 1;
+    memcpy(main_dylib_load.name, name, length);
+    main_dylib_load.name[length] = '\0';
+    main_dylib_load.cmdsize = 24 + (uint32_t)length + 1;
+    main_dylib_load.header.prefix.sizeofcmds = main_dylib_load.cmdsize;
+    main_header_override = &main_dylib_load.header.prefix;
 }
 '''
 
@@ -313,6 +345,16 @@ int main(void) {
     shdw_svc_image_add(&app_header, slide);
     assert(app_image.words[0] == SVC);
 
+    /* A pre-existing standalone image declared by the main executable is
+       detector code and remains admitted during replay. */
+    init_image(&app_image);
+    shdw_svc_replaying_images = YES;
+    set_main_dependency("/var/jb/Library/Frameworks/Detector.dylib");
+    set_app_image(&app_header, "/var/jb/Library/Frameworks/Detector.dylib");
+    shdw_svc_image_add(&app_header, slide);
+    main_header_override = NULL;
+    assert(app_image.words[0] == BRANCH);
+
     /* Shared-cache image headers are skipped even when newly registered. */
     init_image(&app_image);
     shdw_svc_replaying_images = NO;
@@ -370,8 +412,9 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="shadow-svc-self-image-") as tmp:
     test = Path(tmp) / "test.c"
     executable = Path(tmp) / "test"
-    test.write_text("\n".join([prefix, shared_cache, path_in_bundle, skip,
-                               addr_in_data, data_in_code, patch_image,
+    test.write_text("\n".join([prefix, shared_cache, path_in_bundle,
+                               path_basename, dependency_match, declared_by_main,
+                               skip, addr_in_data, data_in_code, patch_image,
                                callback, install, suffix]))
     subprocess.run([
         os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",

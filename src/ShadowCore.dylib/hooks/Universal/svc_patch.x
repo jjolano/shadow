@@ -38,6 +38,12 @@
 
 #if defined(__arm64__)
 
+#if defined(__APPLE__)
+// iOS 11+; weak-imported so rootful-legacy (iOS 9/10) still loads.
+extern const void* _dyld_get_shared_cache_range(size_t*)
+    __attribute__((weak_import));
+#endif
+
 #ifndef VM_MAP_READ_NULL
 typedef vm_map_t vm_map_read_t;
 #endif
@@ -1013,7 +1019,26 @@ static BOOL shdw_svc_image_in_shared_cache(const struct mach_header* mh) {
     }
 
     size_t length = 0;
-    const void* base = _dyld_get_shared_cache_range(&length);
+    const void* base = NULL;
+#if defined(__APPLE__)
+    if(_dyld_get_shared_cache_range) {
+        base = _dyld_get_shared_cache_range(&length);
+    } else {
+        // iOS 9/10 fallback: no range API. Shared-cache images live under
+        // the canonical system roots on those releases; jailbreak/app paths
+        // remain admitted by the dynamic checks in the caller.
+        for(uint32_t i = 0; i < _dyld_image_count(); i++) {
+            if(_dyld_get_image_header(i) == mh) {
+                const char* path = _dyld_get_image_name(i);
+                return path && (strncmp(path, "/System/", 8) == 0 ||
+                                strncmp(path, "/usr/", 5) == 0);
+            }
+        }
+        return NO;
+    }
+#else
+    base = _dyld_get_shared_cache_range(&length);
+#endif
     if(!base || !length) {
         return NO;
     }
@@ -1043,6 +1068,24 @@ static BOOL shdw_svc_path_in_main_bundle(const char* path) {
             char* slash = strrchr(root, '/');
             if(slash && slash != root) {
                 *slash = '\0';
+                size_t bundle_end = 0;
+                char* component = root + 1;
+                while(*component) {
+                    char* next = strchr(component, '/');
+                    size_t component_length = next
+                        ? (size_t)(next - component) : strlen(component);
+                    if(component_length >= 4 &&
+                       strncmp(component + component_length - 4, ".app", 4) == 0) {
+                        bundle_end = (size_t)(component + component_length - root);
+                    }
+                    if(!next) {
+                        break;
+                    }
+                    component = next + 1;
+                }
+                if(bundle_end) {
+                    root[bundle_end] = '\0';
+                }
                 root_length = strlen(root);
             }
         }
@@ -1057,6 +1100,93 @@ static BOOL shdw_svc_path_in_main_bundle(const char* path) {
            (path[root_length] == '\0' || path[root_length] == '/');
 }
 
+static const char* shdw_svc_path_basename(const char* path) {
+    if(!path) {
+        return NULL;
+    }
+    const char* slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static BOOL shdw_svc_dependency_matches_path(const char* dependency,
+                                             const char* path) {
+    if(!dependency || !path || !dependency[0] || !path[0]) {
+        return NO;
+    }
+    if(strcmp(dependency, path) == 0) {
+        return YES;
+    }
+
+    const char* relative = dependency;
+    if(strncmp(relative, "@rpath/", 7) == 0) {
+        relative += 7;
+    } else if(strncmp(relative, "@loader_path/", 13) == 0) {
+        relative += 13;
+    } else if(strncmp(relative, "@executable_path/", 17) == 0) {
+        relative += 17;
+    }
+
+    size_t relative_length = strlen(relative);
+    size_t path_length = strlen(path);
+    if(relative_length && path_length > relative_length &&
+       path[path_length - relative_length - 1] == '/' &&
+       strcmp(path + path_length - relative_length, relative) == 0) {
+        return YES;
+    }
+
+    const char* dependency_base = shdw_svc_path_basename(dependency);
+    const char* path_base = shdw_svc_path_basename(path);
+    return dependency_base && path_base && dependency_base[0] &&
+           path_base[0] && strcmp(dependency_base, path_base) == 0;
+}
+
+static BOOL shdw_svc_image_declared_by_main(const char* path) {
+    if(!path || !path[0]) {
+        return NO;
+    }
+
+    const struct mach_header* main_header = _dyld_get_image_header(0);
+    if(!main_header || main_header->magic != MH_MAGIC_64) {
+        return NO;
+    }
+
+    const uint8_t* cursor =
+        (const uint8_t*)main_header + sizeof(struct mach_header_64);
+    for(uint32_t i = 0; i < main_header->ncmds; i++) {
+        const struct load_command* command = (const struct load_command*)cursor;
+        if(command->cmdsize < sizeof(struct load_command)) {
+            break;
+        }
+
+        switch(command->cmd) {
+        case 0x0cU:  // LC_LOAD_DYLIB
+        case 0x20U:  // LC_LAZY_LOAD_DYLIB
+        case 0x80000018U:  // LC_LOAD_WEAK_DYLIB
+        case 0x8000001fU:  // LC_REEXPORT_DYLIB
+        case 0x80000023U:  // LC_LOAD_UPWARD_DYLIB
+            if(command->cmdsize >= 12) {
+                uint32_t name_offset = 0;
+                memcpy(&name_offset, cursor + 8, sizeof(name_offset));
+                if(name_offset >= 12 && name_offset < command->cmdsize) {
+                    const char* name = (const char*)(cursor + name_offset);
+                    size_t max_length = command->cmdsize - name_offset;
+                    if(memchr(name, '\0', max_length) &&
+                       shdw_svc_dependency_matches_path(name, path)) {
+                        return YES;
+                    }
+                }
+            }
+            break;
+        default:
+            break;
+        }
+
+        cursor += command->cmdsize;
+    }
+
+    return NO;
+}
+
 static BOOL shdw_svc_skip_image(const struct mach_header* mh, const char* path,
                                 BOOL replaying) {
     if(!mh || shdw_svc_image_in_shared_cache(mh)) {
@@ -1069,6 +1199,10 @@ static BOOL shdw_svc_skip_image(const struct mach_header* mh, const char* path,
         }
 
         if(shdw_svc_path_in_main_bundle(path)) {
+            return NO;
+        }
+
+        if(replaying && shdw_svc_image_declared_by_main(path)) {
             return NO;
         }
     }
@@ -1315,7 +1449,7 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
         return;
     }
 
-    enum { SHDW_SVC_SECTION_ISLANDS = 8 };
+    enum { SHDW_SVC_SECTION_ISLANDS = 32 };
     shdw_svc_jit_island_t *islands[SHDW_SVC_SECTION_ISLANDS] = {0};
     size_t island_count = 0;
     size_t stride = shdw_svc_static_stub_stride();
