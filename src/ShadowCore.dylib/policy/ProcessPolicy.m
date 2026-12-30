@@ -83,8 +83,7 @@ int shdw_sysctl_mib_policy(shdw_sysctl_proc_fn orig, int *name, u_int namelen,
   // Own KERN_PROCARGS(2): the kernel payload is the raw launch argv/envp;
   // rebuild it to agree with the filtered NSProcessInfo/getenv views.
   if (ret == 0 &&
-      (kind == SHADW_PROC_MIB_ARGS2_SELF ||
-       kind == SHADW_PROC_MIB_ARGS_SELF) &&
+      (kind == SHADW_PROC_MIB_ARGS2_SELF || kind == SHADW_PROC_MIB_ARGS_SELF) &&
       oldp && oldlenp && *oldlenp > (size_t)sizeof(int)) {
     shdw_procargs2_filter(oldp, oldlenp);
   }

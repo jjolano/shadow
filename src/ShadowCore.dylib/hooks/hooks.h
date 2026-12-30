@@ -11,7 +11,6 @@
 #import <ftw.h>
 #import <glob.h>
 #import <ifaddrs.h>
-#import <removefile.h>
 #import <mach-o/dyld.h>
 #import <mach-o/dyld_images.h>
 #import <mach-o/nlist.h>
@@ -21,6 +20,7 @@
 #import <mach/task_info.h>
 #import <mach/task_special_ports.h>
 #import <objc/runtime.h>
+#import <removefile.h>
 #import <sandbox.h>
 #import <spawn.h>
 #import <stdatomic.h>
@@ -492,7 +492,7 @@ typedef enum {
                                  // filter
   SHADW_RAW_CAT_MMAP,            // raw SYS_mmap direct executable mapping
   SHADW_RAW_CAT_MPROTECT,        // raw SYS_mprotect publication transition
-  SHADW_RAW_CAT_RENAME,   // (path, path) rename pair: both ends, entry identity
+  SHADW_RAW_CAT_RENAME, // (path, path) rename pair: both ends, entry identity
   SHADW_RAW_CAT_GUARDEDOPEN, // guarded_open_np family: hidden path -> ""
   SHADW_RAW_CAT_RENAMEAT, // (dirfd, path, dirfd, path, ...) renameat pair: both
                           // ends, entry identity
@@ -555,9 +555,8 @@ typedef enum {
 // plain RW->RX publication before forwarding the transition, or request a
 // post-transition scan for an already-executable/direct mapping. Implemented
 // in svc_patch.x.
-shdw_svc_jit_transition_t shdw_svc_jit_protect_before(void *address,
-                                                      size_t size,
-                                                      vm_prot_t protection);
+shdw_svc_jit_transition_t
+shdw_svc_jit_protect_before(void *address, size_t size, vm_prot_t protection);
 void shdw_svc_jit_protect_after(void *address, size_t size,
                                 vm_prot_t protection);
 // Reentrancy guard shared by all protection and cache-publication wrappers.
@@ -692,17 +691,21 @@ extern int (*original___guarded_open_np)(const char *path, const void *guard,
 extern int replaced___guarded_open_np(const char *path, const void *guard,
                                       unsigned int guardflags, int flags,
                                       int mode);
-extern int (*original_guarded_open_dprotected_np)(
-    const char *path, const void *guard, unsigned int guardflags, int flags,
-    int dpclass, int dpflags, ...);
+extern int (*original_guarded_open_dprotected_np)(const char *path,
+                                                  const void *guard,
+                                                  unsigned int guardflags,
+                                                  int flags, int dpclass,
+                                                  int dpflags, ...);
 extern int replaced_guarded_open_dprotected_np(const char *path,
                                                const void *guard,
                                                unsigned int guardflags,
                                                int flags, int dpclass,
                                                int dpflags, ...);
-extern int (*original___guarded_open_dprotected_np)(
-    const char *path, const void *guard, unsigned int guardflags, int flags,
-    int dpclass, int dpflags, int mode);
+extern int (*original___guarded_open_dprotected_np)(const char *path,
+                                                    const void *guard,
+                                                    unsigned int guardflags,
+                                                    int flags, int dpclass,
+                                                    int dpflags, int mode);
 extern int replaced___guarded_open_dprotected_np(const char *path,
                                                  const void *guard,
                                                  unsigned int guardflags,
@@ -741,16 +744,14 @@ extern int (*original___lstat_extended)(const char *path, void *buf,
 extern int replaced___lstat_extended(const char *path, void *buf,
                                      void *xsecurity, void *xsecurity_size);
 extern int (*original___stat64_extended)(const char *path, void *buf,
-                                         void *xsecurity,
-                                         void *xsecurity_size);
+                                         void *xsecurity, void *xsecurity_size);
 extern int replaced___stat64_extended(const char *path, void *buf,
                                       void *xsecurity, void *xsecurity_size);
 extern int (*original___lstat64_extended)(const char *path, void *buf,
                                           void *xsecurity,
                                           void *xsecurity_size);
 extern int replaced___lstat64_extended(const char *path, void *buf,
-                                       void *xsecurity,
-                                       void *xsecurity_size);
+                                       void *xsecurity, void *xsecurity_size);
 extern int (*original___fstat_extended)(int fd, void *buf, void *xsecurity,
                                         void *xsecurity_size);
 extern int replaced___fstat_extended(int fd, void *buf, void *xsecurity,
@@ -761,31 +762,29 @@ extern int replaced___fstat64_extended(int fd, void *buf, void *xsecurity,
                                        void *xsecurity_size);
 extern int (*original___getattrlist)(const char *path,
                                      struct attrlist *attrList, void *attrBuf,
-                                     size_t attrBufSize,
-                                     unsigned long options);
+                                     size_t attrBufSize, unsigned long options);
 extern int replaced___getattrlist(const char *path, struct attrlist *attrList,
                                   void *attrBuf, size_t attrBufSize,
                                   unsigned long options);
 extern int (*original___chmod)(const char *path, mode_t mode);
 extern int replaced___chmod(const char *path, mode_t mode);
-extern int (*original___chmod_extended)(const char *path, uid_t uid,
-                                        gid_t gid, int mode, void *xsecurity);
+extern int (*original___chmod_extended)(const char *path, uid_t uid, gid_t gid,
+                                        int mode, void *xsecurity);
 extern int replaced___chmod_extended(const char *path, uid_t uid, gid_t gid,
                                      int mode, void *xsecurity);
-extern int (*original___mkdir_extended)(const char *path, uid_t uid,
-                                        gid_t gid, int mode, void *xsecurity);
+extern int (*original___mkdir_extended)(const char *path, uid_t uid, gid_t gid,
+                                        int mode, void *xsecurity);
 extern int replaced___mkdir_extended(const char *path, uid_t uid, gid_t gid,
                                      int mode, void *xsecurity);
-extern int (*original___mkfifo_extended)(const char *path, uid_t uid,
-                                         gid_t gid, int mode, void *xsecurity);
+extern int (*original___mkfifo_extended)(const char *path, uid_t uid, gid_t gid,
+                                         int mode, void *xsecurity);
 extern int replaced___mkfifo_extended(const char *path, uid_t uid, gid_t gid,
                                       int mode, void *xsecurity);
 extern int (*original___lchown)(const char *path, uid_t uid, gid_t gid);
 extern int replaced___lchown(const char *path, uid_t uid, gid_t gid);
 extern int (*original___setattrlist)(const char *path,
                                      struct attrlist *attrList, void *attrBuf,
-                                     size_t attrBufSize,
-                                     unsigned int options);
+                                     size_t attrBufSize, unsigned int options);
 extern int replaced___setattrlist(const char *path, struct attrlist *attrList,
                                   void *attrBuf, size_t attrBufSize,
                                   unsigned int options);
@@ -884,8 +883,8 @@ extern int (*original_proc_pidinfo)(int pid, int flavor, uint64_t arg,
                                     void *buffer, int buffersize);
 extern int replaced_proc_pidinfo(int pid, int flavor, uint64_t arg,
                                  void *buffer, int buffersize);
-extern int (*original_proc_pidfdinfo)(int pid, int fd, int flavor,
-                                      void *buffer, int buffersize);
+extern int (*original_proc_pidfdinfo)(int pid, int fd, int flavor, void *buffer,
+                                      int buffersize);
 extern int replaced_proc_pidfdinfo(int pid, int fd, int flavor, void *buffer,
                                    int buffersize);
 extern int (*original_proc_pidfileportinfo)(int pid, uint32_t fileport,

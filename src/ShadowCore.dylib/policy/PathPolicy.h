@@ -19,7 +19,7 @@
 #ifndef AT_SYMLINK_NOFOLLOW_ANY
 #define AT_SYMLINK_NOFOLLOW_ANY 0x0800
 #endif
-#define SHDW_IS_DIR_REMOVAL(flags) \
+#define SHDW_IS_DIR_REMOVAL(flags)                                             \
   ((flags) != 0 && ((flags) & ~(AT_REMOVEDIR | AT_REMOVEDIR_DATALESS)) == 0)
 
 typedef enum {
@@ -51,7 +51,8 @@ BOOL shdw_at_path_denied(int dirfd, const char *pathname);
 
 // Overlong create operands must reach the kernel for its validation order.
 BOOL shdw_create_path_overlong(const char *pathname);
-// -1: hidden non-directory ancestor, 1: forward overlong operand, 0: normal policy.
+// -1: hidden non-directory ancestor, 1: forward overlong operand, 0: normal
+// policy.
 int shdw_at_create_path_length(int dirfd, const char *pathname);
 
 // Create destinations also hide a hidden non-directory intermediate parent.
@@ -66,7 +67,7 @@ BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags);
 #endif
 // Attrlist options use FSOPT_*; preserve dirfd and copyin validation order.
 BOOL shdw_at_attrlist_path_denied(int dirfd, const char *pathname,
-                                   unsigned long options, BOOL bundle_exempt);
+                                  unsigned long options, BOOL bundle_exempt);
 
 // Operand to submit in place of a denied rename or create-destination one, so
 // the kernel keeps its validation order: "" (absent), or under a read-only
@@ -92,7 +93,8 @@ static inline int shdw_submit_dirfd(int dirfd, const char *pathname,
   return submit != pathname && pathname[0] == '/' ? AT_FDCWD : dirfd;
 }
 
-// Fault-safe Darwin copyinstr-shaped copy/validation; returns 0, EFAULT, or ENAMETOOLONG.
+// Fault-safe Darwin copyinstr-shaped copy/validation; returns 0, EFAULT, or
+// ENAMETOOLONG.
 int shdw_copy_path(const char *path, char *copy);
 int shdw_symlink_target_error(const char *target);
 
@@ -216,7 +218,8 @@ shdw_post_verdict_t shdw_at_post_verify(int dirfd, const char *pathname);
 shdw_post_verdict_t shdw_at_post_verify_match(int dirfd, const char *pathname,
                                               uint64_t answered_dev,
                                               uint64_t answered_ino);
-shdw_post_verdict_t shdw_at_post_verify_match_legacy(int dirfd, const char *pathname,
+shdw_post_verdict_t shdw_at_post_verify_match_legacy(int dirfd,
+                                                     const char *pathname,
                                                      uint64_t answered_dev,
                                                      uint32_t answered_ino);
 

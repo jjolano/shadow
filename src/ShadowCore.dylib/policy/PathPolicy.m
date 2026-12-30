@@ -319,8 +319,8 @@ BOOL shdw_returned_path_hidden(const char *path) {
   int saved_errno = errno;
   BOOL hidden = NO;
   if (!shdw_path_is_main_bundle_exempt(path)) {
-    hidden = shdw_resolved_spelling_hidden(path) ||
-             [_shadow isCPathRestricted:path];
+    hidden =
+        shdw_resolved_spelling_hidden(path) || [_shadow isCPathRestricted:path];
   }
   errno = saved_errno;
   return hidden;
@@ -441,7 +441,9 @@ BOOL shdw_path_ruleset_denied_nofollow(const char *path) {
       @autoreleasepool {
         NSString *entry = [NSString stringWithUTF8String:resolved];
         denied = entry && [_shadow isPathRestricted:entry
-                                             options:@{kShadowRestrictionNoFollow : @YES}];
+                                            options:@{
+                                              kShadowRestrictionNoFollow : @YES
+                                            }];
       }
     }
     errno = saved_errno;
@@ -451,13 +453,17 @@ BOOL shdw_path_ruleset_denied_nofollow(const char *path) {
   @autoreleasepool {
     NSString *p = [NSString stringWithUTF8String:path];
     denied = p && [_shadow isPathRestricted:p
-                                    options:@{kShadowRestrictionNoFollow : @YES}];
+                                    options:@{
+                                      kShadowRestrictionNoFollow : @YES
+                                    }];
     if (!denied) {
       const char *resolved = shdw_path_parent_spelling(path);
       if (resolved) {
         NSString *entry = [NSString stringWithUTF8String:resolved];
         denied = entry && [_shadow isPathRestricted:entry
-                                             options:@{kShadowRestrictionNoFollow : @YES}];
+                                            options:@{
+                                              kShadowRestrictionNoFollow : @YES
+                                            }];
       }
     }
   }
@@ -775,9 +781,7 @@ BOOL shdw_path_is_external_hidden_metadata(const char *path) {
     }
     char target[PATH_MAX];
     ssize_t tn = -1;
-    SHADOW_INTERNAL_SCOPE {
-      tn = readlink(cur, target, sizeof(target) - 1);
-    }
+    SHADOW_INTERNAL_SCOPE { tn = readlink(cur, target, sizeof(target) - 1); }
     if (tn <= 0 || tn >= (ssize_t)(sizeof(target) - 1)) {
       break;
     }
@@ -940,7 +944,8 @@ BOOL shdw_path_post_hidden(const char *path) {
 // contradictory instead of admitting.
 static shdw_post_verdict_t
 shdw_at_post_verify_impl(int dirfd, const char *pathname, uint64_t answered_dev,
-                         uint64_t answered_ino, BOOL match_identity, BOOL legacy) {
+                         uint64_t answered_ino, BOOL match_identity,
+                         BOOL legacy) {
   if (!pathname || !pathname[0])
     return SHDW_POST_ADMIT;
   int saved_errno = errno;
@@ -960,9 +965,10 @@ shdw_at_post_verify_impl(int dirfd, const char *pathname, uint64_t answered_dev,
     if (fcntl(fd, F_GETPATH, canon) != -1 && fstat(fd, &sb) == 0) {
       if (shdw_resolved_spelling_hidden(canon)) {
         verdict = SHDW_POST_DENY_HIDDEN;
-      } else if (match_identity && ((uint64_t)sb.st_dev != answered_dev ||
-                                    (legacy ? (uint32_t)sb.st_ino != answered_ino
-                                            : (uint64_t)sb.st_ino != answered_ino))) {
+      } else if (match_identity &&
+                 ((uint64_t)sb.st_dev != answered_dev ||
+                  (legacy ? (uint32_t)sb.st_ino != answered_ino
+                          : (uint64_t)sb.st_ino != answered_ino))) {
         // The re-opened object is not the answered one: the entry
         // moved between the samples (atomic-swap flipper). Admitting
         // would hand back the previous occupant's identity; denying
@@ -999,7 +1005,8 @@ shdw_post_verdict_t shdw_at_post_verify_match(int dirfd, const char *pathname,
   return shdw_at_post_verify_impl(dirfd, pathname, answered_dev, answered_ino,
                                   YES, NO);
 }
-shdw_post_verdict_t shdw_at_post_verify_match_legacy(int dirfd, const char *pathname,
+shdw_post_verdict_t shdw_at_post_verify_match_legacy(int dirfd,
+                                                     const char *pathname,
                                                      uint64_t answered_dev,
                                                      uint32_t answered_ino) {
   return shdw_at_post_verify_impl(dirfd, pathname, answered_dev, answered_ino,
@@ -1313,8 +1320,9 @@ int shdw_copy_path(const char *target, char *copy) {
     if (size > PATH_MAX - offset)
       size = PATH_MAX - offset;
     vm_size_t copied = 0;
-    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)address,
-        (vm_size_t)size, (vm_address_t)(uintptr_t)(copy + offset), &copied);
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)address, (vm_size_t)size,
+        (vm_address_t)(uintptr_t)(copy + offset), &copied);
     if (kr != KERN_SUCCESS || copied != size) {
       result = EFAULT;
       break;
@@ -1402,7 +1410,8 @@ static BOOL shdw_at_path_create_denied_impl(int dirfd, const char *pathname,
       return NO;
   } else {
     char base[PATH_MAX];
-    if (shdw_resolve_dirfd_path(dirfd, pathname, base, sizeof(base)) != SHADW_DIRFD_OK)
+    if (shdw_resolve_dirfd_path(dirfd, pathname, base, sizeof(base)) !=
+        SHADW_DIRFD_OK)
       return NO;
     int n = snprintf(full, sizeof(full), "%s/%s", base, pathname);
     if (n <= 0 || (size_t)n >= sizeof(full))
@@ -1477,9 +1486,10 @@ static BOOL shdw_at_metadata_path_denied_impl(int dirfd, const char *pathname,
     }
   }
   errno = denied ? ENOENT : saved_errno;
-  return symlink ? denied :
-      (nofollow_final ? shdw_at_path_create_denied_nofollow(dirfd, pathname)
-                      : shdw_at_path_create_denied(dirfd, pathname));
+  return symlink ? denied
+                 : (nofollow_final
+                        ? shdw_at_path_create_denied_nofollow(dirfd, pathname)
+                        : shdw_at_path_create_denied(dirfd, pathname));
 }
 
 BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags) {
@@ -1487,15 +1497,15 @@ BOOL shdw_at_metadata_path_denied(int dirfd, const char *pathname, int flags) {
 }
 
 BOOL shdw_at_attrlist_path_denied(int dirfd, const char *pathname,
-                                   unsigned long options, BOOL bundle_exempt) {
+                                  unsigned long options, BOOL bundle_exempt) {
   if (!pathname)
     return NO;
   char first;
   vm_size_t copied = 0;
   int saved_errno = errno;
-  kern_return_t kr = vm_read_overwrite(mach_task_self(),
-      (vm_address_t)(uintptr_t)pathname, 1,
-      (vm_address_t)(uintptr_t)&first, &copied);
+  kern_return_t kr =
+      vm_read_overwrite(mach_task_self(), (vm_address_t)(uintptr_t)pathname, 1,
+                        (vm_address_t)(uintptr_t)&first, &copied);
   errno = saved_errno;
   if (kr != KERN_SUCCESS || copied != 1 || !first)
     return NO;
@@ -1515,8 +1525,8 @@ BOOL shdw_at_attrlist_path_denied(int dirfd, const char *pathname,
   }
   if (bundle_exempt && shdw_at_path_bundle_exempt(dirfd, copy))
     return NO;
-  return shdw_at_metadata_path_denied_impl(dirfd, copy,
-      (options & FSOPT_NOFOLLOW_ANY) ? AT_SYMLINK_NOFOLLOW_ANY : 0,
+  return shdw_at_metadata_path_denied_impl(
+      dirfd, copy, (options & FSOPT_NOFOLLOW_ANY) ? AT_SYMLINK_NOFOLLOW_ANY : 0,
       (options & (FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)) != 0);
 }
 
@@ -1582,7 +1592,8 @@ int shdw_at_create_path_length(int dirfd, const char *pathname) {
 }
 
 BOOL shdw_at_path_denied_nofollow_positive(int dirfd, const char *pathname) {
-  if (!pathname || !pathname[0] || !shdw_path_is_terminal_directory_form(pathname))
+  if (!pathname || !pathname[0] ||
+      !shdw_path_is_terminal_directory_form(pathname))
     return shdw_at_path_denied_nofollow(dirfd, pathname);
 
   int saved_errno = errno;
@@ -1592,7 +1603,8 @@ BOOL shdw_at_path_denied_nofollow_positive(int dirfd, const char *pathname) {
       return NO;
   } else {
     char parent[PATH_MAX];
-    if (shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent)) != SHADW_DIRFD_OK)
+    if (shdw_resolve_dirfd_path(dirfd, pathname, parent, sizeof(parent)) !=
+        SHADW_DIRFD_OK)
       return shdw_at_path_denied_nofollow(dirfd, pathname);
     int n = snprintf(full, sizeof(full), "%s/%s", parent, pathname);
     if (n <= 0 || (size_t)n >= sizeof(full))
@@ -1614,7 +1626,9 @@ BOOL shdw_at_path_denied_nofollow_positive(int dirfd, const char *pathname) {
     @autoreleasepool {
       NSString *path = [NSString stringWithUTF8String:full];
       hidden = path && [_shadow isPathRestricted:path
-                                     options:@{kShadowRestrictionNoFollow : @YES}];
+                                         options:@{
+                                           kShadowRestrictionNoFollow : @YES
+                                         }];
     }
   }
   errno = hidden ? ENOENT : saved_errno;
@@ -1680,9 +1694,8 @@ int shdw_at_path_mkdir_denied_errno(int dirfd, const char *pathname) {
         // Preserve native ENOTDIR only for a visible non-directory parent
         // (e.g. a genuine regular-file dirfd). A hidden/ruleset-denied
         // parent's type must stay hidden: ENOENT.
-        BOOL parentHidden =
-            shdw_path_is_external_hidden_metadata(full) ||
-            shdw_path_ruleset_denied_nofollow(full);
+        BOOL parentHidden = shdw_path_is_external_hidden_metadata(full) ||
+                            shdw_path_ruleset_denied_nofollow(full);
         result = parentHidden ? ENOENT : ENOTDIR;
       }
     }

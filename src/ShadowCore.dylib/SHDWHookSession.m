@@ -302,19 +302,19 @@ void SHDWRebindForgetRange(uintptr_t base, uintptr_t end) {
 uint32_t SHDWRebindRepairSlots(void) {
   pthread_mutex_lock(&gSHDWRebindSlotsLock);
   uint32_t count = __atomic_load_n(&gSHDWRebindSlots.count, __ATOMIC_ACQUIRE);
-  if(count > gSHDWRebindSlots.count) {
+  if (count > gSHDWRebindSlots.count) {
     count = gSHDWRebindSlots.count;
   }
   uint32_t repaired = 0;
-  for(uint32_t i = 0; i < count; i++) {
+  for (uint32_t i = 0; i < count; i++) {
     uintptr_t start = gSHDWRebindSlots.slot[i].start;
     uintptr_t expected = gSHDWRebindSlots.slot[i].expected;
-    if(!start || !expected) {
+    if (!start || !expected) {
       continue;
     }
     // Writable import slots take the fast inline path; a classic bind slot
     // in a __DATA_CONST page needs the protection-aware writer.
-    if(__atomic_load_n((uintptr_t*)start, __ATOMIC_ACQUIRE) == expected) {
+    if (__atomic_load_n((uintptr_t *)start, __ATOMIC_ACQUIRE) == expected) {
       continue;
     }
     repaired += SHDWRebindRepairOneSlot(start, expected);
