@@ -23,17 +23,10 @@ static BOOL shdw_freeRASP_isEncryptedBinary(void) {
 //   * natural (always on): mach_msg marker filter + /.file + cfprefsd path
 //     hiding + generic syscall policy (prepare_preferences forces
 //     SHDWUniversalSyscallID). Stock-shaped answers, no verdict forcing.
-//   * aggressive only: isEncryptedBinary forced YES + privilegedAccess
-//     (threat ordinal 1), hooks/runtimeManipulation (3) and unofficialStore
-//     (11) delivery suppression. These override a detector verdict rather
-//     than shaping the environment, so they stay opt-in. A/B basis:
-//     privilegedAccess/unofficialStore fail on the natural lane, so their
-//     suppression is load-bearing; 9.0.0's improved hook detection also fires
-//     hooks on that lane. The isEncryptedBinary force is
-//     unobservable in-harness (appIntegrity is clean on BOTH lanes) because the
-//     runner is ad-hoc-signed: a genuine encryption check passes vacuously
-//     there, while the force is exactly what matters for a sideloaded
-//     store-signed app. Kept — removal is not supported by that result.
+//   * aggressive only: isEncryptedBinary forced YES and unofficialStore
+//     (threat ordinal 11) delivery suppression. These override a detector
+//     verdict rather than shaping the environment, so they stay opt-in.
+//     privilegedAccess and hooks pass naturally and are not suppressed.
 typedef struct {
     uint8_t uuid[16];
     uint32_t encryptedBinaryOffset;
@@ -41,8 +34,6 @@ typedef struct {
     uint32_t deliverOffset;
     uint8_t deliverPrologue[8];
     uint32_t threatOrdinalOffset;
-    uint32_t privilegedAccessOrdinal;
-    uint32_t hooksOrdinal;
     uint32_t unofficialStoreOrdinal;
 } shdw_freeRASP_version_t;
 
@@ -57,8 +48,6 @@ static const shdw_freeRASP_version_t shdw_freeRASP_versions[] = {
         .deliverOffset = 0x3d534,
         .deliverPrologue = { 0xff, 0x03, 0x01, 0xd1, 0xf6, 0x57, 0x01, 0xa9 },
         .threatOrdinalOffset = 0x38,
-        .privilegedAccessOrdinal = 1,
-        .hooksOrdinal = 3,
         .unofficialStoreOrdinal = 11,
     },
     {   // TalsecRuntime 9.0.0
@@ -71,8 +60,6 @@ static const shdw_freeRASP_version_t shdw_freeRASP_versions[] = {
         .deliverOffset = 0x609c4,
         .deliverPrologue = { 0xff, 0x03, 0x01, 0xd1, 0xf6, 0x57, 0x01, 0xa9 },
         .threatOrdinalOffset = 0x38,
-        .privilegedAccessOrdinal = 1,
-        .hooksOrdinal = 3,
         .unofficialStoreOrdinal = 11,
     },
 };
@@ -165,21 +152,18 @@ static BOOL shdw_adapter_freerasp_hides_path(NSString* path) {
 }
 
 // Version row selected by the deliver install; supplies the threat-ordinal
-// location and the aggressive-mode suppressed ordinals.
+// location and the aggressive-mode suppressed ordinal.
 static const shdw_freeRASP_version_t* shdw_freeRASP_deliverVersion = NULL;
 static void (*shdw_freeRASP_origDeliver)(void* threat, void* a1, void* a2) = NULL;
 
 // Threat-delivery function (per-version offset in the table above): dequeues
 // a SecurityThreat and invokes the app's handler. Aggressive mode suppresses
-// the aggregate jailbreak (privilegedAccess), hooks/runtimeManipulation and
-// unofficialStore verdicts.
+// the unofficialStore verdict.
 static void shdw_freeRASP_deliver(void* threat, void* a1, void* a2) {
     const shdw_freeRASP_version_t* version = shdw_freeRASP_deliverVersion;
     if(threat && shdw_detector_aggressive && version) {
         unsigned ordinal = (unsigned)*((unsigned char*)threat + version->threatOrdinalOffset);
-        if(ordinal == version->privilegedAccessOrdinal ||
-           ordinal == version->hooksOrdinal ||
-           ordinal == version->unofficialStoreOrdinal) {
+        if(ordinal == version->unofficialStoreOrdinal) {
             return;  // drop: do not deliver to the handler
         }
     }
