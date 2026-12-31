@@ -144,10 +144,58 @@ assert "replaced_mach_vm_copy" in syscall_source and \
        '"mach_vm_copy"' in syscall_source and '"_mach_vm_copy"' in syscall_source, \
     "syscall.x must install the mach_vm_copy publication hook"
 copy_hook = brace_body(syscall_source, "static kern_return_t replaced_mach_vm_copy(\n    vm_map_t target_task")
-assert "shdw_svc_scan_icache_range(" in copy_hook, \
-    "mach_vm_copy must scan the copied executable target range"
+assert "shdw_svc_scan_icache_range(" in copy_hook and \
+       "original_mach_vm_copy(target_task, source_address, size, dest_address)" in copy_hook and \
+       "dest_address" in copy_hook, \
+    "mach_vm_copy must copy source->dest and scan the destination range"
 assert 'if(strcmp(name, "mach_vm_copy") == 0)' in syscall_source, \
     "dlsym policy must expose the mach_vm_copy replacement"
+for vm_symbol in ("mach_vm_allocate", "mach_vm_deallocate", "vm_map",
+                  "vm_remap", "vm_copy", "vm_allocate", "vm_deallocate"):
+    assert f"replaced_{vm_symbol}" in syscall_source and \
+           f'"{vm_symbol}"' in syscall_source and \
+           f'"_{vm_symbol}"' in syscall_source, \
+        f"syscall.x must install the {vm_symbol} publication hook"
+    assert f'if(strcmp(name, "{vm_symbol}") == 0)' in syscall_source, \
+        f"dlsym policy must expose the {vm_symbol} replacement"
+vm_map_hook = brace_body(syscall_source,
+                         "static kern_return_t replaced_vm_map(\n    vm_map_t target_task")
+assert "original_vm_map(" in vm_map_hook and \
+       "shdw_svc_jit_protect_after(" in vm_map_hook and \
+       "cur_protection & VM_PROT_EXECUTE" in vm_map_hook, \
+    "vm_map must scan executable mapped ranges after return"
+vm_remap_hook = brace_body(
+    syscall_source,
+    "static kern_return_t replaced_vm_remap(\n    vm_map_t target_task")
+assert "original_vm_remap(" in vm_remap_hook and \
+       "shdw_svc_scan_remap_result(" in vm_remap_hook, \
+    "vm_remap must track and scan executable remapped ranges"
+vm_copy_hook = brace_body(
+    syscall_source,
+    "static kern_return_t replaced_vm_copy(\n    vm_map_t target_task")
+assert "original_vm_copy(" in vm_copy_hook and \
+       "shdw_svc_scan_icache_range(" in vm_copy_hook and \
+       "dest_address" in vm_copy_hook, \
+    "vm_copy must scan the copied target range"
+for dealloc_symbol, hook in (
+    ("mach_vm_deallocate",
+     "static kern_return_t replaced_mach_vm_deallocate(\n    vm_map_t target_task"),
+    ("vm_deallocate",
+     "static kern_return_t replaced_vm_deallocate(\n    vm_map_t target_task"),
+):
+    dealloc_hook = brace_body(syscall_source, hook)
+    assert "shdw_svc_untrack_result(" in dealloc_hook, \
+        f"{dealloc_symbol} must untrack freed JIT ranges"
+for alloc_symbol, hook in (
+    ("mach_vm_allocate",
+     "static kern_return_t replaced_mach_vm_allocate(\n    vm_map_t target_task"),
+    ("vm_allocate",
+     "static kern_return_t replaced_vm_allocate(\n    vm_map_t target_task"),
+):
+    alloc_hook = brace_body(syscall_source, hook)
+    assert "shdw_jit_mmap_in_progress++" in alloc_hook and \
+           "shdw_jit_mmap_in_progress--" in alloc_hook, \
+        f"{alloc_symbol} must keep nested mapping hooks deduped"
 assert len(re.findall(r"hookFunction:\s*sym_mach_vm_map_trap", syscall_source)) == 1, \
     "kernelrpc mach_vm_map trap must be entrypoint-hooked for direct callers"
 assert "replaced_kernelrpc_mach_vm_allocate_trap" in syscall_source and \
