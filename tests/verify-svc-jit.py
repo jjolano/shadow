@@ -96,9 +96,14 @@ assert "replaced_mach_vm_protect_imports" in import_guard_source and \
 assert "replaced_kernelrpc_mach_vm_protect_trap_imports" in import_guard_source and \
        'shdw_kernelrpc_mach_vm_protect_trap_replacement' in syscall_source, \
     "raw kernelrpc mach_vm_protect trap must be hooked and exposed to dlsym"
+assert "replaced_kernelrpc_mach_vm_protect_imports" in import_guard_source and \
+       'shdw_kernelrpc_mach_vm_protect_replacement' in syscall_source, \
+    "raw kernelrpc mach_vm_protect fallback must be hooked and exposed to dlsym"
 assert "SHDW_IMPORT_MACH_GUARD_SYMBOL" in Path(
     ROOT / "src/ShadowCore.dylib/hooks/Universal/RebindRepair.x"
 ).read_text() and "SHDW_IMPORT_KERNELRPC_GUARD_SYMBOL" in Path(
+    ROOT / "src/ShadowCore.dylib/hooks/Universal/RebindRepair.x"
+).read_text() and "SHDW_IMPORT_KERNELRPC_PROTECT_GUARD_SYMBOL" in Path(
     ROOT / "src/ShadowCore.dylib/hooks/Universal/RebindRepair.x"
 ).read_text(), \
     "repair pass 1 must prioritize all import-slot guard symbols"
@@ -180,13 +185,60 @@ assert "shdw_svc_scan_icache_range(" in copy_hook and \
 assert 'if(strcmp(name, "mach_vm_copy") == 0)' in syscall_source, \
     "dlsym policy must expose the mach_vm_copy replacement"
 for vm_symbol in ("mach_vm_allocate", "mach_vm_deallocate", "vm_map",
-                  "vm_remap", "vm_copy", "vm_allocate", "vm_deallocate"):
+                  "vm_map_64", "vm_remap", "vm_copy", "vm_allocate",
+                  "vm_deallocate"):
     assert f"replaced_{vm_symbol}" in syscall_source and \
            f'"{vm_symbol}"' in syscall_source and \
            f'"_{vm_symbol}"' in syscall_source, \
         f"syscall.x must install the {vm_symbol} publication hook"
     assert f'if(strcmp(name, "{vm_symbol}") == 0)' in syscall_source, \
         f"dlsym policy must expose the {vm_symbol} replacement"
+for raw_vm_symbol in ("_kernelrpc_mach_vm_map", "_kernelrpc_vm_map",
+                      "_kernelrpc_vm_remap", "_kernelrpc_mach_vm_allocate",
+                      "_kernelrpc_mach_vm_deallocate"):
+    assert f"replaced{raw_vm_symbol}" in syscall_source and \
+           f'"{raw_vm_symbol}"' in syscall_source and \
+           f'"_{raw_vm_symbol}"' in syscall_source, \
+        f"syscall.x must install the raw {raw_vm_symbol} publication hook"
+    assert f'if(strcmp(name, "{raw_vm_symbol}") == 0)' in syscall_source, \
+        f"dlsym policy must expose the {raw_vm_symbol} replacement"
+    assert f"hookFunction:sym{raw_vm_symbol}" in syscall_source, \
+        f"{raw_vm_symbol} must be entrypoint-hooked for direct callers"
+vm_map_64_hook = brace_body(
+    syscall_source,
+    "static kern_return_t replaced_vm_map_64(\n    vm_map_t target_task")
+assert "original_vm_map_64(" in vm_map_64_hook and \
+       "shdw_svc_scan_remap_result(" in vm_map_64_hook, \
+    "vm_map_64 must track and scan executable mapped ranges"
+for raw_map_symbol, raw_map_hook in (
+    ("_kernelrpc_vm_map",
+     "static kern_return_t replaced_kernelrpc_vm_map(\n    vm_map_t target_task"),
+    ("_kernelrpc_mach_vm_map",
+     "static kern_return_t replaced_kernelrpc_mach_vm_map(\n    vm_map_t target_task"),
+):
+    body = brace_body(syscall_source, raw_map_hook)
+    assert f"original{raw_map_symbol}(" in body and \
+           "shdw_svc_scan_remap_result(" in body, \
+        f"{raw_map_symbol} must track and scan executable mapped ranges"
+raw_vm_remap_hook = brace_body(
+    syscall_source,
+    "static kern_return_t replaced_kernelrpc_vm_remap(\n    vm_map_t target_task")
+assert "original_kernelrpc_vm_remap(" in raw_vm_remap_hook and \
+       "shdw_svc_scan_remap_result(" in raw_vm_remap_hook, \
+    "_kernelrpc_vm_remap must track and scan executable remapped ranges"
+for raw_alloc_symbol in ("_kernelrpc_mach_vm_allocate",
+                         "_kernelrpc_mach_vm_deallocate"):
+    raw_body = brace_body(
+        syscall_source,
+        f"static kern_return_t replaced{raw_alloc_symbol}(\n"
+        "    mach_port_name_t target")
+    if raw_alloc_symbol.endswith("_deallocate"):
+        assert "shdw_svc_untrack_result(" in raw_body, \
+            f"{raw_alloc_symbol} must untrack freed JIT ranges"
+    else:
+        assert "shdw_jit_mmap_in_progress++" in raw_body and \
+               "shdw_jit_mmap_in_progress--" in raw_body, \
+            f"{raw_alloc_symbol} must keep nested mapping hooks deduped"
 vm_map_hook = brace_body(syscall_source,
                          "static kern_return_t replaced_vm_map(\n    vm_map_t target_task")
 assert "original_vm_map(" in vm_map_hook and \

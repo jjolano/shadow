@@ -172,6 +172,7 @@ static inline const char *shdw_libc_try_rewrite(const char *pathname) {
 #define SHDW_IMPORT_GUARD_SYMBOL "vm_protect"
 #define SHDW_IMPORT_MACH_GUARD_SYMBOL "mach_vm_protect"
 #define SHDW_IMPORT_KERNELRPC_GUARD_SYMBOL "_kernelrpc_mach_vm_protect_trap"
+#define SHDW_IMPORT_KERNELRPC_PROTECT_GUARD_SYMBOL "_kernelrpc_mach_vm_protect"
 
 // private symbols
 #import "../../../vendor/apple/codesign.h"
@@ -572,6 +573,7 @@ void shdw_svc_jit_dispatch_leave(void);
 void *shdw_vm_protect_replacement(void);
 void *shdw_mach_vm_protect_replacement(void);
 void *shdw_kernelrpc_mach_vm_protect_trap_replacement(void);
+void *shdw_kernelrpc_mach_vm_protect_replacement(void);
 // Anti-fishhook write guard shared by the Mach vm_protect hooks and the
 // POSIX mprotect/syscall lanes. Returns KERN_PROTECTION_FAILURE (and trips
 // escalation + queues slot repair) when an external write grant targets a

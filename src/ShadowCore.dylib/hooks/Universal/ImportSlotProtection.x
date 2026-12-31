@@ -7,6 +7,9 @@ extern kern_return_t mach_vm_protect(vm_map_t target_task,
                                      mach_vm_size_t size,
                                      boolean_t set_maximum,
                                      vm_prot_t new_protection);
+extern kern_return_t _kernelrpc_mach_vm_protect(
+    mach_port_name_t target, mach_vm_address_t address, mach_vm_size_t size,
+    boolean_t set_maximum, vm_prot_t new_protection);
 extern kern_return_t _kernelrpc_mach_vm_protect_trap(
     mach_port_name_t target, mach_vm_address_t address, mach_vm_size_t size,
     boolean_t set_maximum, vm_prot_t new_protection);
@@ -15,6 +18,7 @@ static _Atomic BOOL shdw_import_guard_active;
 static _Atomic BOOL shdw_vm_protect_hook_installed;
 static _Atomic BOOL shdw_mach_vm_protect_hook_installed;
 static _Atomic BOOL shdw_kernelrpc_mach_vm_protect_trap_hook_installed;
+static _Atomic BOOL shdw_kernelrpc_mach_vm_protect_hook_installed;
 
 // Slot cells live on pages that are writable at install time or made
 // copy-on-write temporarily; at rest __DATA_CONST slots are read-only. A
@@ -87,6 +91,9 @@ static kern_return_t (*original_vm_protect_imports)(vm_map_t, vm_address_t,
 static kern_return_t (*original_mach_vm_protect_imports)(
     vm_map_t, mach_vm_address_t, mach_vm_size_t, boolean_t, vm_prot_t);
 static kern_return_t (*original_kernelrpc_mach_vm_protect_trap_imports)(
+    mach_port_name_t, mach_vm_address_t, mach_vm_size_t, boolean_t,
+    vm_prot_t);
+static kern_return_t (*original_kernelrpc_mach_vm_protect_imports)(
     mach_port_name_t, mach_vm_address_t, mach_vm_size_t, boolean_t,
     vm_prot_t);
 
@@ -260,6 +267,53 @@ static kern_return_t replaced_kernelrpc_mach_vm_protect_trap_imports(
     return result;
 }
 
+static kern_return_t replaced_kernelrpc_mach_vm_protect_imports(
+    mach_port_name_t target, mach_vm_address_t address, mach_vm_size_t size,
+    boolean_t setMaximum, vm_prot_t protection) {
+    BOOL outer = shdw_svc_jit_dispatch_enter();
+
+    if(!outer) {
+        kern_return_t result = original_kernelrpc_mach_vm_protect_imports
+            ? original_kernelrpc_mach_vm_protect_imports(
+                  target, address, size, setMaximum, protection)
+            : KERN_FAILURE;
+        shdw_svc_jit_dispatch_leave();
+        return result;
+    }
+
+    BOOL external = isCallerExternal();
+    kern_return_t guard = shdw_import_slot_guard(
+        external, (task_t)target, (uint64_t)address, (uint64_t)size,
+        setMaximum, protection);
+    if(guard != KERN_SUCCESS) {
+        shdw_svc_jit_dispatch_leave();
+        return guard;
+    }
+
+#if defined(__arm64__)
+    shdw_svc_jit_transition_t transition = shdw_vm_protect_transition_before(
+        external, (task_t)target, (uint64_t)address, (uint64_t)size,
+        setMaximum, protection);
+#endif
+
+    kern_return_t result =
+        original_kernelrpc_mach_vm_protect_imports
+        ? original_kernelrpc_mach_vm_protect_imports(
+              target, address, size, setMaximum, protection)
+        : KERN_FAILURE;
+
+#if defined(__arm64__)
+    if(result == KERN_SUCCESS &&
+       transition == SHDW_SVC_JIT_TRANSITION_SCAN_AFTER) {
+        shdw_vm_protect_transition_after((uint64_t)address, (uint64_t)size,
+                                         protection);
+    }
+#endif
+
+    shdw_svc_jit_dispatch_leave();
+    return result;
+}
+
 static BOOL shdw_install_vm_protect_hook(SHDWHookSession* hooks) {
     if(atomic_load_explicit(&shdw_vm_protect_hook_installed,
                             memory_order_acquire)) {
@@ -337,12 +391,22 @@ static BOOL shdw_install_kernelrpc_mach_vm_protect_trap_hook(
         &shdw_kernelrpc_mach_vm_protect_trap_hook_installed);
 }
 
+static BOOL shdw_install_kernelrpc_mach_vm_protect_hook(
+    SHDWHookSession* hooks) {
+    return shdw_install_mach_protect_export(
+        hooks, SHDW_IMPORT_KERNELRPC_PROTECT_GUARD_SYMBOL,
+        (void *)replaced_kernelrpc_mach_vm_protect_imports,
+        (void **)&original_kernelrpc_mach_vm_protect_imports,
+        &shdw_kernelrpc_mach_vm_protect_hook_installed);
+}
+
 void shdw_universal_vm_protect_transition_install(SHDWHookSession* hooks) {
 #if defined(__arm64__)
     if(hooks) {
         (void)shdw_install_vm_protect_hook(hooks);
         (void)shdw_install_mach_vm_protect_hook(hooks);
         (void)shdw_install_kernelrpc_mach_vm_protect_trap_hook(hooks);
+        (void)shdw_install_kernelrpc_mach_vm_protect_hook(hooks);
     }
 #else
     (void)hooks;
@@ -354,6 +418,7 @@ void shdw_universal_import_slot_protection(SHDWHookSession* hooks) {
     (void)shdw_install_vm_protect_hook(hooks);
     (void)shdw_install_mach_vm_protect_hook(hooks);
     (void)shdw_install_kernelrpc_mach_vm_protect_trap_hook(hooks);
+    (void)shdw_install_kernelrpc_mach_vm_protect_hook(hooks);
 }
 
 void *shdw_vm_protect_replacement(void) {
@@ -374,5 +439,12 @@ void *shdw_kernelrpc_mach_vm_protect_trap_replacement(void) {
     return atomic_load_explicit(&shdw_kernelrpc_mach_vm_protect_trap_hook_installed,
                                 memory_order_acquire)
         ? (void *)replaced_kernelrpc_mach_vm_protect_trap_imports
+        : NULL;
+}
+
+void *shdw_kernelrpc_mach_vm_protect_replacement(void) {
+    return atomic_load_explicit(&shdw_kernelrpc_mach_vm_protect_hook_installed,
+                                memory_order_acquire)
+        ? (void *)replaced_kernelrpc_mach_vm_protect_imports
         : NULL;
 }

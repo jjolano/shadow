@@ -470,7 +470,9 @@ void SHDWRebindRepairImage(SHDWHookSession* session, const void* imageHeader) {
                 strcmp(gSHDWRebindSpecs[i].name,
                        SHDW_IMPORT_MACH_GUARD_SYMBOL) == 0 ||
                 strcmp(gSHDWRebindSpecs[i].name,
-                       SHDW_IMPORT_KERNELRPC_GUARD_SYMBOL) == 0;
+                       SHDW_IMPORT_KERNELRPC_GUARD_SYMBOL) == 0 ||
+                strcmp(gSHDWRebindSpecs[i].name,
+                       SHDW_IMPORT_KERNELRPC_PROTECT_GUARD_SYMBOL) == 0;
             if((pass == 0) != isGuard) {
                 continue;
             }
