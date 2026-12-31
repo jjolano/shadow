@@ -18,6 +18,8 @@ source = SOURCE.read_text()
 
 
 shared_cache = brace_body(source, "static BOOL shdw_svc_image_in_shared_cache(")
+prog_header = brace_body(source, "static const struct mach_header* shdw_svc_prog_header(")
+prog_path = brace_body(source, "static const char* shdw_svc_prog_path(")
 path_in_bundle = brace_body(source, "static BOOL shdw_svc_path_in_main_bundle(")
 path_basename = brace_body(source, "static const char* shdw_svc_path_basename(")
 dependency_match = brace_body(source, "static BOOL shdw_svc_dependency_matches_path(")
@@ -34,6 +36,7 @@ install = brace_body(source, "void shdw_svc_patch_install(void)")
 assert anchor(skip, "shdw_svc_image_in_shared_cache(") < anchor(skip, "shdw_svc_path_in_main_bundle(")
 assert "/System/" not in skip and "/usr/" not in skip and "procursus" not in skip
 assert "weak_import" in source and "SHDW_SVC_SECTION_ISLANDS = 32" in source
+assert "_NSGetMachExecuteHeader()" in prog_header and "shdw_svc_prog_path(" in prog_path
 assert "shdw_svc_image_declared_by_main(" in skip
 assert anchor(skip, "shdw_is_shadow_runtime_image(") < anchor(skip, "return replaying")
 assert anchor(callback, "if(!mh || !shdw_svc_own_image || mh == shdw_svc_own_image)") < anchor(callback, "for(uint32_t")
@@ -412,10 +415,10 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="shadow-svc-self-image-") as tmp:
     test = Path(tmp) / "test.c"
     executable = Path(tmp) / "test"
-    test.write_text("\n".join([prefix, shared_cache, path_in_bundle,
-                               path_basename, dependency_match, declared_by_main,
-                               skip, addr_in_data, data_in_code, patch_image,
-                               callback, install, suffix]))
+    test.write_text("\n".join([prefix, shared_cache, prog_header, prog_path,
+                               path_in_bundle, path_basename, dependency_match,
+                               declared_by_main, skip, addr_in_data, data_in_code,
+                               patch_image, callback, install, suffix]))
     subprocess.run([
         os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
         str(test), "-o", str(executable),

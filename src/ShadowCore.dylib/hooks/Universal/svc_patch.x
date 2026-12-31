@@ -25,6 +25,7 @@
 #import "path_rewrite.h"
 
 #import <libkern/OSCacheControl.h>
+#import <crt_externs.h>
 #import <mach-o/loader.h>
 #import <pthread.h>
 #import <sys/event.h>
@@ -1055,13 +1056,34 @@ static BOOL shdw_svc_image_in_shared_cache(const struct mach_header* mh) {
 // The main executable's image name is the canonical app location on every
 // jailbreak layout (rootful, rootless, roothide). Deriving the bundle root
 // from dyld also avoids NSBundle's /var/jb alias and any vendor path lists.
+// Image 0 is not necessarily the app under systemhook injection, so resolve
+// the main executable header through dyld rather than assuming index 0.
+static const struct mach_header* shdw_svc_prog_header(void) {
+#if defined(__APPLE__)
+    return (const struct mach_header*)_NSGetMachExecuteHeader();
+#else
+    return _dyld_get_image_header(0);
+#endif
+}
+
+static const char* shdw_svc_prog_path(const struct mach_header* header) {
+    if(header) {
+        for(uint32_t i = 0; i < _dyld_image_count(); i++) {
+            if(_dyld_get_image_header(i) == header) {
+                return _dyld_get_image_name(i);
+            }
+        }
+    }
+    return _dyld_get_image_name(0);
+}
+
 static BOOL shdw_svc_path_in_main_bundle(const char* path) {
     static char root[1024];
     static size_t root_length;
     static BOOL initialized = NO;
 
     if(!initialized) {
-        const char* main_path = _dyld_get_image_name(0);
+        const char* main_path = shdw_svc_prog_path(shdw_svc_prog_header());
         if(main_path && main_path[0] == '/' &&
            strlen(main_path) < sizeof(root)) {
             strcpy(root, main_path);
@@ -1145,7 +1167,7 @@ static BOOL shdw_svc_image_declared_by_main(const char* path) {
         return NO;
     }
 
-    const struct mach_header* main_header = _dyld_get_image_header(0);
+    const struct mach_header* main_header = shdw_svc_prog_header();
     if(!main_header || main_header->magic != MH_MAGIC_64) {
         return NO;
     }
