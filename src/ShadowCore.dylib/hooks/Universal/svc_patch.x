@@ -2779,9 +2779,13 @@ static BOOL shdw_svc_jit_request_region(void *address, size_t size,
 
     // Executable transitions (mprotect/vm_protect/mach_vm_protect/raw
     // syscalls) are another publication path for mappings that predate
-    // install or came from an untracked raw mapping call; remember them for
-    // later JIT toggles.
-    shdw_svc_jit_track_range((void *)region_start, (size_t)region_size);
+    // install or came from an untracked raw mapping call; remember executable
+    // ranges for later JIT toggles. Non-executable ranges are retried once a
+    // protection transition makes them executable (or were already tracked
+    // when mapped with MAP_JIT).
+    if(info.protection & VM_PROT_EXECUTE) {
+        shdw_svc_jit_track_range((void *)region_start, (size_t)region_size);
+    }
 
     *out_start = start;
     *out_size = size;

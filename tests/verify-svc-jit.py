@@ -133,6 +133,35 @@ assert "replaced_kernelrpc_mach_vm_remap" in syscall_source and \
     "syscall.x must install the raw kernelrpc mach_vm_remap trap hook"
 assert len(re.findall(r"hookFunction:\s*sym_mach_vm_remap_trap", syscall_source)) == 1, \
     "kernelrpc mach_vm_remap trap must be entrypoint-hooked for direct callers"
+for remap_new_symbol, remap_new_signature in (
+    ("mach_vm_remap_new",
+     "static kern_return_t replaced_mach_vm_remap_new(\n    mach_port_name_t target"),
+    ("vm_remap_new",
+     "static kern_return_t replaced_vm_remap_new(\n    vm_map_t target_task"),
+):
+    assert f"replaced_{remap_new_symbol}" in syscall_source and \
+           f'"{remap_new_symbol}"' in syscall_source and \
+           f'"_{remap_new_symbol}"' in syscall_source, \
+        f"syscall.x must install the {remap_new_symbol} publication hook"
+    assert f'if(strcmp(name, "{remap_new_symbol}") == 0)' in syscall_source, \
+        f"dlsym policy must expose the {remap_new_symbol} replacement"
+    remap_new_hook = brace_body(syscall_source, remap_new_signature)
+    assert f"original_{remap_new_symbol}(" in remap_new_hook and \
+           "shdw_svc_scan_remap_result(" in remap_new_hook, \
+        f"{remap_new_symbol} must route through the remap publication scanner"
+for raw_remap_new in ("_kernelrpc_mach_vm_remap_new",
+                      "_kernelrpc_vm_remap_new"):
+    assert f"replaced{raw_remap_new}" in syscall_source and \
+           f'"{raw_remap_new}"' in syscall_source and \
+           f'"_{raw_remap_new}"' in syscall_source, \
+        f"syscall.x must install the raw {raw_remap_new} publication hook"
+    assert f'if(strcmp(name, "{raw_remap_new}") == 0)' in syscall_source, \
+        f"dlsym policy must expose the {raw_remap_new} replacement"
+assert len(re.findall(r"hookFunction:\s*sym_mach_vm_remap_new_trap",
+                      syscall_source)) == 1 and \
+       len(re.findall(r"hookFunction:\s*sym_vm_remap_new_trap",
+                      syscall_source)) == 1, \
+    "remap_new raw traps must be entrypoint-hooked for direct callers"
 remap_scan = brace_body(syscall_source, "static void shdw_svc_scan_remap_result(")
 assert "shdw_svc_jit_track_range(" in remap_scan and \
        "shdw_svc_jit_protect_after(" in remap_scan, \
@@ -250,6 +279,10 @@ assert 'if(strcmp(name, "sys_icache_invalidate") == 0)' in syscall_source, \
 request_region = brace_body(source, "static BOOL shdw_svc_jit_request_region(")
 assert "shdw_svc_jit_track_range(" in request_region, \
     "executable transition regions must enter the tracked JIT range table"
+assert "info.protection & VM_PROT_EXECUTE" in request_region and \
+       anchor(request_region, "info.protection & VM_PROT_EXECUTE") < \
+       anchor(request_region, "shdw_svc_jit_track_range("), \
+    "non-executable copies must not pollute the tracked JIT range table"
 jit_hook = brace_body(
     syscall_source,
     "static void replaced_pthread_jit_write_protect_np(int enabled) {",
