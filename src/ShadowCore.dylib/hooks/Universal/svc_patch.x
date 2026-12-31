@@ -64,6 +64,15 @@ extern kern_return_t mach_vm_allocate(vm_map_t target_task,
 extern kern_return_t mach_vm_deallocate(vm_map_t target_task,
                                         mach_vm_address_t address,
                                         mach_vm_size_t size);
+extern kern_return_t mach_vm_map(
+    vm_map_t target_task, mach_vm_address_t *address, mach_vm_size_t size,
+    mach_vm_offset_t mask, int flags, mem_entry_name_port_t object,
+    memory_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection,
+    vm_prot_t max_protection, vm_inherit_t inheritance);
+extern kern_return_t mach_vm_protect(vm_map_t target_task,
+                                     mach_vm_address_t address,
+                                     mach_vm_size_t size, boolean_t set_maximum,
+                                     vm_prot_t protection);
 
 // --- Natural-ENOENT rewrite (call-time path munging) ------------------------
 // Prototype: for read-only path syscalls denied by the policy, rewrite the
@@ -263,6 +272,99 @@ static int shdw_svc_raw_mmap(const uint64_t *args, uint64_t *out_result) {
 
     *out_result = (uint64_t)(uintptr_t)mapped;
     errno = caller_errno;
+    return -2;
+}
+
+// Raw Mach VM traps (x16 = negative trap number, svc #0x80) bypass the
+// syscall(2) and libc VM wrappers entirely. Emulate the three traps that can
+// publish or remove executable memory through the same guard/transition lanes
+// as the wrapper hooks, returning the kern_return_t in x0 via -2.
+static int shdw_svc_raw_mach_vm_map(uint64_t *saved) {
+    mach_port_name_t target = (mach_port_name_t)saved[0];
+    mach_vm_address_t *address = (mach_vm_address_t *)(uintptr_t)saved[1];
+    mach_vm_size_t size = (mach_vm_size_t)saved[2];
+    mach_vm_offset_t mask = (mach_vm_offset_t)saved[3];
+    int flags = (int)saved[4];
+    vm_prot_t protection = (vm_prot_t)saved[5];
+    int caller_errno = errno;
+
+    kern_return_t result = mach_vm_map(
+        (vm_map_t)target, address, size, mask, flags, MACH_PORT_NULL, 0, FALSE,
+        protection, VM_PROT_ALL, VM_INHERIT_DEFAULT);
+
+    if(result == KERN_SUCCESS && target == mach_task_self() && address &&
+       *address && (protection & VM_PROT_EXECUTE)) {
+        size_t span = shdw_svc_raw_page_round((size_t)size);
+        if(span) {
+            shdw_svc_jit_protect_after((void *)(uintptr_t)*address, span,
+                                       protection);
+        }
+    }
+
+    errno = caller_errno;
+    saved[0] = (uint64_t)result;
+    return -2;
+}
+
+static int shdw_svc_raw_mach_vm_protect(uint64_t *saved) {
+    mach_port_name_t target = (mach_port_name_t)saved[0];
+    mach_vm_address_t address = (mach_vm_address_t)saved[1];
+    mach_vm_size_t size = (mach_vm_size_t)saved[2];
+    boolean_t set_maximum = (boolean_t)saved[3];
+    vm_prot_t protection = (vm_prot_t)saved[4];
+    int caller_errno = errno;
+    BOOL outer = shdw_svc_jit_dispatch_enter();
+
+    if(!outer) {
+        kern_return_t result = mach_vm_protect((vm_map_t)target, address, size,
+                                               set_maximum, protection);
+        shdw_svc_jit_dispatch_leave();
+        errno = caller_errno;
+        saved[0] = (uint64_t)result;
+        return -2;
+    }
+
+    kern_return_t result = shdw_import_slot_guard(
+        YES, (task_t)target, (uint64_t)address, (uint64_t)size, set_maximum,
+        protection);
+    shdw_svc_jit_transition_t transition = SHDW_SVC_JIT_TRANSITION_NONE;
+
+    if(result == KERN_SUCCESS && target == mach_task_self() && !set_maximum) {
+        transition = shdw_svc_jit_protect_before(
+            (void *)(uintptr_t)address, (size_t)size, protection);
+        result = mach_vm_protect((vm_map_t)target, address, size, set_maximum,
+                                 protection);
+    } else if(result == KERN_SUCCESS) {
+        result = mach_vm_protect((vm_map_t)target, address, size, set_maximum,
+                                 protection);
+    }
+
+    if(result == KERN_SUCCESS &&
+       transition == SHDW_SVC_JIT_TRANSITION_SCAN_AFTER) {
+        shdw_svc_jit_protect_after((void *)(uintptr_t)address, (size_t)size,
+                                   protection);
+    }
+
+    shdw_svc_jit_dispatch_leave();
+    errno = caller_errno;
+    saved[0] = (uint64_t)result;
+    return -2;
+}
+
+static int shdw_svc_raw_mach_vm_deallocate(uint64_t *saved) {
+    mach_port_name_t target = (mach_port_name_t)saved[0];
+    mach_vm_address_t address = (mach_vm_address_t)saved[1];
+    mach_vm_size_t size = (mach_vm_size_t)saved[2];
+    int caller_errno = errno;
+
+    kern_return_t result = mach_vm_deallocate((vm_map_t)target, address, size);
+
+    if(result == KERN_SUCCESS && target == mach_task_self() && address && size) {
+        shdw_svc_jit_untrack_range((void *)(uintptr_t)address, (size_t)size);
+    }
+
+    errno = caller_errno;
+    saved[0] = (uint64_t)result;
     return -2;
 }
 
@@ -599,8 +701,20 @@ __attribute__((used, noinline)) static int
 shdw_svc_should_deny(uint64_t *saved, uintptr_t caller) {
     uint64_t selector = saved[16];
     // XNU dispatches negative trap selectors separately from BSD syscalls.
-    if((int32_t)selector < 0 || !shdw_caller_is_external((const void*)caller)) {
+    if(!shdw_caller_is_external((const void*)caller)) {
         return 0;
+    }
+    if((int32_t)selector < 0) {
+        switch((int32_t)selector) {
+            case -15:
+                return shdw_svc_raw_mach_vm_map(saved);
+            case -14:
+                return shdw_svc_raw_mach_vm_protect(saved);
+            case -12:
+                return shdw_svc_raw_mach_vm_deallocate(saved);
+            default:
+                return 0;
+        }
     }
 
     // XNU takes the low 16 bits of the BSD number. With x16 == 0 the number
@@ -1014,6 +1128,31 @@ static long shdw_svc_site_const_sysno(const uint32_t* words, size_t nwords, size
 
 // Images that must never be patched (see the file header: recursion safety
 // and trampoline self-protection).
+static BOOL shdw_svc_range_in_shared_cache(uintptr_t addr, size_t size) {
+    if(!size || addr > UINTPTR_MAX - size) {
+        return YES;
+    }
+
+    size_t length = 0;
+    const void* base = NULL;
+#if defined(__APPLE__)
+    if(_dyld_get_shared_cache_range) {
+        base = _dyld_get_shared_cache_range(&length);
+    }
+#endif
+    if(!base || !length) {
+        return NO;
+    }
+
+    uintptr_t start = (uintptr_t)base;
+    if(start > UINTPTR_MAX - length) {
+        return YES;
+    }
+
+    uintptr_t end = start + length;
+    return addr < end && addr + size > start;
+}
+
 static BOOL shdw_svc_image_in_shared_cache(const struct mach_header* mh) {
     if(!mh) {
         return YES;
@@ -2491,7 +2630,12 @@ static void shdw_svc_patch_jit_chunk_internal(uintptr_t addr, size_t size,
     uintptr_t region_start = 0;
     uintptr_t region_end = 0;
 
-    if(region_kr == KERN_SUCCESS && region_size && anonymous &&
+    if(region_kr == KERN_SUCCESS && region_size &&
+       (anonymous ||
+        (!pre_publish && !(info.protection & VM_PROT_WRITE) &&
+         !shdw_svc_range_overlaps_image((uintptr_t)region, (size_t)region_size) &&
+         !shdw_svc_range_in_shared_cache((uintptr_t)region,
+                                         (size_t)region_size))) &&
        (uintptr_t)region == expected_base &&
        (size_t)region_size == expected_size &&
        info.protection == expected_prot &&
@@ -2556,15 +2700,24 @@ static void shdw_svc_patch_jit_chunk_internal(uintptr_t addr, size_t size,
 
         if(write_ok && !(original_prot & VM_PROT_WRITE)) {
             vm_prot_t writable = (original_prot | VM_PROT_WRITE) & ~VM_PROT_EXECUTE;
+            if(!anonymous) {
+                // File-backed __TEXT pages are read-only in the file; COPY
+                // forces a private COW page so the patch never writes the
+                // backing file and sticks across later faults.
+                writable |= VM_PROT_COPY;
+            }
 
-            if(vm_protect(mach_task_self(), (vm_address_t)protect_start,
-                          (vm_size_t)(protect_end - protect_start), FALSE,
-                          writable) != KERN_SUCCESS) {
-                if(vm_protect(mach_task_self(), (vm_address_t)protect_start,
-                              (vm_size_t)(protect_end - protect_start), FALSE,
-                              VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
-                    write_ok = NO;
-                }
+            kern_return_t write_kr = vm_protect(
+                mach_task_self(), (vm_address_t)protect_start,
+                (vm_size_t)(protect_end - protect_start), FALSE, writable);
+            if(write_kr != KERN_SUCCESS && anonymous) {
+                write_kr = vm_protect(
+                    mach_task_self(), (vm_address_t)protect_start,
+                    (vm_size_t)(protect_end - protect_start), FALSE,
+                    VM_PROT_READ | VM_PROT_WRITE);
+            }
+            if(write_kr != KERN_SUCCESS) {
+                write_ok = NO;
             }
 
             if(write_ok) {
@@ -2729,7 +2882,8 @@ static BOOL shdw_svc_jit_request_region(void *address, size_t size,
                                         uintptr_t *out_start, size_t *out_size,
                                         uintptr_t *out_base,
                                         size_t *out_region_size,
-                                        vm_prot_t *out_protection) {
+                                        vm_prot_t *out_protection,
+                                        BOOL *out_anonymous) {
     size_t page = shdw_svc_page_size();
     uintptr_t start = (uintptr_t)address;
 
@@ -2759,7 +2913,7 @@ static BOOL shdw_svc_jit_request_region(void *address, size_t size,
     BOOL anonymous = object_name == MACH_PORT_NULL;
     shdw_svc_dispose_object(&object_name);
 
-    if(kr != KERN_SUCCESS || !region_size || !anonymous ||
+    if(kr != KERN_SUCCESS || !region_size ||
        (uintptr_t)region > UINTPTR_MAX - (uintptr_t)region_size) {
         return NO;
     }
@@ -2777,13 +2931,19 @@ static BOOL shdw_svc_jit_request_region(void *address, size_t size,
         return NO;
     }
 
+    if(!anonymous &&
+       shdw_svc_range_in_shared_cache(region_start, (size_t)region_size)) {
+        return NO;
+    }
+
     // Executable transitions (mprotect/vm_protect/mach_vm_protect/raw
     // syscalls) are another publication path for mappings that predate
     // install or came from an untracked raw mapping call; remember executable
     // ranges for later JIT toggles. Non-executable ranges are retried once a
     // protection transition makes them executable (or were already tracked
-    // when mapped with MAP_JIT).
-    if(info.protection & VM_PROT_EXECUTE) {
+    // when mapped with MAP_JIT). File-backed mappings are not MAP_JIT, so they
+    // do not consume tracked-range slots.
+    if(anonymous && (info.protection & VM_PROT_EXECUTE)) {
         shdw_svc_jit_track_range((void *)region_start, (size_t)region_size);
     }
 
@@ -2792,6 +2952,7 @@ static BOOL shdw_svc_jit_request_region(void *address, size_t size,
     *out_base = region_start;
     *out_region_size = (size_t)region_size;
     *out_protection = info.protection;
+    *out_anonymous = anonymous;
     return YES;
 }
 
@@ -2828,9 +2989,10 @@ shdw_svc_jit_transition_t shdw_svc_jit_protect_before(void *address, size_t size
     uintptr_t base = 0;
     size_t region_size = 0;
     vm_prot_t current = 0;
+    BOOL anonymous = YES;
 
     if(!shdw_svc_jit_request_region(address, size, &start, &length, &base,
-                                    &region_size, &current)) {
+                                    &region_size, &current, &anonymous)) {
         return SHDW_SVC_JIT_TRANSITION_NONE;
     }
 
@@ -2838,6 +3000,12 @@ shdw_svc_jit_transition_t shdw_svc_jit_protect_before(void *address, size_t size
         shdw_svc_jit_protect_decision(current, protection);
 
     if(decision == SHDW_SVC_JIT_DECISION_PREPATCH) {
+        if(!anonymous) {
+            // File-backed writable mappings may be MAP_SHARED; never patch
+            // the backing file before publication. Rescan after the caller
+            // makes the mapping RX (the COW patch path handles it there).
+            return SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
+        }
         shdw_svc_preflight_result_t pre =
             shdw_svc_preflight_has_site(start, length);
 
@@ -2870,9 +3038,10 @@ void shdw_svc_jit_protect_after(void *address, size_t size,
     uintptr_t base = 0;
     size_t region_size = 0;
     vm_prot_t current = 0;
+    BOOL anonymous = YES;
 
     if(!shdw_svc_jit_request_region(address, size, &start, &length, &base,
-                                    &region_size, &current) ||
+                                    &region_size, &current, &anonymous) ||
        !(current & VM_PROT_EXECUTE)) {
         return;
     }
@@ -2891,7 +3060,7 @@ void shdw_svc_jit_protect_after(void *address, size_t size,
 // External instruction-cache invalidation is the publication point for plain
 // RWX JIT pages (MAP_JIT pages also publish through the write-protect toggle).
 // Round the caller's range to whole pages so the JIT request_region path can
-// validate the containing anonymous executable mapping.
+// validate the containing executable mapping.
 void shdw_svc_scan_icache_range(void *address, size_t length) {
     uintptr_t start = (uintptr_t)address;
 

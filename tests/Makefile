@@ -38,6 +38,9 @@ verify-svc-arena:
 verify-svc-dispatch:
 	python3 verify-svc-dispatch.py
 
+verify-svc-mach-traps:
+	python3 verify-svc-mach-traps.py
+
 verify-svc-jit:
 	python3 verify-svc-jit.py
 

@@ -62,8 +62,10 @@ assert anchor(chunk, "shdw_svc_suspend_others(") < anchor(chunk, "vm_region_64("
 assert anchor(chunk, "vm_region_64(") < anchor(chunk, "shdw_svc_island_add_stub("), \
     "JIT chunk must revalidate under stop-the-world before scanning/patching"
 assert anchor(chunk, "shdw_svc_range_overlaps_island(") < anchor(chunk, "shdw_svc_island_add_stub(")
-assert "VM_PROT_COPY" not in chunk, \
-    "JIT/dual-mapped pages must not be COW-broken"
+assert "writable |= VM_PROT_COPY" in chunk and \
+       "if(!anonymous)" in chunk and \
+       "if(write_kr != KERN_SUCCESS && anonymous)" in chunk, \
+    "file-backed pages must use a private COW patch without COW-breaking JIT pages"
 assert "MAP_FIXED" not in source and "VM_FLAGS_OVERWRITE" not in source, \
     "island allocation must use non-overwriting fixed placement"
 assert anchor(install, "_dyld_register_func_for_add_image(") < anchor(install, "shdw_svc_scan_preexisting(")
@@ -73,7 +75,7 @@ assert memory_hooks.count("shdw_svc_addr_in_island(") == 4, \
 assert scan.count("object_name == MACH_PORT_NULL") == 1, \
     "snapshot admission must require an anonymous mapping"
 assert chunk.count("object_name == MACH_PORT_NULL") == 1, \
-    "stop-the-world revalidation must re-check anonymity"
+    "stop-the-world revalidation must re-check region provenance"
 assert "BOOL pre_publish" in chunk, "JIT chunk must support pre-publication patching"
 assert '"mprotect"' in syscall_source and "replaced_mprotect" in syscall_source, \
     "syscall.x must install the mprotect transition hook"
@@ -329,6 +331,24 @@ assert "info.protection & VM_PROT_EXECUTE" in request_region and \
        anchor(request_region, "info.protection & VM_PROT_EXECUTE") < \
        anchor(request_region, "shdw_svc_jit_track_range("), \
     "non-executable copies must not pollute the tracked JIT range table"
+assert "shdw_svc_range_in_shared_cache(" in request_region and \
+       "shdw_svc_range_overlaps_image(" in request_region, \
+    "request_region must reject image and shared-cache file-backed mappings"
+raw_map = brace_body(source, "static int shdw_svc_raw_mach_vm_map(")
+raw_protect = brace_body(source, "static int shdw_svc_raw_mach_vm_protect(")
+raw_deallocate = brace_body(source, "static int shdw_svc_raw_mach_vm_deallocate(")
+assert "mach_vm_map(" in raw_map and \
+       "shdw_svc_jit_protect_after(" in raw_map, \
+    "raw mach_vm_map trap must scan executable mapped ranges"
+assert "shdw_import_slot_guard(" in raw_protect and \
+       "shdw_svc_jit_protect_before(" in raw_protect and \
+       "shdw_svc_jit_protect_after(" in raw_protect, \
+    "raw mach_vm_protect trap must guard and run transition scans"
+assert "mach_vm_deallocate(" in raw_deallocate and \
+       "shdw_svc_jit_untrack_range(" in raw_deallocate, \
+    "raw mach_vm_deallocate trap must untrack freed JIT ranges"
+assert "case -15:" in source and "case -14:" in source and "case -12:" in source, \
+    "svc dispatch must route raw Mach VM traps"
 jit_hook = brace_body(
     syscall_source,
     "static void replaced_pthread_jit_write_protect_np(int enabled) {",
@@ -360,6 +380,10 @@ before = brace_body(source, "shdw_svc_jit_transition_t shdw_svc_jit_protect_befo
 before_hit = before[before.index("shdw_svc_patch_jit_chunk("):]
 assert "SHDW_SVC_JIT_TRANSITION_SCAN_AFTER" in before_hit.split("}", 1)[0], \
     "a HIT prepatch attempt must still request a post-transition rescan"
+assert anchor(before, "if(decision == SHDW_SVC_JIT_DECISION_PREPATCH)") < \
+       anchor(before, "if(!anonymous)") < \
+       anchor(before, "shdw_svc_patch_jit_chunk("), \
+    "file-backed writable mappings must defer to post-transition COW scanning"
 
 
 HARNESS = r"""

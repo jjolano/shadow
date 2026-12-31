@@ -29,6 +29,19 @@ static BOOL shdw_caller_is_external(const void *caller) {
     return (uintptr_t)caller == external_caller;
 }
 
+static int shdw_svc_raw_mach_vm_map(uint64_t *saved) {
+    saved[0] = UINT64_C(0x111);
+    return -2;
+}
+static int shdw_svc_raw_mach_vm_protect(uint64_t *saved) {
+    saved[0] = UINT64_C(0x222);
+    return -2;
+}
+static int shdw_svc_raw_mach_vm_deallocate(uint64_t *saved) {
+    saved[0] = UINT64_C(0x333);
+    return -2;
+}
+
 static int shdw_svc_apply_policy(int number, uint64_t *args, uint64_t *out_result) {
     if(number == EMULATE) {
         for(unsigned i = 0; i < 8; i++) {
@@ -70,6 +83,12 @@ static void test_passthrough(uint64_t x16, uint64_t x0, uintptr_t caller) {
     assert(memcmp(saved, original, sizeof(saved)) == 0);
 }
 
+static void test_mach_trap(uint32_t selector, uint64_t result) {
+    uint64_t saved[20] = {[0] = 0xdead, [16] = selector};
+    assert(shdw_svc_should_deny(saved, external_caller) == -2);
+    assert(saved[0] == result);
+}
+
 int main(void) {
     test_bsd(0);
     test_bsd(1);
@@ -77,7 +96,12 @@ int main(void) {
     test_passthrough(0, 1023, external_caller);  // No matching policy.
     test_passthrough(0xffff0000 | REWRITE, 0, external_caller);  // Mach trap.
     test_passthrough(UINT64_C(1) << 32, REWRITE, external_caller);  // Nonzero x16.
-    puts("verify-svc-dispatch: BSD argument and result checks passed");
+    test_mach_trap((uint32_t)-15, UINT64_C(0x111));
+    test_mach_trap((uint32_t)-14, UINT64_C(0x222));
+    test_mach_trap((uint32_t)-12, UINT64_C(0x333));
+    test_passthrough((uint32_t)-13, UINT64_C(0xdead), external_caller);
+    test_passthrough((uint32_t)-15, UINT64_C(0xdead), 0);  // Internal raw trap.
+    puts("verify-svc-dispatch: BSD and raw Mach trap dispatch checks passed");
 }
 '''
 
