@@ -185,7 +185,7 @@ assert "shdw_svc_scan_icache_range(" in copy_hook and \
 assert 'if(strcmp(name, "mach_vm_copy") == 0)' in syscall_source, \
     "dlsym policy must expose the mach_vm_copy replacement"
 for vm_symbol in ("mach_vm_allocate", "mach_vm_deallocate", "vm_map",
-                  "vm_map_64", "vm_remap", "vm_copy", "vm_allocate",
+                  "vm_remap", "vm_copy", "vm_allocate",
                   "vm_deallocate"):
     assert f"replaced_{vm_symbol}" in syscall_source and \
            f'"{vm_symbol}"' in syscall_source and \
@@ -204,12 +204,6 @@ for raw_vm_symbol in ("_kernelrpc_mach_vm_map", "_kernelrpc_vm_map",
         f"dlsym policy must expose the {raw_vm_symbol} replacement"
     assert f"hookFunction:sym{raw_vm_symbol}" in syscall_source, \
         f"{raw_vm_symbol} must be entrypoint-hooked for direct callers"
-vm_map_64_hook = brace_body(
-    syscall_source,
-    "static kern_return_t replaced_vm_map_64(\n    vm_map_t target_task")
-assert "original_vm_map_64(" in vm_map_64_hook and \
-       "shdw_svc_scan_remap_result(" in vm_map_64_hook, \
-    "vm_map_64 must track and scan executable mapped ranges"
 for raw_map_symbol, raw_map_hook in (
     ("_kernelrpc_vm_map",
      "static kern_return_t replaced_kernelrpc_vm_map(\n    vm_map_t target_task"),

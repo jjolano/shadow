@@ -72,13 +72,6 @@ extern kern_return_t vm_map(vm_map_t target_task, vm_address_t *address,
                             boolean_t copy, vm_prot_t cur_protection,
                             vm_prot_t max_protection,
                             vm_inherit_t inheritance);
-extern kern_return_t vm_map_64(vm_map_t target_task, vm_address_t *address,
-                               vm_size_t size, vm_address_t mask, int flags,
-                               mem_entry_name_port_t object,
-                               memory_object_offset_t offset, boolean_t copy,
-                               vm_prot_t cur_protection,
-                               vm_prot_t max_protection,
-                               vm_inherit_t inheritance);
 extern kern_return_t _kernelrpc_vm_map(
     vm_map_t target_task, vm_address_t *address, vm_size_t size,
     vm_address_t mask, int flags, mem_entry_name_port_t object,
@@ -236,14 +229,6 @@ static kern_return_t replaced_vm_map(
     vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int,
     mem_entry_name_port_t, vm_offset_t, boolean_t, vm_prot_t, vm_prot_t,
     vm_inherit_t);
-static kern_return_t (*original_vm_map_64)(
-    vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int,
-    mem_entry_name_port_t, memory_object_offset_t, boolean_t, vm_prot_t,
-    vm_prot_t, vm_inherit_t);
-static kern_return_t replaced_vm_map_64(
-    vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int,
-    mem_entry_name_port_t, memory_object_offset_t, boolean_t, vm_prot_t,
-    vm_prot_t, vm_inherit_t);
 static kern_return_t (*original_kernelrpc_vm_map)(
     vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int,
     mem_entry_name_port_t, vm_offset_t, boolean_t, vm_prot_t, vm_prot_t,
@@ -2240,9 +2225,6 @@ void *shdw_sym_policy_lookup_syscall(const char *name) {
     if(strcmp(name, "vm_map") == 0) {
         return original_vm_map ? (void *)replaced_vm_map : NULL;
     }
-    if(strcmp(name, "vm_map_64") == 0) {
-        return original_vm_map_64 ? (void *)replaced_vm_map_64 : NULL;
-    }
     if(strcmp(name, "_kernelrpc_vm_map") == 0) {
         return original_kernelrpc_vm_map
             ? (void *)replaced_kernelrpc_vm_map
@@ -3121,30 +3103,6 @@ static kern_return_t replaced_vm_map(
     return result;
 }
 
-static kern_return_t replaced_vm_map_64(
-    vm_map_t target_task, vm_address_t *address, vm_size_t size,
-    vm_address_t mask, int flags, mem_entry_name_port_t object,
-    memory_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection,
-    vm_prot_t max_protection, vm_inherit_t inheritance) {
-    BOOL nested = shdw_jit_mmap_in_progress != 0;
-    shdw_jit_mmap_in_progress++;
-    kern_return_t result = original_vm_map_64
-        ? original_vm_map_64(target_task, address, size, mask, flags, object,
-                             offset, copy, cur_protection, max_protection,
-                             inheritance)
-        : KERN_FAILURE;
-    if(shdw_jit_mmap_in_progress) {
-        shdw_jit_mmap_in_progress--;
-    }
-
-    if(result == KERN_SUCCESS && !nested && isCallerExternal() &&
-       address && *address) {
-        shdw_svc_scan_remap_result(target_task, result, *address,
-                                   (mach_vm_size_t)size, cur_protection);
-    }
-    return result;
-}
-
 static kern_return_t replaced_kernelrpc_vm_map(
     vm_map_t target_task, vm_address_t *address, vm_size_t size,
     vm_address_t mask, int flags, mem_entry_name_port_t object,
@@ -3828,27 +3786,6 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         }
         SHDWRememberHookedIMPRemap((const void *)replaced_vm_map,
                                    (const void *)original_vm_map);
-    }
-
-    void* sym_vm_map_64 = shdw_resolve_libsystem("_vm_map_64");
-    if(sym_vm_map_64) {
-        BOOL entrypointInstalled =
-            [hooks hookFunction:sym_vm_map_64
-                  withReplacement:(void *)replaced_vm_map_64
-                         outOldPtr:(void **)&original_vm_map_64];
-        [hooks hookRebindSymbol:@"vm_map_64"
-                withReplacement:(void *)replaced_vm_map_64
-                       outOldPtr:entrypointInstalled
-                           ? NULL
-                           : (void **)&original_vm_map_64];
-        if(!entrypointInstalled && !original_vm_map_64) {
-            original_vm_map_64 = (kern_return_t (*)(
-                vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int,
-                mem_entry_name_port_t, memory_object_offset_t, boolean_t,
-                vm_prot_t, vm_prot_t, vm_inherit_t))sym_vm_map_64;
-        }
-        SHDWRememberHookedIMPRemap((const void *)replaced_vm_map_64,
-                                   (const void *)original_vm_map_64);
     }
 
     void* sym_kernelrpc_vm_map =
