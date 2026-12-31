@@ -250,9 +250,10 @@ static void test_map(void) {
 
     /* Non-executable mappings and other tasks never scan. */
     reset_counts();
+    saved[0] = 7;
     saved[5] = VM_PROT_READ | VM_PROT_WRITE;
     assert(shdw_svc_raw_mach_vm_map(saved) == -2);
-    assert(g_after_calls == 0);
+    assert(g_map_calls == 1 && g_map_target == 7 && g_after_calls == 0);
 
     reset_counts();
     saved[0] = 8;
@@ -296,45 +297,50 @@ static void test_protect(void) {
 
     /* Guard refusal short-circuits the VM call and transition. */
     reset_counts();
+    saved[0] = 7;
     g_guard_result = KERN_PROTECTION_FAILURE;
     g_before_result = SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
     assert(shdw_svc_raw_mach_vm_protect(saved) == -2);
     assert(saved[0] == KERN_PROTECTION_FAILURE);
-    assert(g_guard_calls == 1 && g_before_calls == 0 &&
-           g_protect_calls == 0 && g_after_calls == 0);
+    assert(g_guard_calls == 1 && g_guard_task == 7 &&
+           g_before_calls == 0 && g_protect_calls == 0 && g_after_calls == 0);
     assert(g_enter_calls == 1 && g_leave_calls == 1 && g_depth == 0);
 
     /* Maximum-protection and foreign-task calls skip transition scans. */
     reset_counts();
+    saved[0] = 7;
     saved[3] = TRUE;
     g_before_result = SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
     assert(shdw_svc_raw_mach_vm_protect(saved) == -2);
-    assert(g_before_calls == 0 && g_protect_calls == 1 &&
-           g_after_calls == 0);
+    assert(g_guard_task == 7 && g_protect_task == 7 &&
+           g_guard_maximum == TRUE && g_protect_maximum == TRUE &&
+           g_before_calls == 0 && g_protect_calls == 1 && g_after_calls == 0);
 
     reset_counts();
     saved[0] = 8;
     saved[3] = FALSE;
     assert(shdw_svc_raw_mach_vm_protect(saved) == -2);
-    assert(g_before_calls == 0 && g_protect_calls == 1 &&
-           g_after_calls == 0);
+    assert(g_guard_task == 8 && g_protect_task == 8 &&
+           g_before_calls == 0 && g_protect_calls == 1 && g_after_calls == 0);
 
     /* Nested dispatch skips transitions but still forwards the trap. */
     reset_counts();
     saved[0] = 7;
     g_depth = 1;
     assert(shdw_svc_raw_mach_vm_protect(saved) == -2);
-    assert(g_before_calls == 0 && g_protect_calls == 1 &&
-           g_after_calls == 0);
+    assert(g_guard_calls == 0 && g_before_calls == 0 &&
+           g_protect_calls == 1 && g_after_calls == 0);
     assert(g_leave_calls == 1 && g_depth == 1);
 
     /* VM failure suppresses the post-transition scan. */
     reset_counts();
+    saved[0] = 7;
     saved[3] = FALSE;
     g_protect_result = KERN_FAILURE;
     g_before_result = SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
     assert(shdw_svc_raw_mach_vm_protect(saved) == -2);
-    assert(saved[0] == KERN_FAILURE && g_after_calls == 0);
+    assert(saved[0] == KERN_FAILURE && g_guard_task == 7 &&
+           g_before_calls == 1 && g_protect_calls == 1 && g_after_calls == 0);
 }
 
 static void test_deallocate(void) {

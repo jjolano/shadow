@@ -66,6 +66,8 @@ assert "writable |= VM_PROT_COPY" in chunk and \
        "if(!anonymous)" in chunk and \
        "if(write_kr != KERN_SUCCESS && anonymous)" in chunk, \
     "file-backed pages must use a private COW patch without COW-breaking JIT pages"
+assert "!pre_publish && !(info.protection & VM_PROT_WRITE)" in chunk, \
+    "writable file-backed mappings must be rejected before patching"
 assert "MAP_FIXED" not in source and "VM_FLAGS_OVERWRITE" not in source, \
     "island allocation must use non-overwriting fixed placement"
 assert anchor(install, "_dyld_register_func_for_add_image(") < anchor(install, "shdw_svc_scan_preexisting(")
