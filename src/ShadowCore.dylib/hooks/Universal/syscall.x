@@ -81,12 +81,12 @@ extern kern_return_t vm_remap(vm_map_t target_task,
                               vm_inherit_t inheritance);
 extern kern_return_t vm_remap_new(
     vm_map_t target_task, vm_address_t *target_address, vm_size_t size,
-    vm_address_t mask, int flags, vm_map_read_t src_task,
+    vm_address_t mask, int flags, vm_map_t src_task,
     vm_address_t src_address, boolean_t copy, vm_prot_t *cur_protection,
     vm_prot_t *max_protection, vm_inherit_t inheritance);
 extern kern_return_t _kernelrpc_vm_remap_new(
     vm_map_t target_task, vm_address_t *target_address, vm_size_t size,
-    vm_address_t mask, int flags, vm_map_read_t src_task,
+    vm_address_t mask, int flags, vm_map_t src_task,
     vm_address_t src_address, boolean_t copy, vm_prot_t *cur_protection,
     vm_prot_t *max_protection, vm_inherit_t inheritance);
 extern kern_return_t vm_copy(vm_map_t target_task, vm_address_t source_address,
@@ -208,16 +208,16 @@ static kern_return_t replaced_vm_remap(
     vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int, vm_map_t,
     vm_address_t, boolean_t, vm_prot_t *, vm_prot_t *, vm_inherit_t);
 static kern_return_t (*original_vm_remap_new)(
-    vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int, vm_map_read_t,
+    vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int, vm_map_t,
     vm_address_t, boolean_t, vm_prot_t *, vm_prot_t *, vm_inherit_t);
 static kern_return_t replaced_vm_remap_new(
-    vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int, vm_map_read_t,
+    vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int, vm_map_t,
     vm_address_t, boolean_t, vm_prot_t *, vm_prot_t *, vm_inherit_t);
 static kern_return_t (*original_kernelrpc_vm_remap_new)(
-    vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int, vm_map_read_t,
+    vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int, vm_map_t,
     vm_address_t, boolean_t, vm_prot_t *, vm_prot_t *, vm_inherit_t);
 static kern_return_t replaced_kernelrpc_vm_remap_new(
-    vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int, vm_map_read_t,
+    vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int, vm_map_t,
     vm_address_t, boolean_t, vm_prot_t *, vm_prot_t *, vm_inherit_t);
 static kern_return_t (*original_vm_copy)(vm_map_t, vm_address_t, vm_size_t,
                                          vm_address_t);
@@ -3053,7 +3053,7 @@ static kern_return_t replaced_vm_remap(
 
 static kern_return_t replaced_vm_remap_new(
     vm_map_t target_task, vm_address_t *target_address, vm_size_t size,
-    vm_address_t mask, int flags, vm_map_read_t src_task,
+    vm_address_t mask, int flags, vm_map_t src_task,
     vm_address_t src_address, boolean_t copy, vm_prot_t *cur_protection,
     vm_prot_t *max_protection, vm_inherit_t inheritance) {
     BOOL nested = shdw_jit_mmap_in_progress != 0;
@@ -3079,7 +3079,7 @@ static kern_return_t replaced_vm_remap_new(
 
 static kern_return_t replaced_kernelrpc_vm_remap_new(
     vm_map_t target_task, vm_address_t *target_address, vm_size_t size,
-    vm_address_t mask, int flags, vm_map_read_t src_task,
+    vm_address_t mask, int flags, vm_map_t src_task,
     vm_address_t src_address, boolean_t copy, vm_prot_t *cur_protection,
     vm_prot_t *max_protection, vm_inherit_t inheritance) {
     BOOL nested = shdw_jit_mmap_in_progress != 0;
@@ -3635,7 +3635,7 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         if(!original_vm_remap_new) {
             original_vm_remap_new = (kern_return_t (*)(
                 vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int,
-                vm_map_read_t, vm_address_t, boolean_t, vm_prot_t *,
+                vm_map_t, vm_address_t, boolean_t, vm_prot_t *,
                 vm_prot_t *, vm_inherit_t))sym_vm_remap_new;
         }
         SHDWRememberHookedIMPRemap((const void *)replaced_vm_remap_new,
@@ -3657,7 +3657,7 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         if(!entrypointInstalled && !original_kernelrpc_vm_remap_new) {
             original_kernelrpc_vm_remap_new = (kern_return_t (*)(
                 vm_map_t, vm_address_t *, vm_size_t, vm_address_t, int,
-                vm_map_read_t, vm_address_t, boolean_t, vm_prot_t *,
+                vm_map_t, vm_address_t, boolean_t, vm_prot_t *,
                 vm_prot_t *, vm_inherit_t))sym_vm_remap_new_trap;
         }
         SHDWRememberHookedIMPRemap(
