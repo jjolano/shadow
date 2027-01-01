@@ -5,9 +5,10 @@
 // them. This file scans loaded images' instruction sections and redirects
 // each site to a trampoline applying the same path policy as the syscall(2)
 // dispatch. Install also snapshots executable anonymous regions that predate
-// this dylib (JIT ranges); later publications rescan on write-protect toggles
-// and external instruction-cache invalidations. System images are never
-// patched (re-entrancy);
+// this dylib (JIT ranges) and read-only file-backed executable mappings
+// outside the dyld image list and shared cache; later publications rescan on
+// write-protect toggles and external instruction-cache invalidations. System
+// images are never patched (re-entrancy);
 // Shadow's own images are skipped too. Arm64 only: the !__arm64__ (armv7,
 // rootful-legacy)
 // lane is an intentionally empty stub — inline svc sites on 32-bit are NOT
@@ -1153,6 +1154,18 @@ static BOOL shdw_svc_range_in_shared_cache(uintptr_t addr, size_t size) {
     return addr < end && addr + size > start;
 }
 
+static BOOL shdw_svc_shared_cache_range_known(void) {
+    size_t length = 0;
+#if defined(__APPLE__)
+    if(_dyld_get_shared_cache_range) {
+        return _dyld_get_shared_cache_range(&length) != NULL && length != 0;
+    }
+#else
+    (void)length;
+#endif
+    return NO;
+}
+
 static BOOL shdw_svc_image_in_shared_cache(const struct mach_header* mh) {
     if(!mh) {
         return YES;
@@ -1910,10 +1923,14 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
 // etc.) have no path and never reach it, so install takes one passive
 // snapshot: enumerate executable readable regions, read them through
 // mach_vm_read_overwrite, then revalidate under stop-the-world before writing.
-// The execute write path avoids VM_PROT_COPY (a COW break would detach a
-// dual-mapped JIT page) and uses the same write-protect toggle as MAP_JIT
-// when one is present. Sites outside the static pool's reach get a per-range
-// stub island mapped within the B displacement window.
+// Read-only file-backed executable mappings outside dyld's image list and the
+// shared cache are included too; stop-the-world patching detaches them with
+// VM_PROT_COPY instead of writing through to the file. Writable file-backed
+// mappings stay excluded because MAP_SHARED could modify the backing file.
+// The anonymous execute write path avoids VM_PROT_COPY (a COW break would
+// detach a dual-mapped JIT page) and uses the same write-protect toggle as
+// MAP_JIT when one is present. Sites outside the static pool's reach get a
+// per-range stub island mapped within the B displacement window.
 #define SHDW_SVC_JIT_CHUNK_BYTES (32UL * 1024UL * 1024UL)
 #define SHDW_SVC_PREFLIGHT_CHUNK (16UL * 1024UL)
 
@@ -3086,11 +3103,25 @@ void shdw_svc_scan_icache_range(void *address, size_t length) {
                                VM_PROT_READ | VM_PROT_EXECUTE);
 }
 
+static BOOL shdw_svc_snapshot_region_admitted(BOOL anonymous,
+                                              vm_prot_t protection,
+                                              BOOL shared_cache_known) {
+    if((protection & (VM_PROT_READ | VM_PROT_EXECUTE)) !=
+       (VM_PROT_READ | VM_PROT_EXECUTE)) {
+        return NO;
+    }
+    if(anonymous) {
+        return YES;
+    }
+    return shared_cache_known && !(protection & VM_PROT_WRITE);
+}
+
 static void shdw_svc_scan_preexisting(void) {
     shdw_svc_resolve_jit_write_protect();
 
     vm_address_t cursor = 0;
     size_t page = shdw_svc_page_size();
+    BOOL file_backed_snapshot = shdw_svc_shared_cache_range_known();
 
     for(;;) {
         vm_address_t region = cursor;
@@ -3130,13 +3161,16 @@ static void shdw_svc_scan_preexisting(void) {
             continue;
         }
 
-        if(anonymous &&
-           (info.protection & (VM_PROT_READ | VM_PROT_EXECUTE)) ==
-               (VM_PROT_READ | VM_PROT_EXECUTE) &&
+        if(shdw_svc_snapshot_region_admitted(anonymous, info.protection,
+                                             file_backed_snapshot) &&
            !shdw_svc_range_overlaps_image(start, (size_t)(end - start)) &&
-           !shdw_svc_range_overlaps_island(start, (size_t)(end - start))) {
-            shdw_svc_jit_track_range((void *)start,
-                                     (size_t)(end - start));
+           !shdw_svc_range_overlaps_island(start, (size_t)(end - start)) &&
+           (anonymous ||
+            !shdw_svc_range_in_shared_cache(start, (size_t)(end - start)))) {
+            if(anonymous) {
+                shdw_svc_jit_track_range((void *)start,
+                                         (size_t)(end - start));
+            }
             uintptr_t chunk = start;
 
             while(chunk < end) {

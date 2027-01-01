@@ -48,6 +48,8 @@ patch_chunk = brace_body(source, "static void shdw_svc_patch_jit_chunk(")
 publish_island = brace_body(source, "static BOOL shdw_svc_island_publish(")
 install = brace_body(source, "void shdw_svc_patch_install(void)")
 decision = brace_body(source, "static shdw_svc_jit_decision_t shdw_svc_jit_protect_decision(")
+snapshot_admit = brace_body(
+    source, "static BOOL shdw_svc_snapshot_region_admitted(")
 untrack = brace_body(source, "void shdw_svc_jit_untrack_range(")
 scan_icache = brace_body(source, "void shdw_svc_scan_icache_range(")
 
@@ -75,7 +77,20 @@ assert "shdw_svc_addr_in_island" in source
 assert memory_hooks.count("shdw_svc_addr_in_island(") == 4, \
     "all vm_region flavors must hide JIT islands from external enumeration"
 assert scan.count("object_name == MACH_PORT_NULL") == 1, \
-    "snapshot admission must require an anonymous mapping"
+    "snapshot admission must distinguish region provenance"
+assert "shdw_svc_snapshot_region_admitted(" in scan and \
+       "file_backed_snapshot" in scan and \
+       "shdw_svc_shared_cache_range_known()" in scan and \
+       "shdw_svc_range_in_shared_cache(" in scan and \
+       "shdw_svc_range_overlaps_image(" in scan, \
+    "snapshot may admit only read-only file-backed mappings outside a known shared cache"
+assert "!(protection & VM_PROT_WRITE)" in snapshot_admit and \
+       "shared_cache_known" in snapshot_admit, \
+    "snapshot admission must reject writable or unknown-cache file mappings"
+assert "if(anonymous)" in scan and \
+       anchor(scan, "if(anonymous)") < anchor(scan, "shdw_svc_jit_track_range(") and \
+       anchor(scan, "shdw_svc_jit_track_range(") < anchor(scan, "shdw_svc_patch_jit_chunk("), \
+    "only anonymous executable ranges may consume tracked JIT range slots"
 assert chunk.count("object_name == MACH_PORT_NULL") == 1, \
     "stop-the-world revalidation must re-check region provenance"
 assert "BOOL pre_publish" in chunk, "JIT chunk must support pre-publication patching"
@@ -496,6 +511,8 @@ typedef enum {
 
 __DECISION__
 
+__SNAPSHOT_ADMIT__
+
 __IS_INSTRUCTION__
 
 __PREFLIGHT__
@@ -673,6 +690,21 @@ static void test_protection_decision(void) {
     assert(shdw_svc_jit_protect_decision(R | X, R | W | X) == SHDW_SVC_JIT_DECISION_NONE);
 }
 
+static void test_snapshot_admission(void) {
+    const vm_prot_t R = VM_PROT_READ;
+    const vm_prot_t W = VM_PROT_WRITE;
+    const vm_prot_t X = VM_PROT_EXECUTE;
+
+    assert(shdw_svc_snapshot_region_admitted(YES, R | X, NO) == YES);
+    assert(shdw_svc_snapshot_region_admitted(YES, R | W | X, NO) == YES);
+    assert(shdw_svc_snapshot_region_admitted(YES, R | W, NO) == NO);
+    assert(shdw_svc_snapshot_region_admitted(NO, R | X, YES) == YES);
+    assert(shdw_svc_snapshot_region_admitted(NO, R | W | X, YES) == NO);
+    assert(shdw_svc_snapshot_region_admitted(NO, R | X, NO) == NO);
+    assert(shdw_svc_snapshot_region_admitted(NO, R, YES) == NO);
+    assert(shdw_svc_snapshot_region_admitted(NO, R | W, YES) == NO);
+}
+
 static void test_untrack_range(void) {
     shdw_svc_jit_ranges[0] = (shdw_svc_jit_range_t){0x100000, 0x108000};
     shdw_svc_jit_ranges[1] = (shdw_svc_jit_range_t){0x200000, 0x204000};
@@ -761,6 +793,7 @@ static void test_image_overlap(void) {
 int main(void) {
     test_preflight();
     test_protection_decision();
+    test_snapshot_admission();
     test_untrack_range();
     test_scan_icache_range();
     test_image_overlap();
@@ -777,6 +810,7 @@ harness = (
     .replace("__CHUNK__", chunk_def)
     .replace("__CHUNK_SIZE__", "(16UL * 1024UL)")
     .replace("__DECISION__", decision)
+    .replace("__SNAPSHOT_ADMIT__", snapshot_admit)
     .replace("__IS_INSTRUCTION__", is_instruction)
     .replace("__PREFLIGHT__", preflight)
     .replace("__OVERLAP__", overlap)
