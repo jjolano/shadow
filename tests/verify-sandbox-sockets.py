@@ -24,6 +24,7 @@ bound_endpoint = brace_body(
     source, "static BOOL shdw_socket_bound_endpoint(")
 note_fd = brace_body(
     source, "static void shdw_socket_owned_note_fd(")
+fd_type = brace_body(source, "static BOOL shdw_socket_fd_type(")
 matches = brace_body(
     source, "static BOOL shdw_socket_owned_matches(")
 connect = brace_body(source, "static int replaced_connect(")
@@ -32,13 +33,21 @@ listen = brace_body(source, "static int replaced_listen(")
 setsockopt = brace_body(source, "static int replaced_setsockopt(")
 install = brace_body(source, "void shdw_universal_sandbox(")
 
-assert anchor(connect, "shdw_socket_owned_matches(AF_INET") < \
+assert anchor(connect, "shdw_socket_owned_matches(sockfd, AF_INET") < \
        anchor(connect, 'shdw_detector_detected("connect")'), \
     "connect denial must consult app-owned endpoints before firing detector"
 ipv6 = anchor(connect, "IN6_IS_ADDR_LOOPBACK")
-assert anchor(connect, "shdw_socket_owned_matches(AF_INET6", ipv6) < \
+assert anchor(connect, "shdw_socket_owned_matches(sockfd, AF_INET6", ipv6) < \
        anchor(connect, 'shdw_detector_detected("connect")', ipv6), \
     "IPv6 connect denial must consult app-owned endpoints first"
+assert "SO_TYPE" in fd_type
+assert "bound_type != connect_type" in matches and \
+       "!shdw_socket_owned[i].listening" in matches, \
+    "owned endpoints must match socket type and require a listener"
+assert "shdw_socket_owned_note_fd(sockfd, YES, YES)" in listen and \
+       "shdw_socket_owned_note_fd(sockfd, NO, YES)" in bind and \
+       "shdw_socket_owned_note_fd(sockfd, NO, NO)" in setsockopt, \
+    "bind/listen must set listen state and setsockopt must preserve it"
 assert "original_bind(" in bind and "shdw_socket_owned_note_fd(" in bind
 assert "original_listen(" in listen and "shdw_socket_owned_note_fd(" in listen
 assert "SO_REUSEPORT" in setsockopt and \
@@ -73,6 +82,9 @@ typedef int BOOL;
 #ifndef SO_REUSEPORT
 #define SO_REUSEPORT 15
 #endif
+#ifndef SO_TYPE
+#define SO_TYPE 3
+#endif
 
 static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 static int replaced_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
@@ -83,6 +95,7 @@ static int replaced_setsockopt(int sockfd, int level, int option_name,
 #define SHDW_SOCKET_OWNED_MAX 32
 typedef struct {
     BOOL used;
+    BOOL listening;
     int fd;
 } shdw_socket_owned_t;
 
@@ -112,6 +125,7 @@ static BOOL isCallerExternal(void) {
 static struct sockaddr_storage g_fd_addr[TEST_FDS];
 static socklen_t g_fd_len[TEST_FDS];
 static BOOL g_fd_valid[TEST_FDS];
+static int g_fd_type[TEST_FDS];
 static int g_fd_v6only[TEST_FDS];
 static int g_bind_result = 0;
 static int g_listen_result = 0;
@@ -178,12 +192,23 @@ static int shdw_test_getsockname(int fd, struct sockaddr *addr,
 
 static int shdw_test_getsockopt(int fd, int level, int option_name,
                                 void *option_value, socklen_t *option_len) {
-    if(fd < 0 || fd >= TEST_FDS || !g_fd_valid[fd] || !option_value || !option_len) {
+    if(fd < 0 || fd >= TEST_FDS || !option_value || !option_len) {
         errno = EBADF;
         return -1;
     }
-    if(level == IPPROTO_IPV6 && option_name == IPV6_V6ONLY &&
+    if(level == SOL_SOCKET && option_name == SO_TYPE &&
        *option_len >= (socklen_t) sizeof(int)) {
+        if(g_fd_type[fd] < 0) {
+            errno = ENOTSOCK;
+            return -1;
+        }
+        int value = g_fd_type[fd];
+        memcpy(option_value, &value, sizeof(value));
+        *option_len = sizeof(value);
+        return 0;
+    }
+    if(level == IPPROTO_IPV6 && option_name == IPV6_V6ONLY &&
+       g_fd_valid[fd] && *option_len >= (socklen_t) sizeof(int)) {
         int value = g_fd_v6only[fd];
         memcpy(option_value, &value, sizeof(value));
         *option_len = sizeof(value);
@@ -204,6 +229,10 @@ static void reset_state(void) {
     memset(g_fd_len, 0, sizeof(g_fd_len));
     memset(g_fd_valid, 0, sizeof(g_fd_valid));
     memset(g_fd_v6only, 0, sizeof(g_fd_v6only));
+    for(int i = 0; i < TEST_FDS; i++) {
+        g_fd_type[i] = -1;
+    }
+    g_fd_type[3] = SOCK_STREAM;
     g_external = YES;
     g_detector_calls = 0;
     g_connect_calls = 0;
@@ -247,13 +276,23 @@ static int connect_v6(uint16_t port) {
 }
 
 static void bind_v4(int fd, uint32_t host_addr, uint16_t port) {
+    if(g_fd_type[fd] < 0) {
+        g_fd_type[fd] = SOCK_STREAM;
+    }
     struct sockaddr_in sin = v4_addr(host_addr, port);
     assert(replaced_bind(fd, (const struct sockaddr *)&sin, sizeof(sin)) == 0);
 }
 
 static void bind_v6(int fd, const uint8_t bytes[16], uint16_t port) {
+    if(g_fd_type[fd] < 0) {
+        g_fd_type[fd] = SOCK_STREAM;
+    }
     struct sockaddr_in6 sin6 = v6_addr(bytes, port);
     assert(replaced_bind(fd, (const struct sockaddr *)&sin6, sizeof(sin6)) == 0);
+}
+
+static void listen_fd(int fd) {
+    assert(replaced_listen(fd, 16) == 0);
 }
 
 static void set_sockopt_reuseport(int fd) {
@@ -282,6 +321,7 @@ static void test_denies_unowned_loopback(void) {
 static void test_bind_registers_app_owned_endpoint(void) {
     reset_state();
     bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
     assert(connect_v4(27042) == 0);
     assert(g_connect_calls == 1);
     assert(g_detector_calls == 0);
@@ -293,6 +333,7 @@ static void test_listen_registers_prebound_endpoint(void) {
     memcpy(&g_fd_addr[5], &sin, sizeof(sin));
     g_fd_len[5] = sizeof(sin);
     g_fd_valid[5] = YES;
+    g_fd_type[5] = SOCK_STREAM;
     assert(replaced_listen(5, 16) == 0);
     assert(connect_v4(27042) == 0);
     assert(g_connect_calls == 1);
@@ -304,7 +345,9 @@ static void test_reuseport_multiple_listeners_and_pruning(void) {
     set_sockopt_reuseport(6);
     set_sockopt_reuseport(7);
     bind_v4(6, INADDR_LOOPBACK, 27043);
+    listen_fd(6);
     bind_v4(7, INADDR_LOOPBACK, 27043);
+    listen_fd(7);
     assert(connect_v4(27043) == 0);
     assert(g_detector_calls == 0);
 
@@ -322,6 +365,8 @@ static void test_reuseport_multiple_listeners_and_pruning(void) {
     memcpy(&g_fd_addr[8], &sin, sizeof(sin));
     g_fd_len[8] = sizeof(sin);
     g_fd_valid[8] = YES;
+    g_fd_type[8] = SOCK_STREAM;
+    listen_fd(8);
     set_sockopt_reuseport(8);
     assert(connect_v4(4444) == 0);
     assert(g_detector_calls == 0);
@@ -330,26 +375,31 @@ static void test_reuseport_multiple_listeners_and_pruning(void) {
 static void test_listener_matching_rules(void) {
     reset_state();
     bind_v4(4, INADDR_ANY, 1234);
+    listen_fd(4);
     assert(connect_v4(1234) == 0);
 
     reset_state();
     bind_v4(4, 0xC0A80102U, 1234);
+    listen_fd(4);
     assert(connect_v4(1234) == -1);
     assert(g_detector_calls == 1);
 
     reset_state();
     bind_v4(4, INADDR_LOOPBACK, 8080);
+    listen_fd(4);
     assert(connect_v4(27042) == -1);
     assert(g_detector_calls == 1);
 
     reset_state();
     bind_v6(4, kLoopbackV6, 27043);
+    listen_fd(4);
     assert(connect_v6(27043) == 0);
     assert(connect_v4(27043) == -1);
     assert(g_detector_calls == 1);
 
     reset_state();
     bind_v6(4, kAnyV6, 4444);
+    listen_fd(4);
     assert(connect_v4(4444) == 0);
     assert(connect_v6(4444) == 0);
     assert(g_detector_calls == 0);
@@ -357,9 +407,50 @@ static void test_listener_matching_rules(void) {
     reset_state();
     g_fd_v6only[4] = 1;
     bind_v6(4, kAnyV6, 1337);
+    listen_fd(4);
     assert(connect_v4(1337) == -1);
     assert(connect_v6(1337) == 0);
     assert(g_detector_calls == 1);
+}
+
+static void test_udp_bind_does_not_authorize_tcp_connect(void) {
+    reset_state();
+    g_fd_type[4] = SOCK_DGRAM;
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    assert(connect_v4(27042) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 1);
+    assert(g_connect_calls == 0);
+
+    g_fd_type[3] = SOCK_DGRAM;
+    assert(connect_v4(27042) == 0);
+    assert(g_connect_calls == 1);
+    assert(g_detector_calls == 1);
+}
+
+static void test_tcp_bind_requires_listen(void) {
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    assert(connect_v4(27042) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 1);
+    assert(g_connect_calls == 0);
+
+    listen_fd(4);
+    assert(connect_v4(27042) == 0);
+    assert(g_connect_calls == 1);
+    assert(g_detector_calls == 1);
+}
+
+static void test_tcp_listener_does_not_authorize_udp_connect(void) {
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
+    g_fd_type[3] = SOCK_DGRAM;
+    assert(connect_v4(27042) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 1);
+    assert(g_connect_calls == 0);
 }
 
 static void test_internal_and_stale_reuse(void) {
@@ -372,6 +463,7 @@ static void test_internal_and_stale_reuse(void) {
 
     reset_state();
     bind_v4(4, INADDR_LOOPBACK, 2222);
+    listen_fd(4);
     assert(connect_v4(2222) == 0);
     struct sockaddr_in other = v4_addr(INADDR_LOOPBACK, 8080);
     memcpy(&g_fd_addr[4], &other, sizeof(other));
@@ -411,6 +503,9 @@ int main(void) {
     test_listen_registers_prebound_endpoint();
     test_reuseport_multiple_listeners_and_pruning();
     test_listener_matching_rules();
+    test_udp_bind_does_not_authorize_tcp_connect();
+    test_tcp_bind_requires_listen();
+    test_tcp_listener_does_not_authorize_udp_connect();
     test_internal_and_stale_reuse();
 
     puts("verify-sandbox-sockets: restricted-loopback socket coverage passed");
@@ -423,6 +518,7 @@ pieces = [
     port_restricted,
     bound_endpoint,
     note_fd,
+    fd_type,
     matches,
     connect,
     bind,

@@ -838,6 +838,7 @@ static BOOL shdw_connect_port_restricted(uint16_t port) {
 
 typedef struct {
     BOOL used;
+    BOOL listening;
     int fd;
 } shdw_socket_owned_t;
 
@@ -900,7 +901,8 @@ static BOOL shdw_socket_bound_endpoint(int fd, uint16_t* out_port,
     return YES;
 }
 
-static void shdw_socket_owned_note_fd(int fd) {
+static void shdw_socket_owned_note_fd(int fd, BOOL listening,
+                                      BOOL set_listening) {
     uint16_t port = 0;
     BOOL serves_v4 = NO;
     BOOL serves_v6 = NO;
@@ -924,6 +926,7 @@ static void shdw_socket_owned_note_fd(int fd) {
     if(!tracked) {
         if(found >= 0) {
             shdw_socket_owned[found].used = NO;
+            shdw_socket_owned[found].listening = NO;
             shdw_socket_owned[found].fd = -1;
         }
     } else if(found < 0) {
@@ -932,13 +935,38 @@ static void shdw_socket_owned_note_fd(int fd) {
             free_slot = (int) (next_slot++ % SHDW_SOCKET_OWNED_MAX);
         }
         shdw_socket_owned[free_slot].used = YES;
+        shdw_socket_owned[free_slot].listening = listening;
         shdw_socket_owned[free_slot].fd = fd;
+    } else if(set_listening) {
+        shdw_socket_owned[found].listening = listening;
     }
 
     pthread_mutex_unlock(&shdw_socket_owned_lock);
 }
 
-static BOOL shdw_socket_owned_matches(int family, uint16_t port) {
+static BOOL shdw_socket_fd_type(int fd, int* out_type) {
+    if(fd < 0 || !out_type) {
+        return NO;
+    }
+
+    int type = 0;
+    socklen_t option_len = (socklen_t) sizeof(type);
+    if(getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &option_len) != 0 ||
+       option_len < (socklen_t) sizeof(type)) {
+        return NO;
+    }
+
+    *out_type = type;
+    return YES;
+}
+
+static BOOL shdw_socket_owned_matches(int connect_fd, int family, uint16_t port) {
+    int connect_type = 0;
+    if(!shdw_socket_fd_type(connect_fd, &connect_type) ||
+       (connect_type != SOCK_STREAM && connect_type != SOCK_DGRAM)) {
+        return NO;
+    }
+
     BOOL matched = NO;
 
     pthread_mutex_lock(&shdw_socket_owned_lock);
@@ -954,7 +982,17 @@ static BOOL shdw_socket_owned_matches(int family, uint16_t port) {
         BOOL serves_v6 = NO;
         if(!shdw_socket_bound_endpoint(fd, &bound_port, &serves_v4, &serves_v6)) {
             shdw_socket_owned[i].used = NO;
+            shdw_socket_owned[i].listening = NO;
             shdw_socket_owned[i].fd = -1;
+            continue;
+        }
+
+        int bound_type = 0;
+        if(!shdw_socket_fd_type(fd, &bound_type) || bound_type != connect_type) {
+            continue;
+        }
+
+        if(connect_type == SOCK_STREAM && !shdw_socket_owned[i].listening) {
             continue;
         }
 
@@ -981,7 +1019,7 @@ static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t a
             if(sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
                 uint16_t port = ntohs(sin->sin_port);
                 if(shdw_connect_port_restricted(port)) {
-                    if(shdw_socket_owned_matches(AF_INET, port)) {
+                    if(shdw_socket_owned_matches(sockfd, AF_INET, port)) {
                         return original_connect(sockfd, addr, addrlen);
                     }
                     shdw_detector_detected("connect");
@@ -994,7 +1032,7 @@ static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t a
             if(IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
                 uint16_t port = ntohs(sin6->sin6_port);
                 if(shdw_connect_port_restricted(port)) {
-                    if(shdw_socket_owned_matches(AF_INET6, port)) {
+                    if(shdw_socket_owned_matches(sockfd, AF_INET6, port)) {
                         return original_connect(sockfd, addr, addrlen);
                     }
                     shdw_detector_detected("connect");
@@ -1013,7 +1051,7 @@ static int replaced_bind(int sockfd, const struct sockaddr *addr, socklen_t addr
     BOOL external = isCallerExternal();
     int result = original_bind(sockfd, addr, addrlen);
     if(external && result == 0) {
-        shdw_socket_owned_note_fd(sockfd);
+        shdw_socket_owned_note_fd(sockfd, NO, YES);
     }
     return result;
 }
@@ -1023,7 +1061,7 @@ static int replaced_listen(int sockfd, int backlog) {
     BOOL external = isCallerExternal();
     int result = original_listen(sockfd, backlog);
     if(external && result == 0) {
-        shdw_socket_owned_note_fd(sockfd);
+        shdw_socket_owned_note_fd(sockfd, YES, YES);
     }
     return result;
 }
@@ -1041,7 +1079,7 @@ static int replaced_setsockopt(int sockfd, int level, int option_name,
         int enabled = 0;
         memcpy(&enabled, option_value, sizeof(enabled));
         if(enabled != 0) {
-            shdw_socket_owned_note_fd(sockfd);
+            shdw_socket_owned_note_fd(sockfd, NO, NO);
         }
     }
     return result;
