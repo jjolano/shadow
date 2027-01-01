@@ -86,12 +86,23 @@ deny = anchor(dispatch, "shdw_socket_connect_denied(fd, addr, addrlen)", pre)
 detect = anchor(dispatch, 'shdw_detector_detected("connect")', deny)
 refuse = anchor(dispatch, "errno = ECONNREFUSED", detect)
 forward = anchor(dispatch, "result = shdw_syscall_forward(number, args)", pre)
+pre_slice = dispatch[pre:forward]
 assert deny < detect < refuse < forward, \
     "raw socket connect denial must run before forwarding"
+assert "number == SYS_connect || number == SYS_connect_nocancel" in pre_slice, \
+    "raw connect denial must cover SYS_connect_nocancel too"
+assert "sk_fd = fd;" in pre_slice and \
+       "sk_level = (int) va_arg(inspect, intptr_t);" in pre_slice and \
+       "sk_option = (int) va_arg(inspect, intptr_t);" in pre_slice and \
+       "sk_optval = va_arg(inspect, const void *);" in pre_slice and \
+       "sk_optlen = (socklen_t) va_arg(inspect, intptr_t);" in pre_slice, \
+    "raw bind/listen/setsockopt arguments must be captured for after-success tracking"
 after = anchor(dispatch, "case SHADW_RAW_CAT_SOCKET:", forward)
-assert "shdw_socket_note_bind(sk_fd)" in dispatch[after:] and \
-       "shdw_socket_note_listen(sk_fd)" in dispatch[after:] and \
-       "shdw_socket_note_setsockopt(" in dispatch[after:], \
+post_slice = dispatch[after:]
+assert "if(result == 0)" in post_slice and \
+       "shdw_socket_note_bind(sk_fd)" in post_slice and \
+       "shdw_socket_note_listen(sk_fd)" in post_slice and \
+       "shdw_socket_note_setsockopt(" in post_slice, \
     "raw bind/listen/setsockopt must record app-owned endpoints after success"
 for symbol in ("bind", "listen", "setsockopt"):
     assert f"hookFunction:sym_{symbol}" in install
