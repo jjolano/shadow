@@ -2,7 +2,8 @@
 
 Covers connect denial, app-owned bind/listen endpoints, SO_REUSEPORT
 registration, multiple listeners, IPv4/IPv6 wildcard and loopback matching,
-internal-caller pass-through, and stale-fd pruning.
+internal-caller pass-through, stale-fd pruning, and the shared helpers used by
+the raw syscall dispatch (connect, bind, listen, setsockopt).
 """
 
 import subprocess
@@ -17,6 +18,10 @@ from verify_common import anchor, brace_body
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src/ShadowCore.dylib/hooks/Universal/sandbox.x"
 source = SOURCE.read_text()
+SYSCALL = ROOT / "src/ShadowCore.dylib/hooks/Universal/syscall.x"
+syscall_source = SYSCALL.read_text()
+RAW_DEF = ROOT / "src/ShadowCore.dylib/hooks/Universal/RawSyscalls.def"
+raw_def = RAW_DEF.read_text()
 
 port_restricted = brace_body(
     source, "static BOOL shdw_connect_port_restricted(")
@@ -27,32 +32,67 @@ note_fd = brace_body(
 fd_type = brace_body(source, "static BOOL shdw_socket_fd_type(")
 matches = brace_body(
     source, "static BOOL shdw_socket_owned_matches(")
+connect_denied = brace_body(source, "BOOL shdw_socket_connect_denied(")
+note_bind = brace_body(source, "void shdw_socket_note_bind(")
+note_listen = brace_body(source, "void shdw_socket_note_listen(")
+note_setsockopt = brace_body(source, "void shdw_socket_note_setsockopt(")
 connect = brace_body(source, "static int replaced_connect(")
 bind = brace_body(source, "static int replaced_bind(")
 listen = brace_body(source, "static int replaced_listen(")
 setsockopt = brace_body(source, "static int replaced_setsockopt(")
 install = brace_body(source, "void shdw_universal_sandbox(")
 
-assert anchor(connect, "shdw_socket_owned_matches(sockfd, AF_INET") < \
+assert anchor(connect_denied, "shdw_socket_owned_matches(sockfd, AF_INET") < \
+       anchor(connect_denied, "IN6_IS_ADDR_LOOPBACK"), \
+    "IPv4 ownership check must precede IPv6 branch"
+assert "shdw_socket_owned_matches(sockfd, AF_INET6" in connect_denied
+assert anchor(connect, "shdw_socket_connect_denied") < \
        anchor(connect, 'shdw_detector_detected("connect")'), \
     "connect denial must consult app-owned endpoints before firing detector"
-ipv6 = anchor(connect, "IN6_IS_ADDR_LOOPBACK")
-assert anchor(connect, "shdw_socket_owned_matches(sockfd, AF_INET6", ipv6) < \
-       anchor(connect, 'shdw_detector_detected("connect")', ipv6), \
-    "IPv6 connect denial must consult app-owned endpoints first"
 assert "SO_TYPE" in fd_type
 assert "bound_type != connect_type" in matches and \
        "!shdw_socket_owned[i].listening" in matches, \
     "owned endpoints must match socket type and require a listener"
-assert "shdw_socket_owned_note_fd(sockfd, YES, YES)" in listen and \
-       "shdw_socket_owned_note_fd(sockfd, NO, YES)" in bind and \
-       "shdw_socket_owned_note_fd(sockfd, NO, NO)" in setsockopt, \
+assert "shdw_socket_owned_note_fd(sockfd, YES, YES)" in note_listen and \
+       "shdw_socket_owned_note_fd(sockfd, NO, YES)" in note_bind and \
+       "shdw_socket_owned_note_fd(sockfd, NO, NO)" in note_setsockopt, \
     "bind/listen must set listen state and setsockopt must preserve it"
-assert "original_bind(" in bind and "shdw_socket_owned_note_fd(" in bind
-assert "original_listen(" in listen and "shdw_socket_owned_note_fd(" in listen
-assert "SO_REUSEPORT" in setsockopt and \
-       "shdw_socket_owned_note_fd(" in setsockopt, \
+assert "SO_REUSEPORT" in note_setsockopt, \
     "setsockopt SO_REUSEPORT must refresh app-owned endpoint coverage"
+assert "original_bind(" in bind and "shdw_socket_note_bind(" in bind
+assert "original_listen(" in listen and "shdw_socket_note_listen(" in listen
+assert "original_setsockopt(" in setsockopt and \
+       "shdw_socket_note_setsockopt(" in setsockopt
+for symbol, helper in (("bind", "shdw_socket_note_bind"),
+                       ("listen", "shdw_socket_note_listen"),
+                       ("setsockopt", "shdw_socket_note_setsockopt")):
+    assert helper in source
+
+# Raw syscall surface: registry rows, forwarding shapes, and dispatch
+# pre-check/after-success hooks all share the same helpers as the libc lane.
+for number, fwd in (("SYS_connect", "SOCKADDR"),
+                    ("SYS_connect_nocancel", "SOCKADDR"),
+                    ("SYS_bind", "SOCKADDR"),
+                    ("SYS_listen", "SOCKLISTEN"),
+                    ("SYS_setsockopt", "SETSOCKOPT")):
+    anchor(raw_def, f"SHADW_RAWSYSCALL({number}, SOCKET, {fwd}, 0, 0)")
+for shape in ("SHDW_FWD_3(SOCKADDR, int, const struct sockaddr *, socklen_t)",
+              "SHDW_FWD_2(SOCKLISTEN, int, int)",
+              "SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)"):
+    anchor(syscall_source, shape)
+dispatch = brace_body(syscall_source, "static long shdw_syscall_dispatch(")
+pre = anchor(dispatch, "case SHADW_RAW_CAT_SOCKET:")
+deny = anchor(dispatch, "shdw_socket_connect_denied(fd, addr, addrlen)", pre)
+detect = anchor(dispatch, 'shdw_detector_detected("connect")', deny)
+refuse = anchor(dispatch, "errno = ECONNREFUSED", detect)
+forward = anchor(dispatch, "result = shdw_syscall_forward(number, args)", pre)
+assert deny < detect < refuse < forward, \
+    "raw socket connect denial must run before forwarding"
+after = anchor(dispatch, "case SHADW_RAW_CAT_SOCKET:", forward)
+assert "shdw_socket_note_bind(sk_fd)" in dispatch[after:] and \
+       "shdw_socket_note_listen(sk_fd)" in dispatch[after:] and \
+       "shdw_socket_note_setsockopt(" in dispatch[after:], \
+    "raw bind/listen/setsockopt must record app-owned endpoints after success"
 for symbol in ("bind", "listen", "setsockopt"):
     assert f"hookFunction:sym_{symbol}" in install
     assert f'hookRebindSymbol:@"{symbol}"' in install
@@ -492,6 +532,38 @@ static void test_internal_and_stale_reuse(void) {
 """
 
 TESTS = r"""
+static void test_shared_raw_helpers(void) {
+    reset_state();
+    g_fd_type[4] = SOCK_STREAM;
+    struct sockaddr_in sin = v4_addr(INADDR_LOOPBACK, 27042);
+    assert(test_original_bind(4, (const struct sockaddr *)&sin,
+                              sizeof(sin)) == 0);
+    errno = EAGAIN;
+    shdw_socket_note_bind(4);
+    assert(shdw_socket_connect_denied(3, (const struct sockaddr *)&sin,
+                                      sizeof(sin)) == YES);
+    assert(errno == EAGAIN);
+    shdw_socket_note_listen(4);
+    assert(shdw_socket_connect_denied(3, (const struct sockaddr *)&sin,
+                                      sizeof(sin)) == NO);
+    assert(errno == EAGAIN);
+
+    reset_state();
+    g_fd_type[4] = SOCK_STREAM;
+    assert(test_original_bind(4, (const struct sockaddr *)&sin,
+                              sizeof(sin)) == 0);
+    shdw_socket_note_bind(4);
+    shdw_socket_note_listen(4);
+    int one = 1;
+    shdw_socket_note_setsockopt(4, SOL_SOCKET, SO_REUSEPORT, &one,
+                                (socklen_t)sizeof(one));
+    assert(shdw_socket_connect_denied(3, (const struct sockaddr *)&sin,
+                                      sizeof(sin)) == NO);
+    shdw_socket_note_setsockopt(4, SOL_SOCKET, SO_REUSEPORT, &one, 0);
+    assert(shdw_socket_connect_denied(3, (const struct sockaddr *)&sin,
+                                      sizeof(sin)) == NO);
+}
+
 int main(void) {
     original_connect = test_original_connect;
     original_bind = test_original_bind;
@@ -507,6 +579,7 @@ int main(void) {
     test_tcp_bind_requires_listen();
     test_tcp_listener_does_not_authorize_udp_connect();
     test_internal_and_stale_reuse();
+    test_shared_raw_helpers();
 
     puts("verify-sandbox-sockets: restricted-loopback socket coverage passed");
     return 0;
@@ -520,6 +593,10 @@ pieces = [
     note_fd,
     fd_type,
     matches,
+    connect_denied,
+    note_bind,
+    note_listen,
+    note_setsockopt,
     connect,
     bind,
     listen,

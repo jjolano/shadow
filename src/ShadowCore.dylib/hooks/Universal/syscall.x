@@ -12,7 +12,20 @@
 #import <sys/mount.h>
 #import <sys/event.h>
 #import <sys/mman.h>
+#import <sys/socket.h>
 #import <libkern/OSCacheControl.h>
+
+// Shared restricted-loopback socket policy implemented in sandbox.x (the
+// libc hooks and this raw dispatch must agree on endpoint ownership).
+extern BOOL shdw_socket_connect_denied(int sockfd,
+                                       const struct sockaddr *addr,
+                                       socklen_t addrlen);
+extern void shdw_socket_note_bind(int sockfd);
+extern void shdw_socket_note_listen(int sockfd);
+extern void shdw_socket_note_setsockopt(int sockfd, int level,
+                                        int option_name,
+                                        const void *option_value,
+                                        socklen_t option_len);
 
 // Forward declaration: shared post-success csops policy, defined in the
 // csops section below (used by the raw SYS_csops dispatch case).
@@ -603,6 +616,11 @@ static long shdw_fwd_MMAP(int number, va_list args) {
 
 SHDW_FWD_4(CSOPS, pid_t, unsigned int, void *, size_t)
 
+// Raw socket syscall shapes (hooks/sandbox.x owns the policy).
+SHDW_FWD_3(SOCKADDR, int, const struct sockaddr *, socklen_t)
+SHDW_FWD_2(SOCKLISTEN, int, int)
+SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)
+
 static long shdw_fwd_SYSCTL(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
     intptr_t a2 = va_arg(args, intptr_t);
@@ -974,6 +992,13 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
     int mm_flags = 0;
     void* mu_addr = NULL;
     size_t mu_len = 0;
+
+    // Raw socket syscall policy args (hoisted; after-success endpoint note).
+    int sk_fd = -1;
+    int sk_level = 0;
+    int sk_option = 0;
+    const void* sk_optval = NULL;
+    socklen_t sk_optlen = 0;
 
     // Caller classification is read at the HOOK SITE (replaced_syscall /
     // replaced___syscall) and threaded in: this dispatch is a real, non-inlined
@@ -1695,6 +1720,35 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 sfs_buf = va_arg(inspect, struct statfs *);
             } break;
 
+            case SHADW_RAW_CAT_SOCKET: {
+                int fd = (int) va_arg(inspect, intptr_t);
+
+                if(number == SYS_connect || number == SYS_connect_nocancel) {
+                    const struct sockaddr* addr =
+                        va_arg(inspect, const struct sockaddr *);
+                    socklen_t addrlen = (socklen_t) va_arg(inspect, intptr_t);
+                    if(shdw_socket_connect_denied(fd, addr, addrlen)) {
+                        shdw_detector_detected("connect");
+                        errno = ECONNREFUSED;
+                        va_end(inspect);
+                        return -1;
+                    }
+                } else if(number == SYS_bind) {
+                    (void) va_arg(inspect, const struct sockaddr *);
+                    (void) va_arg(inspect, intptr_t);  // socklen_t
+                    sk_fd = fd;
+                } else if(number == SYS_listen) {
+                    (void) va_arg(inspect, intptr_t);  // backlog
+                    sk_fd = fd;
+                } else if(number == SYS_setsockopt) {
+                    sk_fd = fd;
+                    sk_level = (int) va_arg(inspect, intptr_t);
+                    sk_option = (int) va_arg(inspect, intptr_t);
+                    sk_optval = va_arg(inspect, const void *);
+                    sk_optlen = (socklen_t) va_arg(inspect, intptr_t);
+                }
+            } break;
+
             case SHADW_RAW_CAT_ACCESSX:
                 // argument (uses the real credential); capture all arguments
                 // for forwarding and after-success filtering.
@@ -1974,6 +2028,21 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 if(result == 0 && mu_addr && mu_len) {
                     int saved_errno = errno;
                     shdw_svc_jit_untrack_range(mu_addr, mu_len);
+                    errno = saved_errno;
+                }
+                break;
+
+            case SHADW_RAW_CAT_SOCKET:
+                if(result == 0) {
+                    int saved_errno = errno;
+                    if(number == SYS_bind) {
+                        shdw_socket_note_bind(sk_fd);
+                    } else if(number == SYS_listen) {
+                        shdw_socket_note_listen(sk_fd);
+                    } else if(number == SYS_setsockopt) {
+                        shdw_socket_note_setsockopt(
+                            sk_fd, sk_level, sk_option, sk_optval, sk_optlen);
+                    }
                     errno = saved_errno;
                 }
                 break;

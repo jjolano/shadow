@@ -903,6 +903,7 @@ static BOOL shdw_socket_bound_endpoint(int fd, uint16_t* out_port,
 
 static void shdw_socket_owned_note_fd(int fd, BOOL listening,
                                       BOOL set_listening) {
+    int saved_errno = errno;
     uint16_t port = 0;
     BOOL serves_v4 = NO;
     BOOL serves_v6 = NO;
@@ -942,6 +943,7 @@ static void shdw_socket_owned_note_fd(int fd, BOOL listening,
     }
 
     pthread_mutex_unlock(&shdw_socket_owned_lock);
+    errno = saved_errno;
 }
 
 static BOOL shdw_socket_fd_type(int fd, int* out_type) {
@@ -961,9 +963,11 @@ static BOOL shdw_socket_fd_type(int fd, int* out_type) {
 }
 
 static BOOL shdw_socket_owned_matches(int connect_fd, int family, uint16_t port) {
+    int saved_errno = errno;
     int connect_type = 0;
     if(!shdw_socket_fd_type(connect_fd, &connect_type) ||
        (connect_type != SOCK_STREAM && connect_type != SOCK_DGRAM)) {
+        errno = saved_errno;
         return NO;
     }
 
@@ -1004,7 +1008,65 @@ static BOOL shdw_socket_owned_matches(int connect_fd, int family, uint16_t port)
     }
 
     pthread_mutex_unlock(&shdw_socket_owned_lock);
+    errno = saved_errno;
     return matched;
+}
+
+// Shared by the libc hooks here and the raw syscall dispatch in syscall.x.
+// Non-static under the dylib's hidden visibility; no caller classification
+// inside (the call sites decide whether the call is external).
+BOOL shdw_socket_connect_denied(int sockfd, const struct sockaddr *addr,
+                                socklen_t addrlen) {
+    int saved_errno = errno;
+    BOOL denied = NO;
+
+    if(addr && addrlen >= sizeof(struct sockaddr)) {
+        if(addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+            if(sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+                uint16_t port = ntohs(sin->sin_port);
+                if(shdw_connect_port_restricted(port) &&
+                   !shdw_socket_owned_matches(sockfd, AF_INET, port)) {
+                    denied = YES;
+                }
+            }
+        } else if(addr->sa_family == AF_INET6 &&
+                  addrlen >= sizeof(struct sockaddr_in6)) {
+            const struct sockaddr_in6 *sin6 =
+                (const struct sockaddr_in6 *)addr;
+            if(IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
+                uint16_t port = ntohs(sin6->sin6_port);
+                if(shdw_connect_port_restricted(port) &&
+                   !shdw_socket_owned_matches(sockfd, AF_INET6, port)) {
+                    denied = YES;
+                }
+            }
+        }
+    }
+
+    errno = saved_errno;
+    return denied;
+}
+
+void shdw_socket_note_bind(int sockfd) {
+    shdw_socket_owned_note_fd(sockfd, NO, YES);
+}
+
+void shdw_socket_note_listen(int sockfd) {
+    shdw_socket_owned_note_fd(sockfd, YES, YES);
+}
+
+void shdw_socket_note_setsockopt(int sockfd, int level, int option_name,
+                                 const void *option_value,
+                                 socklen_t option_len) {
+    if(level == SOL_SOCKET && option_name == SO_REUSEPORT && option_value &&
+       option_len >= (socklen_t) sizeof(int)) {
+        int enabled = 0;
+        memcpy(&enabled, option_value, sizeof(enabled));
+        if(enabled != 0) {
+            shdw_socket_owned_note_fd(sockfd, NO, NO);
+        }
+    }
 }
 
 static int (*original_connect)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
@@ -1013,34 +1075,10 @@ static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t a
         return original_connect(sockfd, addr, addrlen);
     }
 
-    if(addr && addrlen >= sizeof(struct sockaddr)) {
-        if(addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
-            const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
-            if(sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
-                uint16_t port = ntohs(sin->sin_port);
-                if(shdw_connect_port_restricted(port)) {
-                    if(shdw_socket_owned_matches(sockfd, AF_INET, port)) {
-                        return original_connect(sockfd, addr, addrlen);
-                    }
-                    shdw_detector_detected("connect");
-                    errno = ECONNREFUSED;
-                    return -1;
-                }
-            }
-        } else if(addr->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
-            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
-            if(IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
-                uint16_t port = ntohs(sin6->sin6_port);
-                if(shdw_connect_port_restricted(port)) {
-                    if(shdw_socket_owned_matches(sockfd, AF_INET6, port)) {
-                        return original_connect(sockfd, addr, addrlen);
-                    }
-                    shdw_detector_detected("connect");
-                    errno = ECONNREFUSED;
-                    return -1;
-                }
-            }
-        }
+    if(shdw_socket_connect_denied(sockfd, addr, addrlen)) {
+        shdw_detector_detected("connect");
+        errno = ECONNREFUSED;
+        return -1;
     }
 
     return original_connect(sockfd, addr, addrlen);
@@ -1051,7 +1089,7 @@ static int replaced_bind(int sockfd, const struct sockaddr *addr, socklen_t addr
     BOOL external = isCallerExternal();
     int result = original_bind(sockfd, addr, addrlen);
     if(external && result == 0) {
-        shdw_socket_owned_note_fd(sockfd, NO, YES);
+        shdw_socket_note_bind(sockfd);
     }
     return result;
 }
@@ -1061,7 +1099,7 @@ static int replaced_listen(int sockfd, int backlog) {
     BOOL external = isCallerExternal();
     int result = original_listen(sockfd, backlog);
     if(external && result == 0) {
-        shdw_socket_owned_note_fd(sockfd, YES, YES);
+        shdw_socket_note_listen(sockfd);
     }
     return result;
 }
@@ -1073,14 +1111,9 @@ static int replaced_setsockopt(int sockfd, int level, int option_name,
     BOOL external = isCallerExternal();
     int result = original_setsockopt(sockfd, level, option_name, option_value,
                                      option_len);
-    if(external && result == 0 && level == SOL_SOCKET &&
-       option_name == SO_REUSEPORT && option_value &&
-       option_len >= (socklen_t) sizeof(int)) {
-        int enabled = 0;
-        memcpy(&enabled, option_value, sizeof(enabled));
-        if(enabled != 0) {
-            shdw_socket_owned_note_fd(sockfd, NO, NO);
-        }
+    if(external && result == 0) {
+        shdw_socket_note_setsockopt(sockfd, level, option_name, option_value,
+                                    option_len);
     }
     return result;
 }
