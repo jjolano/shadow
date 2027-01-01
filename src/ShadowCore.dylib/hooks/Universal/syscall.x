@@ -13,6 +13,7 @@
 #import <sys/event.h>
 #import <sys/mman.h>
 #import <sys/socket.h>
+#import <sys/uio.h>
 #import <libkern/OSCacheControl.h>
 
 // Shared restricted-loopback socket policy implemented in sandbox.x (the
@@ -20,6 +21,8 @@
 extern BOOL shdw_socket_connect_denied(int sockfd,
                                        const struct sockaddr *addr,
                                        socklen_t addrlen);
+extern BOOL shdw_socket_connectx_denied(int sockfd,
+                                        const sa_endpoints_t *endpoints);
 extern void shdw_socket_note_bind(int sockfd);
 extern void shdw_socket_note_listen(int sockfd);
 extern void shdw_socket_note_setsockopt(int sockfd, int level,
@@ -620,6 +623,24 @@ SHDW_FWD_4(CSOPS, pid_t, unsigned int, void *, size_t)
 SHDW_FWD_3(SOCKADDR, int, const struct sockaddr *, socklen_t)
 SHDW_FWD_2(SOCKLISTEN, int, int)
 SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)
+
+// connectx(fd, endpoints, associd, flags, iov, iovcnt, lenp, connidp).
+static long shdw_fwd_CONNECTX(int number, va_list args) {
+    intptr_t a1 = va_arg(args, intptr_t);
+    intptr_t a2 = va_arg(args, intptr_t);
+    intptr_t a3 = va_arg(args, intptr_t);
+    intptr_t a4 = va_arg(args, intptr_t);
+    intptr_t a5 = va_arg(args, intptr_t);
+    intptr_t a6 = va_arg(args, intptr_t);
+    intptr_t a7 = va_arg(args, intptr_t);
+    intptr_t a8 = va_arg(args, intptr_t);
+    return original_syscall(number, (int) a1,
+                            (const sa_endpoints_t *) a2,
+                            (sae_associd_t) a3, (unsigned int) a4,
+                            (const struct iovec *) a5,
+                            (unsigned int) a6, (size_t *) a7,
+                            (sae_connid_t *) a8);
+}
 
 static long shdw_fwd_SYSCTL(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
@@ -1722,17 +1743,17 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
 
             case SHADW_RAW_CAT_SOCKET: {
                 int fd = (int) va_arg(inspect, intptr_t);
+                BOOL denied = NO;
 
                 if(number == SYS_connect || number == SYS_connect_nocancel) {
                     const struct sockaddr* addr =
                         va_arg(inspect, const struct sockaddr *);
                     socklen_t addrlen = (socklen_t) va_arg(inspect, intptr_t);
-                    if(shdw_socket_connect_denied(fd, addr, addrlen)) {
-                        shdw_detector_detected("connect");
-                        errno = ECONNREFUSED;
-                        va_end(inspect);
-                        return -1;
-                    }
+                    denied = shdw_socket_connect_denied(fd, addr, addrlen);
+                } else if(number == SYS_connectx) {
+                    const sa_endpoints_t* endpoints =
+                        va_arg(inspect, const sa_endpoints_t *);
+                    denied = shdw_socket_connectx_denied(fd, endpoints);
                 } else if(number == SYS_bind) {
                     (void) va_arg(inspect, const struct sockaddr *);
                     (void) va_arg(inspect, intptr_t);  // socklen_t
@@ -1746,6 +1767,13 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                     sk_option = (int) va_arg(inspect, intptr_t);
                     sk_optval = va_arg(inspect, const void *);
                     sk_optlen = (socklen_t) va_arg(inspect, intptr_t);
+                }
+
+                if(denied) {
+                    shdw_detector_detected("connect");
+                    errno = ECONNREFUSED;
+                    va_end(inspect);
+                    return -1;
                 }
             } break;
 

@@ -1048,6 +1048,14 @@ BOOL shdw_socket_connect_denied(int sockfd, const struct sockaddr *addr,
     return denied;
 }
 
+BOOL shdw_socket_connectx_denied(int sockfd, const sa_endpoints_t *endpoints) {
+    if(!endpoints || !endpoints->sae_dstaddr) {
+        return NO;
+    }
+    return shdw_socket_connect_denied(sockfd, endpoints->sae_dstaddr,
+                                      endpoints->sae_dstaddrlen);
+}
+
 void shdw_socket_note_bind(int sockfd) {
     shdw_socket_owned_note_fd(sockfd, NO, YES);
 }

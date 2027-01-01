@@ -3,7 +3,7 @@
 Covers connect denial, app-owned bind/listen endpoints, SO_REUSEPORT
 registration, multiple listeners, IPv4/IPv6 wildcard and loopback matching,
 internal-caller pass-through, stale-fd pruning, and the shared helpers used by
-the raw syscall dispatch (connect, bind, listen, setsockopt).
+the raw syscall dispatch (connect, connectx, bind, listen, setsockopt).
 """
 
 import subprocess
@@ -33,6 +33,7 @@ fd_type = brace_body(source, "static BOOL shdw_socket_fd_type(")
 matches = brace_body(
     source, "static BOOL shdw_socket_owned_matches(")
 connect_denied = brace_body(source, "BOOL shdw_socket_connect_denied(")
+connectx_denied = brace_body(source, "BOOL shdw_socket_connectx_denied(")
 note_bind = brace_body(source, "void shdw_socket_note_bind(")
 note_listen = brace_body(source, "void shdw_socket_note_listen(")
 note_setsockopt = brace_body(source, "void shdw_socket_note_setsockopt(")
@@ -46,6 +47,9 @@ assert anchor(connect_denied, "shdw_socket_owned_matches(sockfd, AF_INET") < \
        anchor(connect_denied, "IN6_IS_ADDR_LOOPBACK"), \
     "IPv4 ownership check must precede IPv6 branch"
 assert "shdw_socket_owned_matches(sockfd, AF_INET6" in connect_denied
+assert "endpoints->sae_dstaddr" in connectx_denied and \
+       "endpoints->sae_dstaddrlen" in connectx_denied, \
+    "connectx policy must read the destination endpoint pointer and length"
 assert anchor(connect, "shdw_socket_connect_denied") < \
        anchor(connect, 'shdw_detector_detected("connect")'), \
     "connect denial must consult app-owned endpoints before firing detector"
@@ -72,6 +76,7 @@ for symbol, helper in (("bind", "shdw_socket_note_bind"),
 # pre-check/after-success hooks all share the same helpers as the libc lane.
 for number, fwd in (("SYS_connect", "SOCKADDR"),
                     ("SYS_connect_nocancel", "SOCKADDR"),
+                    ("SYS_connectx", "CONNECTX"),
                     ("SYS_bind", "SOCKADDR"),
                     ("SYS_listen", "SOCKLISTEN"),
                     ("SYS_setsockopt", "SETSOCKOPT")):
@@ -80,6 +85,15 @@ for shape in ("SHDW_FWD_3(SOCKADDR, int, const struct sockaddr *, socklen_t)",
               "SHDW_FWD_2(SOCKLISTEN, int, int)",
               "SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)"):
     anchor(syscall_source, shape)
+connectx_fwd = brace_body(syscall_source, "static long shdw_fwd_CONNECTX(")
+for assignment in ("intptr_t a1 =", "intptr_t a2 =", "intptr_t a3 =",
+                   "intptr_t a4 =", "intptr_t a5 =", "intptr_t a6 =",
+                   "intptr_t a7 =", "intptr_t a8 ="):
+    assert assignment in connectx_fwd
+for cast in ("(const sa_endpoints_t *) a2", "(sae_associd_t) a3",
+             "(unsigned int) a4", "(const struct iovec *) a5",
+             "(unsigned int) a6", "(size_t *) a7", "(sae_connid_t *) a8"):
+    assert cast in connectx_fwd, f"connectx forwarder missing {cast}"
 dispatch = brace_body(syscall_source, "static long shdw_syscall_dispatch(")
 pre = anchor(dispatch, "case SHADW_RAW_CAT_SOCKET:")
 deny = anchor(dispatch, "shdw_socket_connect_denied(fd, addr, addrlen)", pre)
@@ -91,6 +105,12 @@ assert deny < detect < refuse < forward, \
     "raw socket connect denial must run before forwarding"
 assert "number == SYS_connect || number == SYS_connect_nocancel" in pre_slice, \
     "raw connect denial must cover SYS_connect_nocancel too"
+connectx_deny = anchor(
+    dispatch, "shdw_socket_connectx_denied(fd, endpoints)", pre)
+assert "number == SYS_connectx" in pre_slice and \
+       "const sa_endpoints_t* endpoints" in pre_slice and \
+       connectx_deny < detect < forward, \
+    "raw connectx denial must read endpoints and run before forwarding"
 assert "sk_fd = fd;" in pre_slice and \
        "sk_level = (int) va_arg(inspect, intptr_t);" in pre_slice and \
        "sk_option = (int) va_arg(inspect, intptr_t);" in pre_slice and \
@@ -135,6 +155,15 @@ typedef int BOOL;
 #endif
 #ifndef SO_TYPE
 #define SO_TYPE 3
+#endif
+#ifndef __APPLE__
+typedef struct sa_endpoints {
+    unsigned int sae_srcif;
+    const struct sockaddr *sae_srcaddr;
+    socklen_t sae_srcaddrlen;
+    const struct sockaddr *sae_dstaddr;
+    socklen_t sae_dstaddrlen;
+} sa_endpoints_t;
 #endif
 
 static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
@@ -573,6 +602,17 @@ static void test_shared_raw_helpers(void) {
     shdw_socket_note_setsockopt(4, SOL_SOCKET, SO_REUSEPORT, &one, 0);
     assert(shdw_socket_connect_denied(3, (const struct sockaddr *)&sin,
                                       sizeof(sin)) == NO);
+
+    sa_endpoints_t endpoints = {0};
+    endpoints.sae_dstaddr = (const struct sockaddr *)&sin;
+    endpoints.sae_dstaddrlen = (socklen_t)sizeof(sin);
+    assert(shdw_socket_connectx_denied(3, &endpoints) == NO);
+    assert(shdw_socket_connectx_denied(3, NULL) == NO);
+
+    reset_state();
+    errno = EAGAIN;
+    assert(shdw_socket_connectx_denied(3, &endpoints) == YES);
+    assert(errno == EAGAIN);
 }
 
 int main(void) {
@@ -605,6 +645,7 @@ pieces = [
     fd_type,
     matches,
     connect_denied,
+    connectx_denied,
     note_bind,
     note_listen,
     note_setsockopt,
