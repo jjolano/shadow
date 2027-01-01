@@ -221,3 +221,4 @@ SHADW_RAWSYSCALL(SYS_unmount, PATH, P2I, 0, 0)
 // RW->RX transitions. These bypass the typed mprotect/vm_protect/mmap hooks.
 SHADW_RAWSYSCALL(SYS_mprotect, MPROTECT, MPROTECT, 0, 0)
 SHADW_RAWSYSCALL(SYS_mmap, MMAP, MMAP, 0, 0)
+SHADW_RAWSYSCALL(SYS_munmap, MUNMAP, MUNMAP, 0, 0)

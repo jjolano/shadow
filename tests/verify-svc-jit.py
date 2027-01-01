@@ -68,8 +68,11 @@ assert "writable |= VM_PROT_COPY" in chunk and \
        "if(!anonymous)" in chunk and \
        "if(write_kr != KERN_SUCCESS && anonymous)" in chunk, \
     "file-backed pages must use a private COW patch without COW-breaking JIT pages"
-assert "!pre_publish && !(info.protection & VM_PROT_WRITE)" in chunk, \
-    "writable file-backed mappings must be rejected before patching"
+assert "file_backed_admitted" in chunk and \
+       "shdw_svc_file_backed_is_private(" in chunk and \
+       "!(info.protection & VM_PROT_WRITE)" in chunk and \
+       "!pre_publish" in chunk, \
+    "writable file-backed chunks must be admitted only when private"
 assert "MAP_FIXED" not in source and "VM_FLAGS_OVERWRITE" not in source, \
     "island allocation must use non-overwriting fixed placement"
 assert anchor(install, "_dyld_register_func_for_add_image(") < anchor(install, "shdw_svc_scan_preexisting(")
@@ -82,11 +85,13 @@ assert "shdw_svc_snapshot_region_admitted(" in scan and \
        "file_backed_snapshot" in scan and \
        "shdw_svc_shared_cache_range_known()" in scan and \
        "shdw_svc_range_in_shared_cache(" in scan and \
-       "shdw_svc_range_overlaps_image(" in scan, \
-    "snapshot may admit only read-only file-backed mappings outside a known shared cache"
+       "shdw_svc_range_overlaps_image(" in scan and \
+       "shdw_svc_file_backed_is_private(" in scan, \
+    "snapshot may admit only private or read-only file-backed mappings outside a known shared cache"
 assert "!(protection & VM_PROT_WRITE)" in snapshot_admit and \
+       "private_file_backed" in snapshot_admit and \
        "shared_cache_known" in snapshot_admit, \
-    "snapshot admission must reject writable or unknown-cache file mappings"
+    "snapshot admission must reject shared writable or unknown-cache mappings"
 assert "if(anonymous)" in scan and \
        anchor(scan, "if(anonymous)") < anchor(scan, "shdw_svc_jit_track_range(") and \
        anchor(scan, "shdw_svc_jit_track_range(") < anchor(scan, "shdw_svc_patch_jit_chunk("), \
@@ -96,6 +101,25 @@ assert chunk.count("object_name == MACH_PORT_NULL") == 1, \
 assert "BOOL pre_publish" in chunk, "JIT chunk must support pre-publication patching"
 assert '"mprotect"' in syscall_source and "replaced_mprotect" in syscall_source, \
     "syscall.x must install the mprotect transition hook"
+assert "replaced_munmap" in syscall_source and '"munmap"' in syscall_source and \
+       '"_munmap"' in syscall_source, \
+    "syscall.x must install the munmap range-untracking hook"
+munmap_hook = brace_body(
+    syscall_source, "static int replaced_munmap(void *address, size_t size)")
+assert "original_munmap(" in munmap_hook and \
+       "shdw_svc_jit_untrack_range(" in munmap_hook and \
+       "result == 0" in munmap_hook, \
+    "munmap must untrack only successfully unmapped ranges"
+assert 'if(strcmp(name, "munmap") == 0)' in syscall_source, \
+    "dlsym policy must expose the munmap replacement"
+assert "SHADW_RAWSYSCALL(SYS_munmap, MUNMAP, MUNMAP, 0, 0)" in Path(
+    ROOT / "src/ShadowCore.dylib/hooks/Universal/RawSyscalls.def"
+).read_text(), \
+    "raw SYS_munmap must share the untracking policy"
+raw_munmap = brace_body(
+    syscall_source, "static long shdw_fwd_MUNMAP(int number, va_list args)")
+assert "original_syscall(" in raw_munmap and "a2" in raw_munmap
+assert 'case SHADW_RAW_CAT_MUNMAP:' in syscall_source
 assert '"__mprotect"' in syscall_source and "replaced___mprotect" in syscall_source, \
     "syscall.x must install the __mprotect raw-stub hook"
 assert len(re.findall(r"hookFunction:\s*sym___mprotect", syscall_source)) == 1, \
@@ -203,9 +227,27 @@ assert "shdw_svc_scan_icache_range(" in copy_hook and \
     "mach_vm_copy must copy source->dest and scan the destination range"
 assert 'if(strcmp(name, "mach_vm_copy") == 0)' in syscall_source, \
     "dlsym policy must expose the mach_vm_copy replacement"
+for write_symbol, write_signature in (
+    ("mach_vm_write",
+     "static kern_return_t replaced_mach_vm_write(\n"
+     "    vm_map_t target_task, mach_vm_address_t address, vm_offset_t data,\n"
+     "    mach_msg_type_number_t dataCnt)"),
+    ("vm_write",
+     "static kern_return_t replaced_vm_write(vm_map_t target_task,\n"
+     "                                       vm_address_t address, vm_offset_t data,\n"
+     "                                       mach_msg_type_number_t dataCnt)"),
+):
+    write_hook = brace_body(syscall_source, write_signature)
+    assert f"original_{write_symbol}(" in write_hook and \
+           "shdw_svc_scan_icache_range(" in write_hook and \
+           "target_task == mach_task_self()" in write_hook and \
+           "dataCnt" in write_hook, \
+        f"{write_symbol} must scan the written destination range"
+    assert f'if(strcmp(name, "{write_symbol}") == 0)' in syscall_source, \
+        f"dlsym policy must expose the {write_symbol} replacement"
 for vm_symbol in ("mach_vm_allocate", "mach_vm_deallocate", "vm_map",
                   "vm_remap", "vm_copy", "vm_allocate",
-                  "vm_deallocate"):
+                  "vm_deallocate", "mach_vm_write", "vm_write"):
     assert f"replaced_{vm_symbol}" in syscall_source and \
            f'"{vm_symbol}"' in syscall_source and \
            f'"_{vm_symbol}"' in syscall_source, \
@@ -341,16 +383,26 @@ assert '"sys_icache_invalidate"' in syscall_source and \
     "syscall.x must resolve and hook the exported sys_icache_invalidate"
 assert 'if(strcmp(name, "sys_icache_invalidate") == 0)' in syscall_source, \
     "dlsym policy must expose the sys_icache_invalidate replacement"
-request_region = brace_body(source, "static BOOL shdw_svc_jit_request_region(")
-assert "shdw_svc_jit_track_range(" in request_region, \
+probe_region = brace_body(source, "static BOOL shdw_svc_jit_probe_region(")
+normalize_range = brace_body(
+    source, "static BOOL shdw_svc_jit_normalize_range(")
+assert "shdw_svc_jit_track_range(" in probe_region, \
     "executable transition regions must enter the tracked JIT range table"
-assert "info.protection & VM_PROT_EXECUTE" in request_region and \
-       anchor(request_region, "info.protection & VM_PROT_EXECUTE") < \
-       anchor(request_region, "shdw_svc_jit_track_range("), \
+assert "info.protection & VM_PROT_EXECUTE" in probe_region and \
+       anchor(probe_region, "info.protection & VM_PROT_EXECUTE") < \
+       anchor(probe_region, "shdw_svc_jit_track_range("), \
     "non-executable copies must not pollute the tracked JIT range table"
-assert "shdw_svc_range_in_shared_cache(" in request_region and \
-       "shdw_svc_range_overlaps_image(" in request_region, \
-    "request_region must reject image and shared-cache file-backed mappings"
+assert "shdw_svc_range_in_shared_cache(" in probe_region and \
+       "shdw_svc_range_overlaps_image(" in probe_region, \
+    "probe_region must reject image and shared-cache file-backed mappings"
+assert "shdw_svc_file_backed_is_private(" in probe_region and \
+       "info.protection & VM_PROT_WRITE" in probe_region, \
+    "probe_region must admit writable file mappings only when private"
+assert "end + (page - 1)" in normalize_range and \
+       "page - 1" in normalize_range, \
+    "protection range normalization must round a non-page-multiple size up"
+assert len(re.findall(r"while\(cursor < range_end\)", source)) == 2, \
+    "protection transitions must walk every region in the requested range"
 raw_map = brace_body(source, "static int shdw_svc_raw_mach_vm_map(")
 raw_protect = brace_body(source, "static int shdw_svc_raw_mach_vm_protect(")
 raw_deallocate = brace_body(source, "static int shdw_svc_raw_mach_vm_deallocate(")
@@ -695,14 +747,15 @@ static void test_snapshot_admission(void) {
     const vm_prot_t W = VM_PROT_WRITE;
     const vm_prot_t X = VM_PROT_EXECUTE;
 
-    assert(shdw_svc_snapshot_region_admitted(YES, R | X, NO) == YES);
-    assert(shdw_svc_snapshot_region_admitted(YES, R | W | X, NO) == YES);
-    assert(shdw_svc_snapshot_region_admitted(YES, R | W, NO) == NO);
-    assert(shdw_svc_snapshot_region_admitted(NO, R | X, YES) == YES);
-    assert(shdw_svc_snapshot_region_admitted(NO, R | W | X, YES) == NO);
-    assert(shdw_svc_snapshot_region_admitted(NO, R | X, NO) == NO);
-    assert(shdw_svc_snapshot_region_admitted(NO, R, YES) == NO);
-    assert(shdw_svc_snapshot_region_admitted(NO, R | W, YES) == NO);
+    assert(shdw_svc_snapshot_region_admitted(YES, R | X, NO, NO) == YES);
+    assert(shdw_svc_snapshot_region_admitted(YES, R | W | X, NO, NO) == YES);
+    assert(shdw_svc_snapshot_region_admitted(YES, R | W, NO, NO) == NO);
+    assert(shdw_svc_snapshot_region_admitted(NO, R | X, YES, NO) == YES);
+    assert(shdw_svc_snapshot_region_admitted(NO, R | W | X, YES, NO) == NO);
+    assert(shdw_svc_snapshot_region_admitted(NO, R | W | X, YES, YES) == YES);
+    assert(shdw_svc_snapshot_region_admitted(NO, R | X, NO, NO) == NO);
+    assert(shdw_svc_snapshot_region_admitted(NO, R, YES, NO) == NO);
+    assert(shdw_svc_snapshot_region_admitted(NO, R | W, YES, NO) == NO);
 }
 
 static void test_untrack_range(void) {

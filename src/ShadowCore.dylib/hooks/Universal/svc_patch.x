@@ -5,10 +5,10 @@
 // them. This file scans loaded images' instruction sections and redirects
 // each site to a trampoline applying the same path policy as the syscall(2)
 // dispatch. Install also snapshots executable anonymous regions that predate
-// this dylib (JIT ranges) and read-only file-backed executable mappings
-// outside the dyld image list and shared cache; later publications rescan on
-// write-protect toggles and external instruction-cache invalidations. System
-// images are never patched (re-entrancy);
+// this dylib (JIT ranges) and private or read-only file-backed executable
+// mappings outside the dyld image list and shared cache; later publications
+// rescan on write-protect toggles and external instruction-cache
+// invalidations. System images are never patched (re-entrancy);
 // Shadow's own images are skipped too. Arm64 only: the !__arm64__ (armv7,
 // rootful-legacy)
 // lane is an intentionally empty stub — inline svc sites on 32-bit are NOT
@@ -36,6 +36,7 @@
 #import <unistd.h>
 #import <errno.h>
 #import <sys/mman.h>
+#import <limits.h>
 
 
 #if defined(__arm64__)
@@ -43,6 +44,10 @@
 #if defined(__APPLE__)
 // iOS 11+; weak-imported so rootful-legacy (iOS 9/10) still loads.
 extern const void* _dyld_get_shared_cache_range(size_t*)
+    __attribute__((weak_import));
+// iOS 9/10 fallback classifier for mappings outside the dyld image list.
+extern int proc_regionfilename(int pid, uint64_t address, void* buffer,
+                               uint32_t buffersize)
     __attribute__((weak_import));
 #endif
 
@@ -1129,41 +1134,90 @@ static long shdw_svc_site_const_sysno(const uint32_t* words, size_t nwords, size
 
 // Images that must never be patched (see the file header: recursion safety
 // and trampoline self-protection).
+static BOOL shdw_svc_path_is_shared_cache(const char* path) {
+    if(!path || !path[0]) {
+        return YES;
+    }
+    if(strstr(path, "dyld_shared_cache") != NULL) {
+        return YES;
+    }
+    return strncmp(path, "/System/", 8) == 0 ||
+           strncmp(path, "/usr/", 5) == 0;
+}
+
 static BOOL shdw_svc_range_in_shared_cache(uintptr_t addr, size_t size) {
     if(!size || addr > UINTPTR_MAX - size) {
         return YES;
     }
 
-    size_t length = 0;
-    const void* base = NULL;
 #if defined(__APPLE__)
     if(_dyld_get_shared_cache_range) {
-        base = _dyld_get_shared_cache_range(&length);
+        size_t length = 0;
+        const void* base = _dyld_get_shared_cache_range(&length);
+
+        if(!base || !length) {
+            return NO;
+        }
+
+        uintptr_t start = (uintptr_t)base;
+        if(start > UINTPTR_MAX - length) {
+            return YES;
+        }
+
+        uintptr_t end = start + length;
+        return addr < end && addr + size > start;
+    }
+
+    if(proc_regionfilename) {
+        char path[PATH_MAX];
+        int length = proc_regionfilename(getpid(), (uint64_t)addr, path,
+                                         sizeof(path));
+
+        if(length <= 0) {
+            return YES;
+        }
+        path[sizeof(path) - 1] = '\0';
+        return shdw_svc_path_is_shared_cache(path);
     }
 #endif
-    if(!base || !length) {
-        return NO;
-    }
-
-    uintptr_t start = (uintptr_t)base;
-    if(start > UINTPTR_MAX - length) {
-        return YES;
-    }
-
-    uintptr_t end = start + length;
-    return addr < end && addr + size > start;
+    // No cache-range API and no region-path fallback: refuse file-backed
+    // admission rather than risk patching a shared-cache mapping.
+    return YES;
 }
 
 static BOOL shdw_svc_shared_cache_range_known(void) {
-    size_t length = 0;
 #if defined(__APPLE__)
     if(_dyld_get_shared_cache_range) {
+        size_t length = 0;
         return _dyld_get_shared_cache_range(&length) != NULL && length != 0;
     }
+    return proc_regionfilename != NULL;
 #else
-    (void)length;
-#endif
     return NO;
+#endif
+}
+
+static void shdw_svc_dispose_object(mach_port_t* object_name);
+
+static BOOL shdw_svc_file_backed_is_private(uintptr_t region_start,
+                                            size_t region_size) {
+    vm_address_t query = (vm_address_t)region_start;
+    vm_size_t query_size = 0;
+    vm_region_extended_info_data_t info;
+    mach_msg_type_number_t info_count = VM_REGION_EXTENDED_INFO_COUNT;
+    mach_port_t object_name = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(
+        mach_task_self(), &query, &query_size, VM_REGION_EXTENDED_INFO,
+        (vm_region_info_t)&info, &info_count, &object_name);
+
+    shdw_svc_dispose_object(&object_name);
+
+    if(kr != KERN_SUCCESS || (uintptr_t)query != region_start ||
+       (size_t)query_size != region_size) {
+        return NO;
+    }
+
+    return info.share_mode == SM_PRIVATE || info.share_mode == SM_COW;
 }
 
 static BOOL shdw_svc_image_in_shared_cache(const struct mach_header* mh) {
@@ -1923,10 +1977,10 @@ static void shdw_svc_patch_memory(uintptr_t addr, size_t scan_size,
 // etc.) have no path and never reach it, so install takes one passive
 // snapshot: enumerate executable readable regions, read them through
 // mach_vm_read_overwrite, then revalidate under stop-the-world before writing.
-// Read-only file-backed executable mappings outside dyld's image list and the
-// shared cache are included too; stop-the-world patching detaches them with
-// VM_PROT_COPY instead of writing through to the file. Writable file-backed
-// mappings stay excluded because MAP_SHARED could modify the backing file.
+// Private or read-only file-backed executable mappings outside dyld's image
+// list and the shared cache are included too; stop-the-world patching detaches
+// read-only pages with VM_PROT_COPY instead of writing through to the file,
+// while writable MAP_SHARED mappings stay excluded.
 // The anonymous execute write path avoids VM_PROT_COPY (a COW break would
 // detach a dual-mapped JIT page) and uses the same write-protect toggle as
 // MAP_JIT when one is present. Sites outside the static pool's reach get a
@@ -2646,13 +2700,22 @@ static void shdw_svc_patch_jit_chunk_internal(uintptr_t addr, size_t size,
     vm_prot_t original_prot = 0;
     uintptr_t region_start = 0;
     uintptr_t region_end = 0;
+    BOOL file_backed_admitted = NO;
+
+    if(region_kr == KERN_SUCCESS && region_size && !pre_publish &&
+       !anonymous &&
+       !shdw_svc_range_overlaps_image((uintptr_t)region, (size_t)region_size) &&
+       !shdw_svc_range_in_shared_cache((uintptr_t)region,
+                                       (size_t)region_size) &&
+       !shdw_svc_range_overlaps_island((uintptr_t)region, (size_t)region_size)) {
+        file_backed_admitted =
+            !(info.protection & VM_PROT_WRITE) ||
+            shdw_svc_file_backed_is_private((uintptr_t)region,
+                                            (size_t)region_size);
+    }
 
     if(region_kr == KERN_SUCCESS && region_size &&
-       (anonymous ||
-        (!pre_publish && !(info.protection & VM_PROT_WRITE) &&
-         !shdw_svc_range_overlaps_image((uintptr_t)region, (size_t)region_size) &&
-         !shdw_svc_range_in_shared_cache((uintptr_t)region,
-                                         (size_t)region_size))) &&
+       (anonymous || file_backed_admitted) &&
        (uintptr_t)region == expected_base &&
        (size_t)region_size == expected_size &&
        info.protection == expected_prot &&
@@ -2718,9 +2781,11 @@ static void shdw_svc_patch_jit_chunk_internal(uintptr_t addr, size_t size,
         if(write_ok && !(original_prot & VM_PROT_WRITE)) {
             vm_prot_t writable = (original_prot | VM_PROT_WRITE) & ~VM_PROT_EXECUTE;
             if(!anonymous) {
-                // File-backed __TEXT pages are read-only in the file; COPY
-                // forces a private COW page so the patch never writes the
-                // backing file and sticks across later faults.
+                // File-backed pages are read-only in the file; COPY forces a
+                // private COW page so the patch never writes the backing file
+                // and sticks across later faults. Already-writable private
+                // mappings already detach on the first store, so they need no
+                // protection change here.
                 writable |= VM_PROT_COPY;
             }
 
@@ -2895,28 +2960,48 @@ static shdw_svc_jit_decision_t shdw_svc_jit_protect_decision(vm_prot_t current,
     return SHDW_SVC_JIT_DECISION_SCAN_AFTER;
 }
 
-static BOOL shdw_svc_jit_request_region(void *address, size_t size,
-                                        uintptr_t *out_start, size_t *out_size,
-                                        uintptr_t *out_base,
-                                        size_t *out_region_size,
-                                        vm_prot_t *out_protection,
-                                        BOOL *out_anonymous) {
+typedef struct {
+    uintptr_t start;
+    size_t length;
+    uintptr_t base;
+    size_t region_size;
+    vm_prot_t protection;
+    BOOL anonymous;
+    BOOL admitted;
+} shdw_svc_jit_region_t;
+
+static BOOL shdw_svc_jit_normalize_range(void *address, size_t size,
+                                         uintptr_t *out_start,
+                                         uintptr_t *out_end) {
     size_t page = shdw_svc_page_size();
     uintptr_t start = (uintptr_t)address;
 
     if(!address || !size || start > UINTPTR_MAX - size) {
         return NO;
     }
-    if((start & (page - 1)) != 0 || (size & (page - 1)) != 0) {
+    if((start & (page - 1)) != 0) {
         return NO;
     }
 
     uintptr_t end = start + size;
 
+    if(end > UINTPTR_MAX - (page - 1)) {
+        return NO;
+    }
+
+    end = (end + (page - 1)) & ~(uintptr_t)(page - 1);
+
     if(end <= start) {
         return NO;
     }
 
+    *out_start = start;
+    *out_end = end;
+    return YES;
+}
+
+static BOOL shdw_svc_jit_probe_region(uintptr_t start, uintptr_t limit,
+                                      shdw_svc_jit_region_t *out) {
     vm_address_t region = (vm_address_t)start;
     vm_size_t region_size = 0;
     vm_region_basic_info_data_64_t info;
@@ -2938,19 +3023,31 @@ static BOOL shdw_svc_jit_request_region(void *address, size_t size,
     uintptr_t region_start = (uintptr_t)region;
     uintptr_t region_end = region_start + (uintptr_t)region_size;
 
-    if(start < region_start || end > region_end ||
-       !(info.protection & VM_PROT_READ)) {
+    if(start < region_start || start >= region_end || limit <= start) {
         return NO;
     }
+
+    uintptr_t chunk_end = limit < region_end ? limit : region_end;
+    if(chunk_end <= start) {
+        return NO;
+    }
+
+    BOOL admitted = YES;
 
     if(shdw_svc_range_overlaps_image(region_start, (size_t)region_size) ||
        shdw_svc_range_overlaps_island(region_start, (size_t)region_size)) {
-        return NO;
+        admitted = NO;
     }
 
-    if(!anonymous &&
+    if(admitted && !anonymous &&
        shdw_svc_range_in_shared_cache(region_start, (size_t)region_size)) {
-        return NO;
+        admitted = NO;
+    }
+
+    if(admitted && !anonymous && (info.protection & VM_PROT_WRITE) &&
+       !shdw_svc_file_backed_is_private(region_start,
+                                        (size_t)region_size)) {
+        admitted = NO;
     }
 
     // Executable transitions (mprotect/vm_protect/mach_vm_protect/raw
@@ -2960,16 +3057,17 @@ static BOOL shdw_svc_jit_request_region(void *address, size_t size,
     // protection transition makes them executable (or were already tracked
     // when mapped with MAP_JIT). File-backed mappings are not MAP_JIT, so they
     // do not consume tracked-range slots.
-    if(anonymous && (info.protection & VM_PROT_EXECUTE)) {
+    if(admitted && anonymous && (info.protection & VM_PROT_EXECUTE)) {
         shdw_svc_jit_track_range((void *)region_start, (size_t)region_size);
     }
 
-    *out_start = start;
-    *out_size = size;
-    *out_base = region_start;
-    *out_region_size = (size_t)region_size;
-    *out_protection = info.protection;
-    *out_anonymous = anonymous;
+    out->start = start;
+    out->length = (size_t)(chunk_end - start);
+    out->base = region_start;
+    out->region_size = (size_t)region_size;
+    out->protection = info.protection;
+    out->anonymous = anonymous;
+    out->admitted = admitted;
     return YES;
 }
 
@@ -3001,47 +3099,67 @@ shdw_svc_jit_transition_t shdw_svc_jit_protect_before(void *address, size_t size
         return SHDW_SVC_JIT_TRANSITION_NONE;
     }
 
-    uintptr_t start = 0;
-    size_t length = 0;
-    uintptr_t base = 0;
-    size_t region_size = 0;
-    vm_prot_t current = 0;
-    BOOL anonymous = YES;
-
-    if(!shdw_svc_jit_request_region(address, size, &start, &length, &base,
-                                    &region_size, &current, &anonymous)) {
+    uintptr_t range_start = 0;
+    uintptr_t range_end = 0;
+    if(!shdw_svc_jit_normalize_range(address, size, &range_start,
+                                     &range_end)) {
         return SHDW_SVC_JIT_TRANSITION_NONE;
     }
 
-    shdw_svc_jit_decision_t decision =
-        shdw_svc_jit_protect_decision(current, protection);
+    shdw_svc_jit_transition_t transition = SHDW_SVC_JIT_TRANSITION_NONE;
+    uintptr_t cursor = range_start;
 
-    if(decision == SHDW_SVC_JIT_DECISION_PREPATCH) {
-        if(!anonymous) {
-            // File-backed writable mappings may be MAP_SHARED; never patch
-            // the backing file before publication. Rescan after the caller
-            // makes the mapping RX (the COW patch path handles it there).
-            return SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
+    while(cursor < range_end) {
+        shdw_svc_jit_region_t region;
+        if(!shdw_svc_jit_probe_region(cursor, range_end, &region)) {
+            break;
         }
-        shdw_svc_preflight_result_t pre =
-            shdw_svc_preflight_has_site(start, length);
 
-        if(pre == SHDW_SVC_PREFLIGHT_HIT) {
-            shdw_svc_patch_jit_chunk(start, length, base, region_size, current,
-                                     YES);
-            return SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
+        uintptr_t next = region.start + region.length;
+        if(next <= cursor) {
+            break;
         }
-        if(pre == SHDW_SVC_PREFLIGHT_FAULT) {
-            atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1,
-                                      memory_order_relaxed);
-            return SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
+
+        if(region.admitted) {
+            uintptr_t start = region.start;
+            size_t length = region.length;
+            uintptr_t base = region.base;
+            size_t region_size = region.region_size;
+            vm_prot_t current = region.protection;
+            BOOL anonymous = region.anonymous;
+            shdw_svc_jit_decision_t decision =
+                shdw_svc_jit_protect_decision(current, protection);
+
+            if(decision == SHDW_SVC_JIT_DECISION_PREPATCH) {
+                if(!anonymous) {
+                    // File-backed writable mappings may be MAP_SHARED; never
+                    // patch the backing file before publication. Rescan after
+                    // the caller makes the mapping RX (the COW patch path
+                    // handles it there).
+                    transition = SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
+                } else {
+                    shdw_svc_preflight_result_t pre =
+                        shdw_svc_preflight_has_site(start, length);
+
+                    if(pre == SHDW_SVC_PREFLIGHT_HIT) {
+                        shdw_svc_patch_jit_chunk(start, length, base,
+                                                 region_size, current, YES);
+                        transition = SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
+                    } else if(pre == SHDW_SVC_PREFLIGHT_FAULT) {
+                        atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1,
+                                                  memory_order_relaxed);
+                        transition = SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
+                    }
+                }
+            } else if(decision == SHDW_SVC_JIT_DECISION_SCAN_AFTER) {
+                transition = SHDW_SVC_JIT_TRANSITION_SCAN_AFTER;
+            }
         }
-        return SHDW_SVC_JIT_TRANSITION_NONE;
+
+        cursor = next;
     }
 
-    return decision == SHDW_SVC_JIT_DECISION_SCAN_AFTER
-        ? SHDW_SVC_JIT_TRANSITION_SCAN_AFTER
-        : SHDW_SVC_JIT_TRANSITION_NONE;
+    return transition;
 }
 
 void shdw_svc_jit_protect_after(void *address, size_t size,
@@ -3050,33 +3168,47 @@ void shdw_svc_jit_protect_after(void *address, size_t size,
         return;
     }
 
-    uintptr_t start = 0;
-    size_t length = 0;
-    uintptr_t base = 0;
-    size_t region_size = 0;
-    vm_prot_t current = 0;
-    BOOL anonymous = YES;
-
-    if(!shdw_svc_jit_request_region(address, size, &start, &length, &base,
-                                    &region_size, &current, &anonymous) ||
-       !(current & VM_PROT_EXECUTE)) {
+    uintptr_t range_start = 0;
+    uintptr_t range_end = 0;
+    if(!shdw_svc_jit_normalize_range(address, size, &range_start,
+                                     &range_end)) {
         return;
     }
 
-    shdw_svc_preflight_result_t pre =
-        shdw_svc_preflight_has_site(start, length);
+    uintptr_t cursor = range_start;
 
-    if(pre == SHDW_SVC_PREFLIGHT_HIT) {
-        shdw_svc_patch_jit_chunk(start, length, base, region_size, current, NO);
-    } else if(pre == SHDW_SVC_PREFLIGHT_FAULT) {
-        atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1,
-                                  memory_order_relaxed);
+    while(cursor < range_end) {
+        shdw_svc_jit_region_t region;
+        if(!shdw_svc_jit_probe_region(cursor, range_end, &region)) {
+            break;
+        }
+
+        uintptr_t next = region.start + region.length;
+        if(next <= cursor) {
+            break;
+        }
+
+        if(region.admitted && (region.protection & VM_PROT_EXECUTE)) {
+            shdw_svc_preflight_result_t pre =
+                shdw_svc_preflight_has_site(region.start, region.length);
+
+            if(pre == SHDW_SVC_PREFLIGHT_HIT) {
+                shdw_svc_patch_jit_chunk(region.start, region.length,
+                                         region.base, region.region_size,
+                                         region.protection, NO);
+            } else if(pre == SHDW_SVC_PREFLIGHT_FAULT) {
+                atomic_fetch_add_explicit(&shdw_svc_jit_skipped, 1,
+                                          memory_order_relaxed);
+            }
+        }
+
+        cursor = next;
     }
 }
 
 // External instruction-cache invalidation is the publication point for plain
 // RWX JIT pages (MAP_JIT pages also publish through the write-protect toggle).
-// Round the caller's range to whole pages so the JIT request_region path can
+// Round the caller's range to whole pages so the JIT transition path can
 // validate the containing executable mapping.
 void shdw_svc_scan_icache_range(void *address, size_t length) {
     uintptr_t start = (uintptr_t)address;
@@ -3105,7 +3237,8 @@ void shdw_svc_scan_icache_range(void *address, size_t length) {
 
 static BOOL shdw_svc_snapshot_region_admitted(BOOL anonymous,
                                               vm_prot_t protection,
-                                              BOOL shared_cache_known) {
+                                              BOOL shared_cache_known,
+                                              BOOL private_file_backed) {
     if((protection & (VM_PROT_READ | VM_PROT_EXECUTE)) !=
        (VM_PROT_READ | VM_PROT_EXECUTE)) {
         return NO;
@@ -3113,7 +3246,10 @@ static BOOL shdw_svc_snapshot_region_admitted(BOOL anonymous,
     if(anonymous) {
         return YES;
     }
-    return shared_cache_known && !(protection & VM_PROT_WRITE);
+    if(!shared_cache_known) {
+        return NO;
+    }
+    return !(protection & VM_PROT_WRITE) || private_file_backed;
 }
 
 static void shdw_svc_scan_preexisting(void) {
@@ -3161,12 +3297,25 @@ static void shdw_svc_scan_preexisting(void) {
             continue;
         }
 
+        size_t span = (size_t)(end - start);
+        BOOL executable =
+            (info.protection & (VM_PROT_READ | VM_PROT_EXECUTE)) ==
+                (VM_PROT_READ | VM_PROT_EXECUTE);
+        BOOL overlaps_image = executable &&
+            shdw_svc_range_overlaps_image(start, span);
+        BOOL in_shared_cache = executable && !anonymous &&
+            shdw_svc_range_in_shared_cache(start, span);
+        BOOL private_file = executable && !anonymous &&
+            (info.protection & VM_PROT_WRITE) &&
+            !overlaps_image && !in_shared_cache &&
+            shdw_svc_file_backed_is_private(start, span);
+
         if(shdw_svc_snapshot_region_admitted(anonymous, info.protection,
-                                             file_backed_snapshot) &&
-           !shdw_svc_range_overlaps_image(start, (size_t)(end - start)) &&
-           !shdw_svc_range_overlaps_island(start, (size_t)(end - start)) &&
-           (anonymous ||
-            !shdw_svc_range_in_shared_cache(start, (size_t)(end - start)))) {
+                                             file_backed_snapshot,
+                                             private_file) &&
+           !overlaps_image &&
+           !shdw_svc_range_overlaps_island(start, span) &&
+           (anonymous || !in_shared_cache)) {
             if(anonymous) {
                 shdw_svc_jit_track_range((void *)start,
                                          (size_t)(end - start));

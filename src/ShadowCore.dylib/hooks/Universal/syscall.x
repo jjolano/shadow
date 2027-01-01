@@ -46,6 +46,8 @@ static int (*original_mprotect)(void *, size_t, int);
 static int replaced_mprotect(void *, size_t, int);
 static int (*original___mprotect)(void *, size_t, int);
 static int replaced___mprotect(void *, size_t, int);
+static int (*original_munmap)(void *, size_t);
+static int replaced_munmap(void *, size_t);
 
 extern kern_return_t mach_vm_map(
     vm_map_t target_task, mach_vm_address_t *address, mach_vm_size_t size,
@@ -160,6 +162,11 @@ extern kern_return_t _kernelrpc_mach_vm_remap(
 extern kern_return_t mach_vm_copy(
     vm_map_t target_task, mach_vm_address_t source_address, mach_vm_size_t size,
     mach_vm_address_t dest_address);
+extern kern_return_t mach_vm_write(vm_map_t target_task,
+                                   mach_vm_address_t address, vm_offset_t data,
+                                   mach_msg_type_number_t dataCnt);
+extern kern_return_t vm_write(vm_map_t target_task, vm_address_t address,
+                              vm_offset_t data, mach_msg_type_number_t dataCnt);
 static kern_return_t (*original_mach_vm_remap)(
     vm_map_t, mach_vm_address_t *, mach_vm_size_t, mach_vm_offset_t, int,
     vm_map_t, mach_vm_address_t, boolean_t, vm_prot_t *, vm_prot_t *,
@@ -196,6 +203,14 @@ static kern_return_t (*original_mach_vm_copy)(
     vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t);
 static kern_return_t replaced_mach_vm_copy(
     vm_map_t, mach_vm_address_t, mach_vm_size_t, mach_vm_address_t);
+static kern_return_t (*original_mach_vm_write)(
+    vm_map_t, mach_vm_address_t, vm_offset_t, mach_msg_type_number_t);
+static kern_return_t replaced_mach_vm_write(
+    vm_map_t, mach_vm_address_t, vm_offset_t, mach_msg_type_number_t);
+static kern_return_t (*original_vm_write)(
+    vm_map_t, vm_address_t, vm_offset_t, mach_msg_type_number_t);
+static kern_return_t replaced_vm_write(
+    vm_map_t, vm_address_t, vm_offset_t, mach_msg_type_number_t);
 static kern_return_t (*original_kernelrpc_mach_vm_allocate)(
     mach_port_name_t, mach_vm_offset_t *, mach_vm_size_t, int);
 static kern_return_t replaced_kernelrpc_mach_vm_allocate(
@@ -565,6 +580,13 @@ static long shdw_fwd_MPROTECT(int number, va_list args) {
     intptr_t a3 = va_arg(args, intptr_t);
 
     return original_syscall(number, (void *)a1, (size_t)a2, (int)a3);
+}
+
+static long shdw_fwd_MUNMAP(int number, va_list args) {
+    intptr_t a1 = va_arg(args, intptr_t);
+    intptr_t a2 = va_arg(args, intptr_t);
+
+    return original_syscall(number, (void *)a1, (size_t)a2);
 }
 
 static long shdw_fwd_MMAP(int number, va_list args) {
@@ -950,6 +972,8 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
     size_t mm_len = 0;
     vm_prot_t mm_protection = 0;
     int mm_flags = 0;
+    void* mu_addr = NULL;
+    size_t mu_len = 0;
 
     // Caller classification is read at the HOOK SITE (replaced_syscall /
     // replaced___syscall) and threaded in: this dispatch is a real, non-inlined
@@ -1443,6 +1467,11 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 mm_flags = (int)va_arg(inspect, intptr_t);
                 (void)va_arg(inspect, intptr_t);  // fd
                 (void)va_arg(inspect, intptr_t);  // offset
+            } break;
+
+            case SHADW_RAW_CAT_MUNMAP: {
+                mu_addr = (void *)va_arg(inspect, intptr_t);
+                mu_len = (size_t)va_arg(inspect, intptr_t);
             } break;
 
             case SHADW_RAW_CAT_GETFSSTAT:
@@ -1941,6 +1970,14 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 }
                 break;
 
+            case SHADW_RAW_CAT_MUNMAP:
+                if(result == 0 && mu_addr && mu_len) {
+                    int saved_errno = errno;
+                    shdw_svc_jit_untrack_range(mu_addr, mu_len);
+                    errno = saved_errno;
+                }
+                break;
+
             case SHADW_RAW_CAT_ACCESSX:
                 // Raw SYS_access_extended: the kernel answered every entry
                 // and copied the results out. Rewrite ONLY the hidden
@@ -2182,6 +2219,9 @@ void *shdw_sym_policy_lookup_syscall(const char *name) {
     if(strcmp(name, "__mprotect") == 0) {
         return original___mprotect ? (void *)replaced___mprotect : NULL;
     }
+    if(strcmp(name, "munmap") == 0) {
+        return original_munmap ? (void *)replaced_munmap : NULL;
+    }
     if(strcmp(name, "mmap") == 0) {
         return original_mmap ? (void *)replaced_mmap : NULL;
     }
@@ -2211,6 +2251,9 @@ void *shdw_sym_policy_lookup_syscall(const char *name) {
     }
     if(strcmp(name, "mach_vm_copy") == 0) {
         return original_mach_vm_copy ? (void *)replaced_mach_vm_copy : NULL;
+    }
+    if(strcmp(name, "mach_vm_write") == 0) {
+        return original_mach_vm_write ? (void *)replaced_mach_vm_write : NULL;
     }
     if(strcmp(name, "mach_vm_allocate") == 0) {
         return original_mach_vm_allocate
@@ -2255,6 +2298,9 @@ void *shdw_sym_policy_lookup_syscall(const char *name) {
     }
     if(strcmp(name, "vm_copy") == 0) {
         return original_vm_copy ? (void *)replaced_vm_copy : NULL;
+    }
+    if(strcmp(name, "vm_write") == 0) {
+        return original_vm_write ? (void *)replaced_vm_write : NULL;
     }
     if(strcmp(name, "vm_allocate") == 0) {
         return original_vm_allocate ? (void *)replaced_vm_allocate : NULL;
@@ -2992,6 +3038,50 @@ static kern_return_t replaced_mach_vm_copy(
     return result;
 }
 
+static kern_return_t replaced_mach_vm_write(
+    vm_map_t target_task, mach_vm_address_t address, vm_offset_t data,
+    mach_msg_type_number_t dataCnt) {
+    BOOL nested = shdw_jit_mmap_in_progress != 0;
+    shdw_jit_mmap_in_progress++;
+    kern_return_t result = original_mach_vm_write
+        ? original_mach_vm_write(target_task, address, data, dataCnt)
+        : KERN_FAILURE;
+    if(shdw_jit_mmap_in_progress) {
+        shdw_jit_mmap_in_progress--;
+    }
+
+    if(result == KERN_SUCCESS && !nested && isCallerExternal() &&
+       target_task == mach_task_self() && address && dataCnt) {
+        int saved_errno = errno;
+        shdw_svc_scan_icache_range((void *)(uintptr_t)address,
+                                   (size_t)dataCnt);
+        errno = saved_errno;
+    }
+    return result;
+}
+
+static kern_return_t replaced_vm_write(vm_map_t target_task,
+                                       vm_address_t address, vm_offset_t data,
+                                       mach_msg_type_number_t dataCnt) {
+    BOOL nested = shdw_jit_mmap_in_progress != 0;
+    shdw_jit_mmap_in_progress++;
+    kern_return_t result = original_vm_write
+        ? original_vm_write(target_task, address, data, dataCnt)
+        : KERN_FAILURE;
+    if(shdw_jit_mmap_in_progress) {
+        shdw_jit_mmap_in_progress--;
+    }
+
+    if(result == KERN_SUCCESS && !nested && isCallerExternal() &&
+       target_task == mach_task_self() && address && dataCnt) {
+        int saved_errno = errno;
+        shdw_svc_scan_icache_range((void *)(uintptr_t)address,
+                                   (size_t)dataCnt);
+        errno = saved_errno;
+    }
+    return result;
+}
+
 static kern_return_t replaced_vm_copy(vm_map_t target_task,
                                       vm_address_t source_address,
                                       vm_size_t size,
@@ -3373,6 +3463,23 @@ static int replaced___mprotect(void *address, size_t size, int prot) {
     shdw_svc_jit_dispatch_leave();
     return result;
 }
+
+static int replaced_munmap(void *address, size_t size) {
+    if(!original_munmap) {
+        errno = ENOMEM;
+        return -1;
+    }
+
+    int result = original_munmap(address, size);
+
+    if(result == 0 && address && size) {
+        int saved_errno = errno;
+        shdw_svc_jit_untrack_range(address, size);
+        errno = saved_errno;
+    }
+
+    return result;
+}
 #endif
 
 // syscall/__syscall/csops are hooked on a REBIND-ONLY lane, not `hooks`.
@@ -3590,6 +3697,18 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
                                    (const void *)original_mmap);
     }
 
+    void* sym_munmap = shdw_resolve_libsystem("_munmap");
+    if(sym_munmap) {
+        [hooks hookRebindSymbol:@"munmap"
+                withReplacement:(void *)replaced_munmap
+                       outOldPtr:(void **)&original_munmap];
+        if(!original_munmap) {
+            original_munmap = (int (*)(void *, size_t))sym_munmap;
+        }
+        SHDWRememberHookedIMPRemap((const void *)replaced_munmap,
+                                   (const void *)original_munmap);
+    }
+
     void* sym___mmap = shdw_resolve_libsystem("___mmap");
     if(sym___mmap) {
         BOOL entrypointInstalled =
@@ -3728,6 +3847,20 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         SHDWRememberHookedIMPRemap(
             (const void *)replaced_kernelrpc_mach_vm_remap_new,
             (const void *)original_kernelrpc_mach_vm_remap_new);
+    }
+
+    void* sym_mach_vm_write = shdw_resolve_libsystem("_mach_vm_write");
+    if(sym_mach_vm_write) {
+        [hooks hookRebindSymbol:@"mach_vm_write"
+                withReplacement:(void *)replaced_mach_vm_write
+                       outOldPtr:(void **)&original_mach_vm_write];
+        if(!original_mach_vm_write) {
+            original_mach_vm_write = (kern_return_t (*)(
+                vm_map_t, mach_vm_address_t, vm_offset_t,
+                mach_msg_type_number_t))sym_mach_vm_write;
+        }
+        SHDWRememberHookedIMPRemap((const void *)replaced_mach_vm_write,
+                                   (const void *)original_mach_vm_write);
     }
 
     void* sym_mach_vm_copy = shdw_resolve_libsystem("_mach_vm_copy");
@@ -3909,6 +4042,20 @@ void shdw_universal_syscall(SHDWHookSession* hooks) {
         SHDWRememberHookedIMPRemap(
             (const void *)replaced_kernelrpc_vm_remap_new,
             (const void *)original_kernelrpc_vm_remap_new);
+    }
+
+    void* sym_vm_write = shdw_resolve_libsystem("_vm_write");
+    if(sym_vm_write) {
+        [hooks hookRebindSymbol:@"vm_write"
+                withReplacement:(void *)replaced_vm_write
+                       outOldPtr:(void **)&original_vm_write];
+        if(!original_vm_write) {
+            original_vm_write = (kern_return_t (*)(
+                vm_map_t, vm_address_t, vm_offset_t,
+                mach_msg_type_number_t))sym_vm_write;
+        }
+        SHDWRememberHookedIMPRemap((const void *)replaced_vm_write,
+                                   (const void *)original_vm_write);
     }
 
     void* sym_vm_copy = shdw_resolve_libsystem("_vm_copy");

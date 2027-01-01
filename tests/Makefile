@@ -41,6 +41,9 @@ verify-svc-dispatch:
 verify-svc-mach-traps:
 	python3 verify-svc-mach-traps.py
 
+verify-svc-transitions:
+	python3 verify-svc-transitions.py
+
 verify-svc-jit:
 	python3 verify-svc-jit.py
 
