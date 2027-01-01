@@ -341,11 +341,12 @@ static void test_rejected_region_skipped(void) {
 }
 
 static void test_private_and_shared_file_mappings(void) {
-    /* Writable private file-backed RWX is admitted and patched. */
+    /* Private file-backed RWX is admitted and patched after publication. */
     reset_mock();
     add_region(0x40000, 0x1000,
                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
                NO, SM_COW, YES);
+    assert(shdw_svc_file_backed_is_private(0x40000, 0x1000) == YES);
     shdw_svc_jit_transition_t t =
         shdw_svc_jit_protect_before((void*)0x40000, 0x1000,
                                     VM_PROT_READ | VM_PROT_EXECUTE);
@@ -355,16 +356,17 @@ static void test_private_and_shared_file_mappings(void) {
                                VM_PROT_READ | VM_PROT_EXECUTE);
     assert(g_patch_count == 1 && g_patches[0].addr == 0x40000);
 
-    /* Writable shared file-backed RWX is refused, private alias admitted. */
+    /* Shared RW -> RX still returns SCAN_AFTER; chunk rejects writable
+       shared mappings and accepts the post-transition read-only mapping. */
     reset_mock();
-    add_region(0x50000, 0x1000,
-               VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
+    add_region(0x50000, 0x1000, VM_PROT_READ | VM_PROT_WRITE,
                NO, SM_SHARED, YES);
-    shdw_svc_jit_protect_after((void*)0x50000, 0x1000,
-                               VM_PROT_READ | VM_PROT_EXECUTE);
+    assert(shdw_svc_file_backed_is_private(0x50000, 0x1000) == NO);
+    t = shdw_svc_jit_protect_before((void*)0x50000, 0x1000,
+                                    VM_PROT_READ | VM_PROT_EXECUTE);
+    assert(t == SHDW_SVC_JIT_TRANSITION_SCAN_AFTER);
     assert(g_patch_count == 0);
-
-    g_regions[0].share_mode = SM_PRIVATE;
+    g_regions[0].protection = VM_PROT_READ | VM_PROT_EXECUTE;
     shdw_svc_jit_protect_after((void*)0x50000, 0x1000,
                                VM_PROT_READ | VM_PROT_EXECUTE);
     assert(g_patch_count == 1 && g_patches[0].addr == 0x50000);

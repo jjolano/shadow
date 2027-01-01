@@ -108,8 +108,9 @@ munmap_hook = brace_body(
     syscall_source, "static int replaced_munmap(void *address, size_t size)")
 assert "original_munmap(" in munmap_hook and \
        "shdw_svc_jit_untrack_range(" in munmap_hook and \
+       "isCallerExternal()" in munmap_hook and \
        "result == 0" in munmap_hook, \
-    "munmap must untrack only successfully unmapped ranges"
+    "munmap must untrack external callers' successfully unmapped ranges"
 assert 'if(strcmp(name, "munmap") == 0)' in syscall_source, \
     "dlsym policy must expose the munmap replacement"
 assert "SHADW_RAWSYSCALL(SYS_munmap, MUNMAP, MUNMAP, 0, 0)" in Path(
@@ -288,8 +289,9 @@ for raw_alloc_symbol in ("_kernelrpc_mach_vm_allocate",
         f"static kern_return_t replaced{raw_alloc_symbol}(\n"
         "    mach_port_name_t target")
     if raw_alloc_symbol.endswith("_deallocate"):
-        assert "shdw_svc_untrack_result(" in raw_body, \
-            f"{raw_alloc_symbol} must untrack freed JIT ranges"
+        assert "shdw_svc_untrack_result(" in raw_body and \
+               "isCallerExternal()" in raw_body, \
+            f"{raw_alloc_symbol} must untrack external callers' freed JIT ranges"
     else:
         assert "shdw_jit_mmap_in_progress++" in raw_body and \
                "shdw_jit_mmap_in_progress--" in raw_body, \
@@ -320,8 +322,9 @@ for dealloc_symbol, hook in (
      "static kern_return_t replaced_vm_deallocate(\n    vm_map_t target_task"),
 ):
     dealloc_hook = brace_body(syscall_source, hook)
-    assert "shdw_svc_untrack_result(" in dealloc_hook, \
-        f"{dealloc_symbol} must untrack freed JIT ranges"
+    assert "shdw_svc_untrack_result(" in dealloc_hook and \
+           "isCallerExternal()" in dealloc_hook, \
+        f"{dealloc_symbol} must untrack external callers' freed JIT ranges"
 for alloc_symbol, hook in (
     ("mach_vm_allocate",
      "static kern_return_t replaced_mach_vm_allocate(\n    vm_map_t target_task"),
@@ -395,9 +398,10 @@ assert "info.protection & VM_PROT_EXECUTE" in probe_region and \
 assert "shdw_svc_range_in_shared_cache(" in probe_region and \
        "shdw_svc_range_overlaps_image(" in probe_region, \
     "probe_region must reject image and shared-cache file-backed mappings"
-assert "shdw_svc_file_backed_is_private(" in probe_region and \
-       "info.protection & VM_PROT_WRITE" in probe_region, \
-    "probe_region must admit writable file mappings only when private"
+assert "shdw_svc_file_backed_is_private(" not in probe_region, \
+    "probe_region must leave file-sharing admission to the chunk revalidation"
+assert "shdw_svc_file_backed_is_private(" in chunk, \
+    "chunk revalidation must gate writable file mappings on share mode"
 assert "end + (page - 1)" in normalize_range and \
        "page - 1" in normalize_range, \
     "protection range normalization must round a non-page-multiple size up"

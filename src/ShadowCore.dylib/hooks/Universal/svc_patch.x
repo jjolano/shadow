@@ -3044,12 +3044,9 @@ static BOOL shdw_svc_jit_probe_region(uintptr_t start, uintptr_t limit,
         admitted = NO;
     }
 
-    if(admitted && !anonymous && (info.protection & VM_PROT_WRITE) &&
-       !shdw_svc_file_backed_is_private(region_start,
-                                        (size_t)region_size)) {
-        admitted = NO;
-    }
-
+    // Writable file-backed mappings are admitted here so a transition that
+    // clears WRITE still triggers the post-transition COW scan; the chunk
+    // revalidation decides whether the current mapping is safe to patch.
     // Executable transitions (mprotect/vm_protect/mach_vm_protect/raw
     // syscalls) are another publication path for mappings that predate
     // install or came from an untracked raw mapping call; remember executable

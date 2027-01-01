@@ -3105,12 +3105,13 @@ static kern_return_t replaced_vm_copy(vm_map_t target_task,
     return result;
 }
 
-static void shdw_svc_untrack_result(vm_map_t target_task,
+static void shdw_svc_untrack_result(BOOL external, vm_map_t target_task,
                                     kern_return_t result,
                                     mach_vm_address_t address,
                                     mach_vm_size_t size) {
-    if(result == KERN_SUCCESS && target_task == mach_task_self() &&
-       address <= UINTPTR_MAX && size <= SIZE_MAX) {
+    if(external && result == KERN_SUCCESS &&
+       target_task == mach_task_self() && address <= UINTPTR_MAX &&
+       size <= SIZE_MAX) {
         shdw_svc_jit_untrack_range((void *)(uintptr_t)address, (size_t)size);
     }
 }
@@ -3131,10 +3132,11 @@ static kern_return_t replaced_mach_vm_allocate(vm_map_t target_task,
 static kern_return_t replaced_mach_vm_deallocate(vm_map_t target_task,
                                                  mach_vm_address_t address,
                                                  mach_vm_size_t size) {
+    BOOL external = isCallerExternal();
     kern_return_t result = original_mach_vm_deallocate
         ? original_mach_vm_deallocate(target_task, address, size)
         : KERN_FAILURE;
-    shdw_svc_untrack_result(target_task, result, address, size);
+    shdw_svc_untrack_result(external, target_task, result, address, size);
     return result;
 }
 
@@ -3154,10 +3156,12 @@ static kern_return_t replaced_vm_allocate(vm_map_t target_task,
 static kern_return_t replaced_vm_deallocate(vm_map_t target_task,
                                             vm_address_t address,
                                             vm_size_t size) {
+    BOOL external = isCallerExternal();
     kern_return_t result = original_vm_deallocate
         ? original_vm_deallocate(target_task, address, size)
         : KERN_FAILURE;
-    shdw_svc_untrack_result(target_task, result, (mach_vm_address_t)address,
+    shdw_svc_untrack_result(external, target_task, result,
+                            (mach_vm_address_t)address,
                             (mach_vm_size_t)size);
     return result;
 }
@@ -3364,10 +3368,11 @@ static kern_return_t replaced_kernelrpc_mach_vm_allocate_trap(
 
 static kern_return_t replaced_kernelrpc_mach_vm_deallocate_trap(
     mach_port_name_t target, mach_vm_address_t address, mach_vm_size_t size) {
+    BOOL external = isCallerExternal();
     kern_return_t result = original_kernelrpc_mach_vm_deallocate_trap
         ? original_kernelrpc_mach_vm_deallocate_trap(target, address, size)
         : KERN_FAILURE;
-    shdw_svc_untrack_result((vm_map_t)target, result, address, size);
+    shdw_svc_untrack_result(external, (vm_map_t)target, result, address, size);
     return result;
 }
 
@@ -3386,10 +3391,11 @@ static kern_return_t replaced_kernelrpc_mach_vm_allocate(
 
 static kern_return_t replaced_kernelrpc_mach_vm_deallocate(
     mach_port_name_t target, mach_vm_address_t address, mach_vm_size_t size) {
+    BOOL external = isCallerExternal();
     kern_return_t result = original_kernelrpc_mach_vm_deallocate
         ? original_kernelrpc_mach_vm_deallocate(target, address, size)
         : KERN_FAILURE;
-    shdw_svc_untrack_result((vm_map_t)target, result, address, size);
+    shdw_svc_untrack_result(external, (vm_map_t)target, result, address, size);
     return result;
 }
 
@@ -3470,9 +3476,10 @@ static int replaced_munmap(void *address, size_t size) {
         return -1;
     }
 
+    BOOL external = isCallerExternal();
     int result = original_munmap(address, size);
 
-    if(result == 0 && address && size) {
+    if(external && result == 0 && address && size) {
         int saved_errno = errno;
         shdw_svc_jit_untrack_range(address, size);
         errno = saved_errno;
