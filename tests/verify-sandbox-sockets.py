@@ -1,0 +1,443 @@
+"""Exercise restricted-loopback socket admission with host socket doubles.
+
+Covers connect denial, app-owned bind/listen endpoints, SO_REUSEPORT
+registration, multiple listeners, IPv4/IPv6 wildcard and loopback matching,
+internal-caller pass-through, and stale-fd pruning.
+"""
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_common import anchor, brace_body
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "src/ShadowCore.dylib/hooks/Universal/sandbox.x"
+source = SOURCE.read_text()
+
+port_restricted = brace_body(
+    source, "static BOOL shdw_connect_port_restricted(")
+bound_endpoint = brace_body(
+    source, "static BOOL shdw_socket_bound_endpoint(")
+note_fd = brace_body(
+    source, "static void shdw_socket_owned_note_fd(")
+matches = brace_body(
+    source, "static BOOL shdw_socket_owned_matches(")
+connect = brace_body(source, "static int replaced_connect(")
+bind = brace_body(source, "static int replaced_bind(")
+listen = brace_body(source, "static int replaced_listen(")
+setsockopt = brace_body(source, "static int replaced_setsockopt(")
+install = brace_body(source, "void shdw_universal_sandbox(")
+
+assert anchor(connect, "shdw_socket_owned_matches(AF_INET") < \
+       anchor(connect, 'shdw_detector_detected("connect")'), \
+    "connect denial must consult app-owned endpoints before firing detector"
+ipv6 = anchor(connect, "IN6_IS_ADDR_LOOPBACK")
+assert anchor(connect, "shdw_socket_owned_matches(AF_INET6", ipv6) < \
+       anchor(connect, 'shdw_detector_detected("connect")', ipv6), \
+    "IPv6 connect denial must consult app-owned endpoints first"
+assert "original_bind(" in bind and "shdw_socket_owned_note_fd(" in bind
+assert "original_listen(" in listen and "shdw_socket_owned_note_fd(" in listen
+assert "SO_REUSEPORT" in setsockopt and \
+       "shdw_socket_owned_note_fd(" in setsockopt, \
+    "setsockopt SO_REUSEPORT must refresh app-owned endpoint coverage"
+for symbol in ("bind", "listen", "setsockopt"):
+    assert f"hookFunction:sym_{symbol}" in install
+    assert f'hookRebindSymbol:@"{symbol}"' in install
+    assert f'SHDWRebindClassicBindSlots("{symbol}",' in install
+policy_start = anchor(
+    source, "static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[]")
+policy = source[policy_start:anchor(source, "};", policy_start)]
+for symbol in ("bind", "listen", "setsockopt"):
+    assert f'{{ "{symbol}",' in policy, \
+        f"dlsym policy must expose {symbol} replacement"
+
+PRELUDE = r"""
+#include <arpa/inet.h>
+#include <assert.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+
+typedef int BOOL;
+#define YES 1
+#define NO 0
+
+#ifndef SO_REUSEPORT
+#define SO_REUSEPORT 15
+#endif
+
+static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+static int replaced_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+static int replaced_listen(int sockfd, int backlog);
+static int replaced_setsockopt(int sockfd, int level, int option_name,
+                               const void *option_value, socklen_t option_len);
+
+#define SHDW_SOCKET_OWNED_MAX 32
+typedef struct {
+    BOOL used;
+    int fd;
+} shdw_socket_owned_t;
+
+static shdw_socket_owned_t shdw_socket_owned[SHDW_SOCKET_OWNED_MAX];
+static pthread_mutex_t shdw_socket_owned_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int (*original_connect)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+static int (*original_bind)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+static int (*original_listen)(int sockfd, int backlog);
+static int (*original_setsockopt)(int sockfd, int level, int option_name,
+                                  const void *option_value, socklen_t option_len);
+
+static BOOL g_external = YES;
+static int g_detector_calls = 0;
+static int g_connect_calls = 0;
+
+static void shdw_detector_detected(const char *reason) {
+    (void)reason;
+    g_detector_calls++;
+}
+
+static BOOL isCallerExternal(void) {
+    return g_external;
+}
+
+#define TEST_FDS 16
+static struct sockaddr_storage g_fd_addr[TEST_FDS];
+static socklen_t g_fd_len[TEST_FDS];
+static BOOL g_fd_valid[TEST_FDS];
+static int g_fd_v6only[TEST_FDS];
+static int g_bind_result = 0;
+static int g_listen_result = 0;
+static int g_setsockopt_result = 0;
+static int g_connect_result = 0;
+
+static int shdw_test_getsockname(int fd, struct sockaddr *addr,
+                                 socklen_t *addrlen);
+static int shdw_test_getsockopt(int fd, int level, int option_name,
+                                void *option_value, socklen_t *option_len);
+
+static int test_original_bind(int fd, const struct sockaddr *addr,
+                              socklen_t addrlen) {
+    if(g_bind_result != 0) {
+        return g_bind_result;
+    }
+    assert(fd >= 0 && fd < TEST_FDS && addr && addrlen <= sizeof(struct sockaddr_storage));
+    memset(&g_fd_addr[fd], 0, sizeof(g_fd_addr[fd]));
+    memcpy(&g_fd_addr[fd], addr, addrlen);
+    g_fd_len[fd] = addrlen;
+    g_fd_valid[fd] = YES;
+    return 0;
+}
+
+static int test_original_listen(int fd, int backlog) {
+    (void)fd;
+    (void)backlog;
+    return g_listen_result;
+}
+
+static int test_original_setsockopt(int fd, int level, int option_name,
+                                    const void *option_value,
+                                    socklen_t option_len) {
+    (void)fd;
+    (void)level;
+    (void)option_name;
+    (void)option_value;
+    (void)option_len;
+    return g_setsockopt_result;
+}
+
+static int test_original_connect(int fd, const struct sockaddr *addr,
+                                 socklen_t addrlen) {
+    (void)fd;
+    (void)addr;
+    (void)addrlen;
+    g_connect_calls++;
+    return g_connect_result;
+}
+
+static int shdw_test_getsockname(int fd, struct sockaddr *addr,
+                                 socklen_t *addrlen) {
+    if(fd < 0 || fd >= TEST_FDS || !g_fd_valid[fd] || !addr || !addrlen) {
+        errno = EBADF;
+        return -1;
+    }
+    socklen_t capacity = *addrlen;
+    socklen_t copy = g_fd_len[fd] < capacity ? g_fd_len[fd] : capacity;
+    memset(addr, 0, capacity);
+    memcpy(addr, &g_fd_addr[fd], copy);
+    *addrlen = g_fd_len[fd];
+    return 0;
+}
+
+static int shdw_test_getsockopt(int fd, int level, int option_name,
+                                void *option_value, socklen_t *option_len) {
+    if(fd < 0 || fd >= TEST_FDS || !g_fd_valid[fd] || !option_value || !option_len) {
+        errno = EBADF;
+        return -1;
+    }
+    if(level == IPPROTO_IPV6 && option_name == IPV6_V6ONLY &&
+       *option_len >= (socklen_t) sizeof(int)) {
+        int value = g_fd_v6only[fd];
+        memcpy(option_value, &value, sizeof(value));
+        *option_len = sizeof(value);
+        return 0;
+    }
+    errno = ENOPROTOOPT;
+    return -1;
+}
+
+#define getsockname shdw_test_getsockname
+#define getsockopt shdw_test_getsockopt
+
+static void reset_state(void) {
+    pthread_mutex_lock(&shdw_socket_owned_lock);
+    memset(shdw_socket_owned, 0, sizeof(shdw_socket_owned));
+    pthread_mutex_unlock(&shdw_socket_owned_lock);
+    memset(g_fd_addr, 0, sizeof(g_fd_addr));
+    memset(g_fd_len, 0, sizeof(g_fd_len));
+    memset(g_fd_valid, 0, sizeof(g_fd_valid));
+    memset(g_fd_v6only, 0, sizeof(g_fd_v6only));
+    g_external = YES;
+    g_detector_calls = 0;
+    g_connect_calls = 0;
+    g_bind_result = 0;
+    g_listen_result = 0;
+    g_setsockopt_result = 0;
+    g_connect_result = 0;
+    errno = 0;
+}
+
+static struct sockaddr_in v4_addr(uint32_t host_addr, uint16_t port) {
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    sin.sin_addr.s_addr = htonl(host_addr);
+    return sin;
+}
+
+static struct sockaddr_in6 v6_addr(const uint8_t bytes[16], uint16_t port) {
+    struct sockaddr_in6 sin6;
+    memset(&sin6, 0, sizeof(sin6));
+    sin6.sin6_family = AF_INET6;
+    sin6.sin6_port = htons(port);
+    memcpy(&sin6.sin6_addr, bytes, 16);
+    return sin6;
+}
+
+static int connect_v4(uint16_t port) {
+    struct sockaddr_in sin = v4_addr(INADDR_LOOPBACK, port);
+    errno = 0;
+    return replaced_connect(3, (const struct sockaddr *)&sin, sizeof(sin));
+}
+
+static int connect_v6(uint16_t port) {
+    static const uint8_t loopback[16] = {0, 0, 0, 0, 0, 0, 0, 0,
+                                         0, 0, 0, 0, 0, 0, 0, 1};
+    struct sockaddr_in6 sin6 = v6_addr(loopback, port);
+    errno = 0;
+    return replaced_connect(3, (const struct sockaddr *)&sin6, sizeof(sin6));
+}
+
+static void bind_v4(int fd, uint32_t host_addr, uint16_t port) {
+    struct sockaddr_in sin = v4_addr(host_addr, port);
+    assert(replaced_bind(fd, (const struct sockaddr *)&sin, sizeof(sin)) == 0);
+}
+
+static void bind_v6(int fd, const uint8_t bytes[16], uint16_t port) {
+    struct sockaddr_in6 sin6 = v6_addr(bytes, port);
+    assert(replaced_bind(fd, (const struct sockaddr *)&sin6, sizeof(sin6)) == 0);
+}
+
+static void set_sockopt_reuseport(int fd) {
+    int one = 1;
+    assert(replaced_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one,
+                               (socklen_t)sizeof(one)) == 0);
+}
+
+static const uint8_t kAnyV6[16] = {0};
+static const uint8_t kLoopbackV6[16] = {0, 0, 0, 0, 0, 0, 0, 0,
+                                        0, 0, 0, 0, 0, 0, 0, 1};
+
+static void test_denies_unowned_loopback(void) {
+    reset_state();
+    assert(connect_v4(27042) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 1);
+    assert(g_connect_calls == 0);
+
+    assert(connect_v6(27042) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 2);
+    assert(g_connect_calls == 0);
+}
+
+static void test_bind_registers_app_owned_endpoint(void) {
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    assert(connect_v4(27042) == 0);
+    assert(g_connect_calls == 1);
+    assert(g_detector_calls == 0);
+}
+
+static void test_listen_registers_prebound_endpoint(void) {
+    reset_state();
+    struct sockaddr_in sin = v4_addr(INADDR_LOOPBACK, 27042);
+    memcpy(&g_fd_addr[5], &sin, sizeof(sin));
+    g_fd_len[5] = sizeof(sin);
+    g_fd_valid[5] = YES;
+    assert(replaced_listen(5, 16) == 0);
+    assert(connect_v4(27042) == 0);
+    assert(g_connect_calls == 1);
+    assert(g_detector_calls == 0);
+}
+
+static void test_reuseport_multiple_listeners_and_pruning(void) {
+    reset_state();
+    set_sockopt_reuseport(6);
+    set_sockopt_reuseport(7);
+    bind_v4(6, INADDR_LOOPBACK, 27043);
+    bind_v4(7, INADDR_LOOPBACK, 27043);
+    assert(connect_v4(27043) == 0);
+    assert(g_detector_calls == 0);
+
+    g_fd_valid[6] = NO;
+    assert(connect_v4(27043) == 0);
+    assert(g_detector_calls == 0);
+
+    g_fd_valid[7] = NO;
+    assert(connect_v4(27043) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    struct sockaddr_in sin = v4_addr(INADDR_LOOPBACK, 4444);
+    memcpy(&g_fd_addr[8], &sin, sizeof(sin));
+    g_fd_len[8] = sizeof(sin);
+    g_fd_valid[8] = YES;
+    set_sockopt_reuseport(8);
+    assert(connect_v4(4444) == 0);
+    assert(g_detector_calls == 0);
+}
+
+static void test_listener_matching_rules(void) {
+    reset_state();
+    bind_v4(4, INADDR_ANY, 1234);
+    assert(connect_v4(1234) == 0);
+
+    reset_state();
+    bind_v4(4, 0xC0A80102U, 1234);
+    assert(connect_v4(1234) == -1);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 8080);
+    assert(connect_v4(27042) == -1);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    bind_v6(4, kLoopbackV6, 27043);
+    assert(connect_v6(27043) == 0);
+    assert(connect_v4(27043) == -1);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    bind_v6(4, kAnyV6, 4444);
+    assert(connect_v4(4444) == 0);
+    assert(connect_v6(4444) == 0);
+    assert(g_detector_calls == 0);
+
+    reset_state();
+    g_fd_v6only[4] = 1;
+    bind_v6(4, kAnyV6, 1337);
+    assert(connect_v4(1337) == -1);
+    assert(connect_v6(1337) == 0);
+    assert(g_detector_calls == 1);
+}
+
+static void test_internal_and_stale_reuse(void) {
+    reset_state();
+    g_external = NO;
+    bind_v4(4, INADDR_LOOPBACK, 2222);
+    g_external = YES;
+    assert(connect_v4(2222) == -1);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 2222);
+    assert(connect_v4(2222) == 0);
+    struct sockaddr_in other = v4_addr(INADDR_LOOPBACK, 8080);
+    memcpy(&g_fd_addr[4], &other, sizeof(other));
+    g_fd_len[4] = sizeof(other);
+    g_fd_valid[4] = YES;
+    assert(connect_v4(2222) == -1);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    g_bind_result = -1;
+    errno = EADDRINUSE;
+    struct sockaddr_in sin = v4_addr(INADDR_LOOPBACK, 2222);
+    assert(replaced_bind(4, (const struct sockaddr *)&sin, sizeof(sin)) == -1);
+    assert(errno == EADDRINUSE);
+    g_connect_calls = 0;
+    g_detector_calls = 0;
+    errno = 0;
+    assert(connect_v4(2222) == -1);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    set_sockopt_reuseport(4);
+    assert(connect_v4(4444) == -1);
+    assert(g_detector_calls == 1);
+}
+"""
+
+TESTS = r"""
+int main(void) {
+    original_connect = test_original_connect;
+    original_bind = test_original_bind;
+    original_listen = test_original_listen;
+    original_setsockopt = test_original_setsockopt;
+
+    test_denies_unowned_loopback();
+    test_bind_registers_app_owned_endpoint();
+    test_listen_registers_prebound_endpoint();
+    test_reuseport_multiple_listeners_and_pruning();
+    test_listener_matching_rules();
+    test_internal_and_stale_reuse();
+
+    puts("verify-sandbox-sockets: restricted-loopback socket coverage passed");
+    return 0;
+}
+"""
+
+pieces = [
+    PRELUDE,
+    port_restricted,
+    bound_endpoint,
+    note_fd,
+    matches,
+    connect,
+    bind,
+    listen,
+    setsockopt,
+    TESTS,
+]
+harness = "\n".join(pieces) + "\n"
+
+with tempfile.TemporaryDirectory(prefix="shadow-sandbox-sockets-") as tmp:
+    test = Path(tmp) / "test.c"
+    executable = Path(tmp) / "test"
+    test.write_text(harness)
+    subprocess.run([
+        "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+        str(test), "-o", str(executable),
+    ], check=True)
+    subprocess.run([str(executable)], check=True)

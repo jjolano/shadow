@@ -47,6 +47,9 @@ verify-svc-transitions:
 verify-svc-jit:
 	python3 verify-svc-jit.py
 
+verify-sandbox-sockets:
+	python3 verify-sandbox-sockets.py
+
 verify-accessx-filter:
 	python3 verify-accessx-filter.py
 

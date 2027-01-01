@@ -7,6 +7,7 @@
 
 #import <unistd.h>
 #import <wordexp.h>
+#import <pthread.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
@@ -824,13 +825,148 @@ static kern_return_t replaced_task_get_exception_ports(task_t task, exception_ma
     return result;
 }
 
-// connect: block loopback Frida port-scans (ISS ReverseEngineeringToolsChecker).
-// Only external callers are affected; internal Shadow reads pass through.
-// Tripwire B: external loopback+listed-port fires shdw_detector_detected("connect")
-// before denial so Tier-2 escalates even if detector never touches a JB file path.
+// Loopback restricted ports: outbound port scans are denied unless the app
+// itself owns a bound/listening endpoint. Inbound bind/listen are left to
+// the kernel so an app can legitimately use the port (including SO_REUSEPORT)
+// and its own self-connect behaves like stock.
 static BOOL shdw_connect_port_restricted(uint16_t port) {
     return port == 27042 || port == 27043 || port == 4444 || port == 1234 ||
            port == 2222 || port == 1337 || port == 44 || port == 22;
+}
+
+#define SHDW_SOCKET_OWNED_MAX 32
+
+typedef struct {
+    BOOL used;
+    int fd;
+} shdw_socket_owned_t;
+
+static shdw_socket_owned_t shdw_socket_owned[SHDW_SOCKET_OWNED_MAX];
+static pthread_mutex_t shdw_socket_owned_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static BOOL shdw_socket_bound_endpoint(int fd, uint16_t* out_port,
+                                       BOOL* out_serves_v4,
+                                       BOOL* out_serves_v6) {
+    if(fd < 0 || !out_port || !out_serves_v4 || !out_serves_v6) {
+        return NO;
+    }
+
+    struct sockaddr_storage storage;
+    socklen_t length = (socklen_t) sizeof(storage);
+    if(getsockname(fd, (struct sockaddr*) &storage, &length) != 0) {
+        return NO;
+    }
+
+    uint16_t port = 0;
+    BOOL serves_v4 = NO;
+    BOOL serves_v6 = NO;
+
+    if(storage.ss_family == AF_INET && length >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in* sin = (const struct sockaddr_in*) &storage;
+        port = ntohs(sin->sin_port);
+        if(shdw_connect_port_restricted(port) &&
+           (sin->sin_addr.s_addr == htonl(INADDR_ANY) ||
+            sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK))) {
+            serves_v4 = YES;
+        }
+    } else if(storage.ss_family == AF_INET6 &&
+              length >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*) &storage;
+        port = ntohs(sin6->sin6_port);
+        if(shdw_connect_port_restricted(port)) {
+            if(IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) {
+                serves_v6 = YES;
+                int v6only = 1;
+                socklen_t option_len = (socklen_t) sizeof(v6only);
+                if(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+                              &option_len) == 0 && v6only == 0) {
+                    serves_v4 = YES;
+                }
+            } else if(IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
+                serves_v6 = YES;
+            }
+        }
+    } else {
+        return NO;
+    }
+
+    if(!serves_v4 && !serves_v6) {
+        return NO;
+    }
+
+    *out_port = port;
+    *out_serves_v4 = serves_v4;
+    *out_serves_v6 = serves_v6;
+    return YES;
+}
+
+static void shdw_socket_owned_note_fd(int fd) {
+    uint16_t port = 0;
+    BOOL serves_v4 = NO;
+    BOOL serves_v6 = NO;
+    BOOL tracked = shdw_socket_bound_endpoint(fd, &port, &serves_v4, &serves_v6);
+
+    pthread_mutex_lock(&shdw_socket_owned_lock);
+
+    int found = -1;
+    int free_slot = -1;
+    for(int i = 0; i < SHDW_SOCKET_OWNED_MAX; i++) {
+        if(shdw_socket_owned[i].used) {
+            if(shdw_socket_owned[i].fd == fd) {
+                found = i;
+                break;
+            }
+        } else if(free_slot < 0) {
+            free_slot = i;
+        }
+    }
+
+    if(!tracked) {
+        if(found >= 0) {
+            shdw_socket_owned[found].used = NO;
+            shdw_socket_owned[found].fd = -1;
+        }
+    } else if(found < 0) {
+        if(free_slot < 0) {
+            static unsigned int next_slot = 0;
+            free_slot = (int) (next_slot++ % SHDW_SOCKET_OWNED_MAX);
+        }
+        shdw_socket_owned[free_slot].used = YES;
+        shdw_socket_owned[free_slot].fd = fd;
+    }
+
+    pthread_mutex_unlock(&shdw_socket_owned_lock);
+}
+
+static BOOL shdw_socket_owned_matches(int family, uint16_t port) {
+    BOOL matched = NO;
+
+    pthread_mutex_lock(&shdw_socket_owned_lock);
+
+    for(int i = 0; i < SHDW_SOCKET_OWNED_MAX; i++) {
+        if(!shdw_socket_owned[i].used) {
+            continue;
+        }
+
+        int fd = shdw_socket_owned[i].fd;
+        uint16_t bound_port = 0;
+        BOOL serves_v4 = NO;
+        BOOL serves_v6 = NO;
+        if(!shdw_socket_bound_endpoint(fd, &bound_port, &serves_v4, &serves_v6)) {
+            shdw_socket_owned[i].used = NO;
+            shdw_socket_owned[i].fd = -1;
+            continue;
+        }
+
+        if(bound_port == port &&
+           ((family == AF_INET && serves_v4) ||
+            (family == AF_INET6 && serves_v6))) {
+            matched = YES;
+        }
+    }
+
+    pthread_mutex_unlock(&shdw_socket_owned_lock);
+    return matched;
 }
 
 static int (*original_connect)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
@@ -845,6 +981,9 @@ static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t a
             if(sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
                 uint16_t port = ntohs(sin->sin_port);
                 if(shdw_connect_port_restricted(port)) {
+                    if(shdw_socket_owned_matches(AF_INET, port)) {
+                        return original_connect(sockfd, addr, addrlen);
+                    }
                     shdw_detector_detected("connect");
                     errno = ECONNREFUSED;
                     return -1;
@@ -855,6 +994,9 @@ static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t a
             if(IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
                 uint16_t port = ntohs(sin6->sin6_port);
                 if(shdw_connect_port_restricted(port)) {
+                    if(shdw_socket_owned_matches(AF_INET6, port)) {
+                        return original_connect(sockfd, addr, addrlen);
+                    }
                     shdw_detector_detected("connect");
                     errno = ECONNREFUSED;
                     return -1;
@@ -864,6 +1006,45 @@ static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t a
     }
 
     return original_connect(sockfd, addr, addrlen);
+}
+
+static int (*original_bind)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+static int replaced_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    BOOL external = isCallerExternal();
+    int result = original_bind(sockfd, addr, addrlen);
+    if(external && result == 0) {
+        shdw_socket_owned_note_fd(sockfd);
+    }
+    return result;
+}
+
+static int (*original_listen)(int sockfd, int backlog);
+static int replaced_listen(int sockfd, int backlog) {
+    BOOL external = isCallerExternal();
+    int result = original_listen(sockfd, backlog);
+    if(external && result == 0) {
+        shdw_socket_owned_note_fd(sockfd);
+    }
+    return result;
+}
+
+static int (*original_setsockopt)(int sockfd, int level, int option_name,
+                                  const void *option_value, socklen_t option_len);
+static int replaced_setsockopt(int sockfd, int level, int option_name,
+                               const void *option_value, socklen_t option_len) {
+    BOOL external = isCallerExternal();
+    int result = original_setsockopt(sockfd, level, option_name, option_value,
+                                     option_len);
+    if(external && result == 0 && level == SOL_SOCKET &&
+       option_name == SO_REUSEPORT && option_value &&
+       option_len >= (socklen_t) sizeof(int)) {
+        int enabled = 0;
+        memcpy(&enabled, option_value, sizeof(enabled));
+        if(enabled != 0) {
+            shdw_socket_owned_note_fd(sockfd);
+        }
+    }
+    return result;
 }
 
 void shdw_universal_sandbox(SHDWHookSession* hooks) {
@@ -1014,6 +1195,33 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
         }
         SHDWRebindClassicBindSlots("connect", (void *)replaced_connect, sym_connect);
     }
+
+    // bind/listen/setsockopt cover inbound listeners and SO_REUSEPORT. They
+    // pass through to the kernel and only record app-owned endpoints so
+    // restricted-loopback connect filtering does not block an app's own server.
+    void* sym_bind = shdw_resolve_libsystem("_bind");
+    if(sym_bind) {
+        if(![hooks hookFunction:sym_bind withReplacement:replaced_bind outOldPtr:(void **) &original_bind]) {
+            [hooks hookRebindSymbol:@"bind" withReplacement:replaced_bind outOldPtr:(void **) &original_bind];
+        }
+        SHDWRebindClassicBindSlots("bind", (void *)replaced_bind, sym_bind);
+    }
+
+    void* sym_listen = shdw_resolve_libsystem("_listen");
+    if(sym_listen) {
+        if(![hooks hookFunction:sym_listen withReplacement:replaced_listen outOldPtr:(void **) &original_listen]) {
+            [hooks hookRebindSymbol:@"listen" withReplacement:replaced_listen outOldPtr:(void **) &original_listen];
+        }
+        SHDWRebindClassicBindSlots("listen", (void *)replaced_listen, sym_listen);
+    }
+
+    void* sym_setsockopt = shdw_resolve_libsystem("_setsockopt");
+    if(sym_setsockopt) {
+        if(![hooks hookFunction:sym_setsockopt withReplacement:replaced_setsockopt outOldPtr:(void **) &original_setsockopt]) {
+            [hooks hookRebindSymbol:@"setsockopt" withReplacement:replaced_setsockopt outOldPtr:(void **) &original_setsockopt];
+        }
+        SHDWRebindClassicBindSlots("setsockopt", (void *)replaced_setsockopt, sym_setsockopt);
+    }
 }
 
 // Symbol policy for the sandbox C-function group (see dyld.x's
@@ -1025,6 +1233,7 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
 // continuation is available. The exec family hooks with outOldPtr:NULL
 // (no original_* to check) are unconditional — always resolve to their replacement.
 static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
+    { "bind", (void*)&replaced_bind, (void* const*)&original_bind },
     { "bsd_signal", (void*)&replaced_bsd_signal, (void* const*)&original_bsd_signal },
     { "connect", (void*)&replaced_connect, (void* const*)&original_connect },
     { "execl", (void*)&replaced_execl, NULL },
@@ -1036,11 +1245,13 @@ static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
     { "fcntl", (void*)&replaced_fcntl, (void* const*)&original_fcntl },
     { "fork", (void*)&replaced_fork, (void* const*)&original_fork },
     { "host_get_special_port", (void*)&replaced_host_get_special_port, (void* const*)&original_host_get_special_port },
+    { "listen", (void*)&replaced_listen, (void* const*)&original_listen },
     { "popen", (void*)&replaced_popen, (void* const*)&original_popen },
     { "posix_spawn", (void*)&replaced_posix_spawn, (void* const*)&original_posix_spawn },
     { "posix_spawnp", (void*)&replaced_posix_spawnp, (void* const*)&original_posix_spawnp },
     { "sandbox_check", (void*)&replaced_sandbox_check, (void* const*)&original_sandbox_check },
     { "sandbox_check_by_audit_token", (void*)&replaced_sandbox_check_by_audit_token, (void* const*)&original_sandbox_check_by_audit_token },
+    { "setsockopt", (void*)&replaced_setsockopt, (void* const*)&original_setsockopt },
     { "sigaction", (void*)&replaced_sigaction, (void* const*)&original_sigaction },
     { "signal", (void*)&replaced_signal, (void* const*)&original_signal },
     { "system", (void*)&replaced_system, (void* const*)&original_system },
