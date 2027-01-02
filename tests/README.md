@@ -11,7 +11,7 @@ directory containing `bin/lane.sh`; a full Theos installation is not required.
 | svc pre-existing JIT snapshot | `make -C tests verify-svc-jit` |
 | svc raw Mach VM traps | `make -C tests verify-svc-mach-traps` |
 | svc transition ranges and file sharing | `make -C tests verify-svc-transitions` |
-| restricted-loopback socket bind/listen/connect/setsockopt policy (libc + raw syscall, host doubles) | `make -C tests verify-sandbox-sockets` |
+| restricted-loopback socket bind/listen/connect/connectx/setsockopt policy (libc + raw syscall, host doubles) | `make -C tests verify-sandbox-sockets` |
 | fresh fd/DIR path policy (host doubles) | `make -C tests verify-fd-path-freshness` |
 | mount filtering (pure C) | `make -C tests verify-mount-filter` |
 | rebind journal/repair (pure C) | `make -C tests verify-rebind-repair` |

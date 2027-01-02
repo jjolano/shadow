@@ -1092,6 +1092,29 @@ static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t a
     return original_connect(sockfd, addr, addrlen);
 }
 
+static int (*original_connectx)(int sockfd, const sa_endpoints_t *endpoints,
+                                sae_associd_t associd, unsigned int flags,
+                                const struct iovec *iov, unsigned int iovcnt,
+                                size_t *lenp, sae_connid_t *connid);
+static int replaced_connectx(int sockfd, const sa_endpoints_t *endpoints,
+                             sae_associd_t associd, unsigned int flags,
+                             const struct iovec *iov, unsigned int iovcnt,
+                             size_t *lenp, sae_connid_t *connid) {
+    if(!isCallerExternal()) {
+        return original_connectx(sockfd, endpoints, associd, flags, iov,
+                                 iovcnt, lenp, connid);
+    }
+
+    if(shdw_socket_connectx_denied(sockfd, endpoints)) {
+        shdw_detector_detected("connect");
+        errno = ECONNREFUSED;
+        return -1;
+    }
+
+    return original_connectx(sockfd, endpoints, associd, flags, iov, iovcnt,
+                             lenp, connid);
+}
+
 static int (*original_bind)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 static int replaced_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     BOOL external = isCallerExternal();
@@ -1275,6 +1298,17 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
         SHDWRebindClassicBindSlots("connect", (void *)replaced_connect, sym_connect);
     }
 
+    // connectx is the endpoints-based libc sibling of connect (not covered by
+    // the syscall dispatch when called through libsystem). Runtime-resolved
+    // and skipped cleanly when absent.
+    void* sym_connectx = shdw_resolve_libsystem("_connectx");
+    if(sym_connectx) {
+        if(![hooks hookFunction:sym_connectx withReplacement:replaced_connectx outOldPtr:(void **) &original_connectx]) {
+            [hooks hookRebindSymbol:@"connectx" withReplacement:replaced_connectx outOldPtr:(void **) &original_connectx];
+        }
+        SHDWRebindClassicBindSlots("connectx", (void *)replaced_connectx, sym_connectx);
+    }
+
     // bind/listen/setsockopt cover inbound listeners and SO_REUSEPORT. They
     // pass through to the kernel and only record app-owned endpoints so
     // restricted-loopback connect filtering does not block an app's own server.
@@ -1315,6 +1349,7 @@ static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
     { "bind", (void*)&replaced_bind, (void* const*)&original_bind },
     { "bsd_signal", (void*)&replaced_bsd_signal, (void* const*)&original_bsd_signal },
     { "connect", (void*)&replaced_connect, (void* const*)&original_connect },
+    { "connectx", (void*)&replaced_connectx, (void* const*)&original_connectx },
     { "execl", (void*)&replaced_execl, NULL },
     { "execle", (void*)&replaced_execle, NULL },
     { "execlp", (void*)&replaced_execlp, NULL },

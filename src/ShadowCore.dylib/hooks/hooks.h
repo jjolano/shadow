@@ -494,7 +494,7 @@ typedef enum {
   SHADW_RAW_CAT_MMAP,            // raw SYS_mmap direct executable mapping
   SHADW_RAW_CAT_MPROTECT,        // raw SYS_mprotect publication transition
   SHADW_RAW_CAT_MUNMAP,          // raw SYS_munmap drops tracked JIT ranges
-  SHADW_RAW_CAT_SOCKET, // restricted-loopback connect/bind/listen/setsockopt
+  SHADW_RAW_CAT_SOCKET,          // restricted-loopback socket policy
   SHADW_RAW_CAT_RENAME, // (path, path) rename pair: both ends, entry identity
   SHADW_RAW_CAT_GUARDEDOPEN, // guarded_open_np family: hidden path -> ""
   SHADW_RAW_CAT_RENAMEAT, // (dirfd, path, dirfd, path, ...) renameat pair: both

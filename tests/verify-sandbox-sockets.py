@@ -38,6 +38,7 @@ note_bind = brace_body(source, "void shdw_socket_note_bind(")
 note_listen = brace_body(source, "void shdw_socket_note_listen(")
 note_setsockopt = brace_body(source, "void shdw_socket_note_setsockopt(")
 connect = brace_body(source, "static int replaced_connect(")
+connectx = brace_body(source, "static int replaced_connectx(")
 bind = brace_body(source, "static int replaced_bind(")
 listen = brace_body(source, "static int replaced_listen(")
 setsockopt = brace_body(source, "static int replaced_setsockopt(")
@@ -53,6 +54,12 @@ assert "endpoints->sae_dstaddr" in connectx_denied and \
 assert anchor(connect, "shdw_socket_connect_denied") < \
        anchor(connect, 'shdw_detector_detected("connect")'), \
     "connect denial must consult app-owned endpoints before firing detector"
+assert "original_connectx(" in connectx and \
+       "shdw_socket_connectx_denied(sockfd, endpoints)" in connectx and \
+       "isCallerExternal()" in connectx and \
+       anchor(connectx, "shdw_socket_connectx_denied") < \
+       anchor(connectx, 'shdw_detector_detected("connect")'), \
+    "libc connectx hook must apply the shared endpoint policy"
 assert "SO_TYPE" in fd_type
 assert "bound_type != connect_type" in matches and \
        "!shdw_socket_owned[i].listening" in matches, \
@@ -124,14 +131,14 @@ assert "if(result == 0)" in post_slice and \
        "shdw_socket_note_listen(sk_fd)" in post_slice and \
        "shdw_socket_note_setsockopt(" in post_slice, \
     "raw bind/listen/setsockopt must record app-owned endpoints after success"
-for symbol in ("bind", "listen", "setsockopt"):
+for symbol in ("connect", "connectx", "bind", "listen", "setsockopt"):
     assert f"hookFunction:sym_{symbol}" in install
     assert f'hookRebindSymbol:@"{symbol}"' in install
     assert f'SHDWRebindClassicBindSlots("{symbol}",' in install
 policy_start = anchor(
     source, "static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[]")
 policy = source[policy_start:anchor(source, "};", policy_start)]
-for symbol in ("bind", "listen", "setsockopt"):
+for symbol in ("connect", "connectx", "bind", "listen", "setsockopt"):
     assert f'{{ "{symbol}",' in policy, \
         f"dlsym policy must expose {symbol} replacement"
 
@@ -145,6 +152,7 @@ PRELUDE = r"""
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 typedef int BOOL;
 #define YES 1
@@ -157,6 +165,8 @@ typedef int BOOL;
 #define SO_TYPE 3
 #endif
 #ifndef __APPLE__
+typedef __uint32_t sae_associd_t;
+typedef __uint32_t sae_connid_t;
 typedef struct sa_endpoints {
     unsigned int sae_srcif;
     const struct sockaddr *sae_srcaddr;
@@ -167,6 +177,10 @@ typedef struct sa_endpoints {
 #endif
 
 static int replaced_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+static int replaced_connectx(int sockfd, const sa_endpoints_t *endpoints,
+                             sae_associd_t associd, unsigned int flags,
+                             const struct iovec *iov, unsigned int iovcnt,
+                             size_t *lenp, sae_connid_t *connid);
 static int replaced_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 static int replaced_listen(int sockfd, int backlog);
 static int replaced_setsockopt(int sockfd, int level, int option_name,
@@ -183,6 +197,10 @@ static shdw_socket_owned_t shdw_socket_owned[SHDW_SOCKET_OWNED_MAX];
 static pthread_mutex_t shdw_socket_owned_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int (*original_connect)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+static int (*original_connectx)(int sockfd, const sa_endpoints_t *endpoints,
+                                sae_associd_t associd, unsigned int flags,
+                                const struct iovec *iov, unsigned int iovcnt,
+                                size_t *lenp, sae_connid_t *connid);
 static int (*original_bind)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 static int (*original_listen)(int sockfd, int backlog);
 static int (*original_setsockopt)(int sockfd, int level, int option_name,
@@ -191,6 +209,11 @@ static int (*original_setsockopt)(int sockfd, int level, int option_name,
 static BOOL g_external = YES;
 static int g_detector_calls = 0;
 static int g_connect_calls = 0;
+static int g_connectx_calls = 0;
+static sae_associd_t g_connectx_associd = 0;
+static unsigned int g_connectx_flags = 0;
+static unsigned int g_connectx_iovcnt = 0;
+static sae_connid_t g_connectx_connid = 0;
 
 static void shdw_detector_detected(const char *reason) {
     (void)reason;
@@ -256,6 +279,25 @@ static int test_original_connect(int fd, const struct sockaddr *addr,
     return g_connect_result;
 }
 
+static int test_original_connectx(int fd, const sa_endpoints_t *endpoints,
+                                  sae_associd_t associd, unsigned int flags,
+                                  const struct iovec *iov,
+                                  unsigned int iovcnt, size_t *lenp,
+                                  sae_connid_t *connid) {
+    (void)fd;
+    (void)endpoints;
+    (void)iov;
+    (void)lenp;
+    g_connectx_calls++;
+    g_connectx_associd = associd;
+    g_connectx_flags = flags;
+    g_connectx_iovcnt = iovcnt;
+    if(connid) {
+        g_connectx_connid = *connid;
+    }
+    return g_connect_result;
+}
+
 static int shdw_test_getsockname(int fd, struct sockaddr *addr,
                                  socklen_t *addrlen) {
     if(fd < 0 || fd >= TEST_FDS || !g_fd_valid[fd] || !addr || !addrlen) {
@@ -316,6 +358,11 @@ static void reset_state(void) {
     g_external = YES;
     g_detector_calls = 0;
     g_connect_calls = 0;
+    g_connectx_calls = 0;
+    g_connectx_associd = 0;
+    g_connectx_flags = 0;
+    g_connectx_iovcnt = 0;
+    g_connectx_connid = 0;
     g_bind_result = 0;
     g_listen_result = 0;
     g_setsockopt_result = 0;
@@ -572,6 +619,53 @@ static void test_internal_and_stale_reuse(void) {
 """
 
 TESTS = r"""
+static void test_connectx_policy(void) {
+    reset_state();
+    struct sockaddr_in dst = v4_addr(INADDR_LOOPBACK, 27042);
+    sa_endpoints_t endpoints;
+    memset(&endpoints, 0, sizeof(endpoints));
+    endpoints.sae_dstaddr = (const struct sockaddr *)&dst;
+    endpoints.sae_dstaddrlen = (socklen_t)sizeof(dst);
+    struct iovec iov;
+    memset(&iov, 0, sizeof(iov));
+    iov.iov_base = &dst;
+    iov.iov_len = sizeof(dst);
+    size_t len = 0;
+    sae_connid_t connid = 0;
+
+    assert(replaced_connectx(3, &endpoints, 7, 0x11u, &iov, 1, &len,
+                             &connid) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 1);
+    assert(g_connectx_calls == 0);
+
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
+    connid = 9;
+    assert(replaced_connectx(3, &endpoints, 7, 0x11u, &iov, 1, &len,
+                             &connid) == 0);
+    assert(g_detector_calls == 0);
+    assert(g_connectx_calls == 1);
+    assert(g_connectx_associd == 7);
+    assert(g_connectx_flags == 0x11u);
+    assert(g_connectx_iovcnt == 1);
+    assert(g_connectx_connid == 9);
+
+    reset_state();
+    sa_endpoints_t empty;
+    memset(&empty, 0, sizeof(empty));
+    assert(replaced_connectx(3, &empty, 0, 0, NULL, 0, NULL, NULL) == 0);
+    assert(g_connectx_calls == 1);
+    assert(g_detector_calls == 0);
+
+    reset_state();
+    g_external = NO;
+    assert(replaced_connectx(3, &endpoints, 0, 0, NULL, 0, NULL, NULL) == 0);
+    assert(g_connectx_calls == 1);
+    assert(g_detector_calls == 0);
+}
+
 static void test_shared_raw_helpers(void) {
     reset_state();
     g_fd_type[4] = SOCK_STREAM;
@@ -617,6 +711,7 @@ static void test_shared_raw_helpers(void) {
 
 int main(void) {
     original_connect = test_original_connect;
+    original_connectx = test_original_connectx;
     original_bind = test_original_bind;
     original_listen = test_original_listen;
     original_setsockopt = test_original_setsockopt;
@@ -630,6 +725,7 @@ int main(void) {
     test_tcp_bind_requires_listen();
     test_tcp_listener_does_not_authorize_udp_connect();
     test_internal_and_stale_reuse();
+    test_connectx_policy();
     test_shared_raw_helpers();
 
     puts("verify-sandbox-sockets: restricted-loopback socket coverage passed");
@@ -650,6 +746,7 @@ pieces = [
     note_listen,
     note_setsockopt,
     connect,
+    connectx,
     bind,
     listen,
     setsockopt,
