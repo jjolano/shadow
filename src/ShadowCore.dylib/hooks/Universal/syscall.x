@@ -631,6 +631,8 @@ SHDW_FWD_3(ACCEPT, int, struct sockaddr *, socklen_t *)
 SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)
 SHDW_FWD_6(SENDTO, int, const void *, size_t, int, const struct sockaddr *, socklen_t)
 SHDW_FWD_6(RECVFROM, int, void *, size_t, int, struct sockaddr *, socklen_t *)
+SHDW_FWD_3(SENDMSG, int, const struct msghdr *, int)
+SHDW_FWD_3(RECVMSG, int, struct msghdr *, int)
 
 static long shdw_fwd_CLOSE(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
@@ -1795,6 +1797,21 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                     (void) va_arg(inspect, struct sockaddr *);
                     (void) va_arg(inspect, socklen_t *);
                     sk_fd = fd;
+                } else if(number == SYS_sendmsg ||
+                          number == SYS_sendmsg_nocancel) {
+                    const struct msghdr* msg =
+                        va_arg(inspect, const struct msghdr *);
+                    (void) va_arg(inspect, intptr_t);  // flags
+                    sk_fd = fd;
+                    if(msg && msg->msg_name) {
+                        denied = shdw_socket_connect_denied(
+                            fd, msg->msg_name, msg->msg_namelen);
+                    }
+                } else if(number == SYS_recvmsg ||
+                          number == SYS_recvmsg_nocancel) {
+                    (void) va_arg(inspect, struct msghdr *);
+                    (void) va_arg(inspect, intptr_t);  // flags
+                    sk_fd = fd;
                 } else if(number == SYS_close ||
                           number == SYS_close_nocancel) {
                     sk_fd = fd;
@@ -2113,7 +2130,11 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 } else if((number == SYS_sendto ||
                            number == SYS_sendto_nocancel ||
                            number == SYS_recvfrom ||
-                           number == SYS_recvfrom_nocancel) &&
+                           number == SYS_recvfrom_nocancel ||
+                           number == SYS_sendmsg ||
+                           number == SYS_sendmsg_nocancel ||
+                           number == SYS_recvmsg ||
+                           number == SYS_recvmsg_nocancel) &&
                           result >= 0) {
                     int saved_errno = errno;
                     shdw_socket_note_remote(sk_fd);

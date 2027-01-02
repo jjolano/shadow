@@ -1320,6 +1320,37 @@ static ssize_t replaced_recvfrom(int sockfd, void *buffer, size_t length,
     return result;
 }
 
+static ssize_t (*original_sendmsg)(int sockfd, const struct msghdr *msg,
+                                   int flags);
+static ssize_t replaced_sendmsg(int sockfd, const struct msghdr *msg,
+                                int flags) {
+    BOOL external = isCallerExternal();
+    if(external && msg && msg->msg_name &&
+       shdw_socket_connect_denied(sockfd, msg->msg_name,
+                                  msg->msg_namelen)) {
+        shdw_detector_detected("connect");
+        errno = ECONNREFUSED;
+        return -1;
+    }
+
+    ssize_t result = original_sendmsg(sockfd, msg, flags);
+    if(external && result >= 0) {
+        shdw_socket_note_remote(sockfd);
+    }
+    return result;
+}
+
+static ssize_t (*original_recvmsg)(int sockfd, struct msghdr *msg,
+                                   int flags);
+static ssize_t replaced_recvmsg(int sockfd, struct msghdr *msg, int flags) {
+    BOOL external = isCallerExternal();
+    ssize_t result = original_recvmsg(sockfd, msg, flags);
+    if(external && result >= 0) {
+        shdw_socket_note_remote(sockfd);
+    }
+    return result;
+}
+
 void shdw_universal_sandbox(SHDWHookSession* hooks) {
     // %init(shadowhook_sandbox);
     // host_get_special_port/task_get_special_port/task_for_pid are raw Mach
@@ -1557,6 +1588,25 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
         }
         SHDWRebindClassicBindSlots("recvfrom", (void *)replaced_recvfrom, sym_recvfrom);
     }
+
+    // sendmsg/recvmsg are the msghdr siblings of sendto/recvfrom. sendmsg
+    // checks msg_name with the same policy as sendto; recvmsg only records
+    // connected datagram peers after success and never adopts output addresses.
+    void* sym_sendmsg = shdw_resolve_libsystem("_sendmsg");
+    if(sym_sendmsg) {
+        if(![hooks hookFunction:sym_sendmsg withReplacement:replaced_sendmsg outOldPtr:(void **) &original_sendmsg]) {
+            [hooks hookRebindSymbol:@"sendmsg" withReplacement:replaced_sendmsg outOldPtr:(void **) &original_sendmsg];
+        }
+        SHDWRebindClassicBindSlots("sendmsg", (void *)replaced_sendmsg, sym_sendmsg);
+    }
+
+    void* sym_recvmsg = shdw_resolve_libsystem("_recvmsg");
+    if(sym_recvmsg) {
+        if(![hooks hookFunction:sym_recvmsg withReplacement:replaced_recvmsg outOldPtr:(void **) &original_recvmsg]) {
+            [hooks hookRebindSymbol:@"recvmsg" withReplacement:replaced_recvmsg outOldPtr:(void **) &original_recvmsg];
+        }
+        SHDWRebindClassicBindSlots("recvmsg", (void *)replaced_recvmsg, sym_recvmsg);
+    }
 }
 
 // Symbol policy for the sandbox C-function group (see dyld.x's
@@ -1589,8 +1639,10 @@ static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
     { "posix_spawn", (void*)&replaced_posix_spawn, (void* const*)&original_posix_spawn },
     { "posix_spawnp", (void*)&replaced_posix_spawnp, (void* const*)&original_posix_spawnp },
     { "recvfrom", (void*)&replaced_recvfrom, (void* const*)&original_recvfrom },
+    { "recvmsg", (void*)&replaced_recvmsg, (void* const*)&original_recvmsg },
     { "sandbox_check", (void*)&replaced_sandbox_check, (void* const*)&original_sandbox_check },
     { "sandbox_check_by_audit_token", (void*)&replaced_sandbox_check_by_audit_token, (void* const*)&original_sandbox_check_by_audit_token },
+    { "sendmsg", (void*)&replaced_sendmsg, (void* const*)&original_sendmsg },
     { "sendto", (void*)&replaced_sendto, (void* const*)&original_sendto },
     { "setsockopt", (void*)&replaced_setsockopt, (void* const*)&original_setsockopt },
     { "sigaction", (void*)&replaced_sigaction, (void* const*)&original_sigaction },

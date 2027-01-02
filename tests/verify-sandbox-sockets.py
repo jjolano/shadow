@@ -1,10 +1,11 @@
 """Exercise restricted-loopback socket admission with host socket doubles.
 
-Covers connect/sendto denial, app-owned bind/listen/accept endpoints,
+Covers connect/sendto/sendmsg denial, app-owned bind/listen/accept endpoints,
 SO_REUSEPORT registration, multiple listeners, IPv4/IPv6 wildcard and loopback
 matching, internal-caller pass-through, stale-fd pruning, connectx/
 disconnectx/close, connected datagram remote-endpoint tracking via
-sendto/recvfrom, and the shared helpers used by the raw syscall dispatch.
+sendto/recvfrom/sendmsg/recvmsg, and the shared helpers used by the raw syscall
+dispatch.
 """
 
 import subprocess
@@ -57,6 +58,8 @@ listen = brace_body(source, "static int replaced_listen(")
 setsockopt = brace_body(source, "static int replaced_setsockopt(")
 sendto_hook = brace_body(source, "static ssize_t replaced_sendto(")
 recvfrom_hook = brace_body(source, "static ssize_t replaced_recvfrom(")
+sendmsg_hook = brace_body(source, "static ssize_t replaced_sendmsg(")
+recvmsg_hook = brace_body(source, "static ssize_t replaced_recvmsg(")
 install = brace_body(source, "void shdw_universal_sandbox(")
 
 assert anchor(connect_denied, "shdw_socket_owned_matches(sockfd, AF_INET") < \
@@ -136,6 +139,20 @@ assert "original_recvfrom(" in recvfrom_hook and \
        "isCallerExternal()" in recvfrom_hook and \
        "if(external && result >= 0)" in recvfrom_hook, \
     "libc recvfrom hook must track connected datagram remote peers on success"
+assert "original_sendmsg(" in sendmsg_hook and \
+       "shdw_socket_connect_denied(sockfd, msg->msg_name," in sendmsg_hook and \
+       "msg->msg_namelen" in sendmsg_hook and \
+       "shdw_socket_note_remote(sockfd)" in sendmsg_hook and \
+       "isCallerExternal()" in sendmsg_hook and \
+       anchor(sendmsg_hook, "shdw_socket_connect_denied") < \
+       anchor(sendmsg_hook, 'shdw_detector_detected("connect")'), \
+    "libc sendmsg hook must apply the shared endpoint policy before sending"
+assert "original_recvmsg(" in recvmsg_hook and \
+       "shdw_socket_note_remote(sockfd)" in recvmsg_hook and \
+       "isCallerExternal()" in recvmsg_hook and \
+       "if(external && result >= 0)" in recvmsg_hook and \
+       "msg_name" not in recvmsg_hook, \
+    "libc recvmsg hook must track connected datagram peers without adopting output addresses"
 
 # Raw syscall surface: registry rows, forwarding shapes, and dispatch
 # pre-check/after-success hooks all share the same helpers as the libc lane.
@@ -153,7 +170,11 @@ for number, fwd in (("SYS_connect", "SOCKADDR"),
                     ("SYS_sendto", "SENDTO"),
                     ("SYS_sendto_nocancel", "SENDTO"),
                     ("SYS_recvfrom", "RECVFROM"),
-                    ("SYS_recvfrom_nocancel", "RECVFROM")):
+                    ("SYS_recvfrom_nocancel", "RECVFROM"),
+                    ("SYS_sendmsg", "SENDMSG"),
+                    ("SYS_sendmsg_nocancel", "SENDMSG"),
+                    ("SYS_recvmsg", "RECVMSG"),
+                    ("SYS_recvmsg_nocancel", "RECVMSG")):
     anchor(raw_def, f"SHADW_RAWSYSCALL({number}, SOCKET, {fwd}, 0, 0)")
 for shape in ("SHDW_FWD_3(SOCKADDR, int, const struct sockaddr *, socklen_t)",
               "SHDW_FWD_2(SOCKLISTEN, int, int)",
@@ -161,7 +182,9 @@ for shape in ("SHDW_FWD_3(SOCKADDR, int, const struct sockaddr *, socklen_t)",
               "SHDW_FWD_3(ACCEPT, int, struct sockaddr *, socklen_t *)",
               "SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)",
               "SHDW_FWD_6(SENDTO, int, const void *, size_t, int, const struct sockaddr *, socklen_t)",
-              "SHDW_FWD_6(RECVFROM, int, void *, size_t, int, struct sockaddr *, socklen_t *)"):
+              "SHDW_FWD_6(RECVFROM, int, void *, size_t, int, struct sockaddr *, socklen_t *)",
+              "SHDW_FWD_3(SENDMSG, int, const struct msghdr *, int)",
+              "SHDW_FWD_3(RECVMSG, int, struct msghdr *, int)"):
     anchor(syscall_source, shape)
 close_fwd = brace_body(syscall_source, "static long shdw_fwd_CLOSE(")
 assert "va_arg(args, intptr_t)" in close_fwd and \
@@ -217,6 +240,16 @@ assert "number == SYS_recvfrom ||" in pre_slice and \
        "number == SYS_recvfrom_nocancel" in pre_slice and \
        "va_arg(inspect, socklen_t *)" in pre_slice, \
     "raw recvfrom must consume its output addr/addrlen arguments"
+sendmsg_deny = anchor(dispatch, "msg->msg_name, msg->msg_namelen", pre)
+assert "number == SYS_sendmsg ||" in pre_slice and \
+       "number == SYS_sendmsg_nocancel" in pre_slice and \
+       "const struct msghdr* msg" in pre_slice and \
+       sendmsg_deny < detect < forward, \
+    "raw sendmsg must check msg_name restricted destination before forwarding"
+assert "number == SYS_recvmsg ||" in pre_slice and \
+       "number == SYS_recvmsg_nocancel" in pre_slice and \
+       "va_arg(inspect, struct msghdr *)" in pre_slice, \
+    "raw recvmsg must consume its msghdr and flags arguments"
 assert "sk_fd = fd;" in pre_slice and \
        "sk_level = (int) va_arg(inspect, intptr_t);" in pre_slice and \
        "sk_option = (int) va_arg(inspect, intptr_t);" in pre_slice and \
@@ -240,10 +273,15 @@ assert "shdw_socket_note_remote(sk_fd)" in post_slice and \
        "number == SYS_sendto" in post_slice and \
        "number == SYS_sendto_nocancel" in post_slice and \
        "number == SYS_recvfrom" in post_slice and \
-       "number == SYS_recvfrom_nocancel" in post_slice, \
-    "raw sendto/recvfrom must track connected datagram remote peers on success"
+       "number == SYS_recvfrom_nocancel" in post_slice and \
+       "number == SYS_sendmsg" in post_slice and \
+       "number == SYS_sendmsg_nocancel" in post_slice and \
+       "number == SYS_recvmsg" in post_slice and \
+       "number == SYS_recvmsg_nocancel" in post_slice, \
+    "raw sendto/recvfrom/sendmsg/recvmsg must track connected datagram remote peers on success"
 for symbol in ("accept", "close", "connect", "connectx", "disconnectx", "bind",
-               "listen", "setsockopt", "sendto", "recvfrom"):
+               "listen", "setsockopt", "sendto", "recvfrom", "sendmsg",
+               "recvmsg"):
     assert f"hookFunction:sym_{symbol}" in install
     assert f'hookRebindSymbol:@"{symbol}"' in install
     assert f'SHDWRebindClassicBindSlots("{symbol}",' in install
@@ -309,6 +347,9 @@ static ssize_t replaced_sendto(int sockfd, const void *buffer, size_t length,
 static ssize_t replaced_recvfrom(int sockfd, void *buffer, size_t length,
                                  int flags, struct sockaddr *src_addr,
                                  socklen_t *src_len);
+static ssize_t replaced_sendmsg(int sockfd, const struct msghdr *msg,
+                                int flags);
+static ssize_t replaced_recvmsg(int sockfd, struct msghdr *msg, int flags);
 
 #define SHDW_SOCKET_OWNED_MAX 32
 typedef struct {
@@ -341,6 +382,9 @@ static ssize_t (*original_sendto)(int sockfd, const void *buffer,
 static ssize_t (*original_recvfrom)(int sockfd, void *buffer, size_t length,
                                     int flags, struct sockaddr *src_addr,
                                     socklen_t *src_len);
+static ssize_t (*original_sendmsg)(int sockfd, const struct msghdr *msg,
+                                   int flags);
+static ssize_t (*original_recvmsg)(int sockfd, struct msghdr *msg, int flags);
 
 static BOOL g_external = YES;
 static int g_detector_calls = 0;
@@ -366,6 +410,13 @@ static int g_sendto_flags = 0;
 static uint16_t g_sendto_dest_port = 0;
 static int g_recvfrom_calls = 0;
 static ssize_t g_recvfrom_result = 1;
+static int g_sendmsg_calls = 0;
+static ssize_t g_sendmsg_result = 1;
+static int g_sendmsg_flags = 0;
+static uint16_t g_sendmsg_dest_port = 0;
+static int g_recvmsg_calls = 0;
+static ssize_t g_recvmsg_result = 1;
+static int g_recvmsg_flags = 0;
 
 static void shdw_detector_detected(const char *reason) {
     (void)reason;
@@ -461,6 +512,31 @@ static ssize_t test_original_recvfrom(int fd, void *buffer, size_t length,
         *src_len = g_fd_peer_len[fd];
     }
     return g_recvfrom_result;
+}
+
+static ssize_t test_original_sendmsg(int fd, const struct msghdr *msg,
+                                     int flags) {
+    (void)fd;
+    g_sendmsg_calls++;
+    g_sendmsg_flags = flags;
+    g_sendmsg_dest_port = 0;
+    if(msg && msg->msg_name &&
+       msg->msg_namelen >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct sockaddr *addr = (const struct sockaddr *)msg->msg_name;
+        if(addr->sa_family == AF_INET) {
+            g_sendmsg_dest_port =
+                ntohs(((const struct sockaddr_in *)addr)->sin_port);
+        }
+    }
+    return g_sendmsg_result;
+}
+
+static ssize_t test_original_recvmsg(int fd, struct msghdr *msg, int flags) {
+    (void)fd;
+    (void)msg;
+    g_recvmsg_calls++;
+    g_recvmsg_flags = flags;
+    return g_recvmsg_result;
 }
 
 static int test_original_connect(int fd, const struct sockaddr *addr,
@@ -628,6 +704,13 @@ static void reset_state(void) {
     g_sendto_dest_port = 0;
     g_recvfrom_calls = 0;
     g_recvfrom_result = 1;
+    g_sendmsg_calls = 0;
+    g_sendmsg_result = 1;
+    g_sendmsg_flags = 0;
+    g_sendmsg_dest_port = 0;
+    g_recvmsg_calls = 0;
+    g_recvmsg_result = 1;
+    g_recvmsg_flags = 0;
     g_bind_result = 0;
     g_listen_result = 0;
     g_setsockopt_result = 0;
@@ -1105,6 +1188,124 @@ static void test_recvfrom_policy(void) {
     assert(g_detector_calls == 1);
 }
 
+static void test_sendmsg_policy(void) {
+    reset_state();
+    g_fd_type[3] = SOCK_DGRAM;
+    struct sockaddr_in dst = v4_addr(INADDR_LOOPBACK, 27042);
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &dst;
+    msg.msg_namelen = (socklen_t)sizeof(dst);
+    assert(replaced_sendmsg(3, &msg, 0x40) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 1);
+    assert(g_sendmsg_calls == 0);
+
+    reset_state();
+    g_fd_type[3] = SOCK_DGRAM;
+    g_fd_type[4] = SOCK_DGRAM;
+    bind_v4(4, INADDR_LOOPBACK, 4444);
+    struct sockaddr_in owned = v4_addr(INADDR_LOOPBACK, 4444);
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &owned;
+    msg.msg_namelen = (socklen_t)sizeof(owned);
+    assert(replaced_sendmsg(3, &msg, 0x40) == 1);
+    assert(g_sendmsg_calls == 1);
+    assert(g_sendmsg_flags == 0x40);
+    assert(g_sendmsg_dest_port == 4444);
+    assert(g_detector_calls == 0);
+
+    reset_state();
+    g_fd_type[4] = SOCK_DGRAM;
+    set_peer_v4(4, INADDR_LOOPBACK, 27042);
+    memset(&msg, 0, sizeof(msg));
+    assert(replaced_sendmsg(4, &msg, 0) == 1);
+    assert(g_sendmsg_calls == 1);
+    g_fd_type[3] = SOCK_DGRAM;
+    assert(connect_v4(27042) == 0);
+    assert(g_detector_calls == 0);
+
+    reset_state();
+    g_fd_type[3] = SOCK_DGRAM;
+    assert(replaced_sendmsg(3, NULL, 0) == 1);
+    assert(g_sendmsg_calls == 1);
+    assert(g_detector_calls == 0);
+
+    reset_state();
+    g_fd_type[5] = SOCK_DGRAM;
+    set_peer_v4(5, INADDR_LOOPBACK, 27042);
+    g_sendmsg_result = -1;
+    errno = EAGAIN;
+    memset(&msg, 0, sizeof(msg));
+    assert(replaced_sendmsg(5, &msg, 0) == -1);
+    assert(errno == EAGAIN);
+    assert(g_sendmsg_calls == 1);
+    g_fd_type[3] = SOCK_DGRAM;
+    assert(connect_v4(27042) == -1);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    g_external = NO;
+    g_fd_type[3] = SOCK_DGRAM;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &dst;
+    msg.msg_namelen = (socklen_t)sizeof(dst);
+    assert(replaced_sendmsg(3, &msg, 0) == 1);
+    assert(g_sendmsg_calls == 1);
+    assert(g_detector_calls == 0);
+}
+
+static void test_recvmsg_policy(void) {
+    reset_state();
+    g_fd_type[5] = SOCK_DGRAM;
+    set_peer_v4(5, INADDR_LOOPBACK, 27042);
+    g_recvmsg_result = 4;
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    assert(replaced_recvmsg(5, &msg, 0x20) == 4);
+    assert(g_recvmsg_calls == 1);
+    assert(g_recvmsg_flags == 0x20);
+    g_fd_type[3] = SOCK_DGRAM;
+    assert(connect_v4(27042) == 0);
+    assert(g_connect_calls == 1);
+    assert(g_detector_calls == 0);
+
+    reset_state();
+    g_fd_type[5] = SOCK_DGRAM;
+    struct sockaddr_in src = v4_addr(INADDR_LOOPBACK, 27042);
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &src;
+    msg.msg_namelen = (socklen_t)sizeof(src);
+    assert(replaced_recvmsg(5, &msg, 0) == 1);
+    g_fd_type[3] = SOCK_DGRAM;
+    assert(connect_v4(27042) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    g_fd_type[5] = SOCK_DGRAM;
+    set_peer_v4(5, INADDR_LOOPBACK, 27042);
+    g_recvmsg_result = -1;
+    errno = EAGAIN;
+    memset(&msg, 0, sizeof(msg));
+    assert(replaced_recvmsg(5, &msg, 0) == -1);
+    assert(errno == EAGAIN);
+    g_fd_type[3] = SOCK_DGRAM;
+    assert(connect_v4(27042) == -1);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    g_external = NO;
+    g_fd_type[5] = SOCK_DGRAM;
+    set_peer_v4(5, INADDR_LOOPBACK, 27042);
+    memset(&msg, 0, sizeof(msg));
+    assert(replaced_recvmsg(5, &msg, 0) == 1);
+    g_external = YES;
+    g_fd_type[3] = SOCK_DGRAM;
+    assert(connect_v4(27042) == -1);
+    assert(g_detector_calls == 1);
+}
+
 static void test_disconnectx_policy(void) {
     reset_state();
     bind_v4(4, INADDR_LOOPBACK, 27042);
@@ -1222,6 +1423,8 @@ int main(void) {
     original_setsockopt = test_original_setsockopt;
     original_sendto = test_original_sendto;
     original_recvfrom = test_original_recvfrom;
+    original_sendmsg = test_original_sendmsg;
+    original_recvmsg = test_original_recvmsg;
 
     test_denies_unowned_loopback();
     test_bind_registers_app_owned_endpoint();
@@ -1238,6 +1441,8 @@ int main(void) {
     test_close_policy();
     test_sendto_policy();
     test_recvfrom_policy();
+    test_sendmsg_policy();
+    test_recvmsg_policy();
     test_shared_raw_helpers();
 
     puts("verify-sandbox-sockets: restricted-loopback socket coverage passed");
@@ -1274,6 +1479,8 @@ pieces = [
     setsockopt,
     sendto_hook,
     recvfrom_hook,
+    sendmsg_hook,
+    recvmsg_hook,
     TESTS,
 ]
 harness = "\n".join(pieces) + "\n"
