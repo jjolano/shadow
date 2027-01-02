@@ -1064,6 +1064,12 @@ void shdw_socket_note_listen(int sockfd) {
     shdw_socket_owned_note_fd(sockfd, YES, YES);
 }
 
+// A successfully accepted stream socket proves the app owns that server-side
+// endpoint too, including listeners it may not have bound itself.
+void shdw_socket_note_accept(int sockfd) {
+    shdw_socket_owned_note_fd(sockfd, YES, YES);
+}
+
 void shdw_socket_note_disconnect(int sockfd) {
     int saved_errno = errno;
     pthread_mutex_lock(&shdw_socket_owned_lock);
@@ -1127,6 +1133,18 @@ static int replaced_connectx(int sockfd, const sa_endpoints_t *endpoints,
 
     return original_connectx(sockfd, endpoints, associd, flags, iov, iovcnt,
                              lenp, connid);
+}
+
+static int (*original_accept)(int sockfd, struct sockaddr *addr,
+                              socklen_t *addrlen);
+static int replaced_accept(int sockfd, struct sockaddr *addr,
+                           socklen_t *addrlen) {
+    BOOL external = isCallerExternal();
+    int result = original_accept(sockfd, addr, addrlen);
+    if(external && result >= 0) {
+        shdw_socket_note_accept(result);
+    }
+    return result;
 }
 
 static int (*original_disconnectx)(int sockfd, sae_associd_t associd,
@@ -1345,6 +1363,16 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
         SHDWRebindClassicBindSlots("disconnectx", (void *)replaced_disconnectx, sym_disconnectx);
     }
 
+    // accept records the accepted stream socket's local endpoint as app-owned
+    // even when the listener was inherited rather than bound through our hooks.
+    void* sym_accept = shdw_resolve_libsystem("_accept");
+    if(sym_accept) {
+        if(![hooks hookFunction:sym_accept withReplacement:replaced_accept outOldPtr:(void **) &original_accept]) {
+            [hooks hookRebindSymbol:@"accept" withReplacement:replaced_accept outOldPtr:(void **) &original_accept];
+        }
+        SHDWRebindClassicBindSlots("accept", (void *)replaced_accept, sym_accept);
+    }
+
     // bind/listen/setsockopt cover inbound listeners and SO_REUSEPORT. They
     // pass through to the kernel and only record app-owned endpoints so
     // restricted-loopback connect filtering does not block an app's own server.
@@ -1382,6 +1410,7 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
 // continuation is available. The exec family hooks with outOldPtr:NULL
 // (no original_* to check) are unconditional — always resolve to their replacement.
 static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
+    { "accept", (void*)&replaced_accept, (void* const*)&original_accept },
     { "bind", (void*)&replaced_bind, (void* const*)&original_bind },
     { "bsd_signal", (void*)&replaced_bsd_signal, (void* const*)&original_bsd_signal },
     { "connect", (void*)&replaced_connect, (void* const*)&original_connect },

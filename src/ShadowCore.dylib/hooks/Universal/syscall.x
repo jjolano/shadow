@@ -23,6 +23,7 @@ extern BOOL shdw_socket_connect_denied(int sockfd,
                                        socklen_t addrlen);
 extern BOOL shdw_socket_connectx_denied(int sockfd,
                                         const sa_endpoints_t *endpoints);
+extern void shdw_socket_note_accept(int sockfd);
 extern void shdw_socket_note_bind(int sockfd);
 extern void shdw_socket_note_listen(int sockfd);
 extern void shdw_socket_note_disconnect(int sockfd);
@@ -624,6 +625,7 @@ SHDW_FWD_4(CSOPS, pid_t, unsigned int, void *, size_t)
 SHDW_FWD_3(SOCKADDR, int, const struct sockaddr *, socklen_t)
 SHDW_FWD_2(SOCKLISTEN, int, int)
 SHDW_FWD_3(DISCONNECTX, int, sae_associd_t, sae_connid_t)
+SHDW_FWD_3(ACCEPT, int, struct sockaddr *, socklen_t *)
 SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)
 
 // connectx(fd, endpoints, associd, flags, iov, iovcnt, lenp, connidp).
@@ -1760,6 +1762,10 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                     (void) va_arg(inspect, intptr_t);  // sae_associd_t
                     (void) va_arg(inspect, intptr_t);  // sae_connid_t
                     sk_fd = fd;
+                } else if(number == SYS_accept ||
+                          number == SYS_accept_nocancel) {
+                    (void) va_arg(inspect, struct sockaddr *);
+                    (void) va_arg(inspect, socklen_t *);
                 } else if(number == SYS_bind) {
                     (void) va_arg(inspect, const struct sockaddr *);
                     (void) va_arg(inspect, intptr_t);  // socklen_t
@@ -2067,7 +2073,12 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                 break;
 
             case SHADW_RAW_CAT_SOCKET:
-                if(result == 0) {
+                if((number == SYS_accept || number == SYS_accept_nocancel) &&
+                   result >= 0) {
+                    int saved_errno = errno;
+                    shdw_socket_note_accept((int) result);
+                    errno = saved_errno;
+                } else if(result == 0) {
                     int saved_errno = errno;
                     if(number == SYS_bind) {
                         shdw_socket_note_bind(sk_fd);
