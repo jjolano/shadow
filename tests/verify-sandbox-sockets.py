@@ -289,7 +289,8 @@ policy_start = anchor(
     source, "static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[]")
 policy = source[policy_start:anchor(source, "};", policy_start)]
 for symbol in ("accept", "close", "connect", "connectx", "disconnectx", "bind",
-               "listen", "setsockopt", "sendto", "recvfrom"):
+               "listen", "setsockopt", "sendto", "recvfrom", "sendmsg",
+               "recvmsg"):
     assert f'{{ "{symbol}",' in policy, \
         f"dlsym policy must expose {symbol} replacement"
 
