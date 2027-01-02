@@ -218,11 +218,13 @@ SHADW_RAWSYSCALL(SYS_fstatfs64, FSTATFS, FSTATFS, 0, 0)
 SHADW_RAWSYSCALL(SYS_mount, PATHPATH, MOUNT, 0, 0)
 SHADW_RAWSYSCALL(SYS_unmount, PATH, P2I, 0, 0)
 // Restricted-loopback socket policy: the libc hooks in sandbox.x cover
-// connect/connectx/disconnectx/accept/close/bind/listen/setsockopt; the raw
-// paths mirror them. connect/connect_nocancel/connectx deny unowned restricted
-// loopback targets after the app-owned endpoint check; accept/bind/listen and
-// setsockopt record app-owned endpoints after success and disconnectx/close
-// clear the fd. Internal callers are untouched.
+// connect/connectx/disconnectx/accept/close/bind/listen/setsockopt/sendto/
+// recvfrom; the raw paths mirror them. connect/connect_nocancel/connectx and
+// sendto with a destination deny unowned restricted loopback targets after
+// the app-owned endpoint check; accept/bind/listen/setsockopt and
+// sendto/recvfrom record app-owned and connected datagram remote endpoints
+// after success and disconnectx/close clear the fd. Internal callers are
+// untouched.
 SHADW_RAWSYSCALL(SYS_connect, SOCKET, SOCKADDR, 0, 0)
 SHADW_RAWSYSCALL(SYS_connect_nocancel, SOCKET, SOCKADDR, 0, 0)
 SHADW_RAWSYSCALL(SYS_connectx, SOCKET, CONNECTX, 0, 0)
@@ -234,6 +236,10 @@ SHADW_RAWSYSCALL(SYS_close_nocancel, SOCKET, CLOSE, 0, 0)
 SHADW_RAWSYSCALL(SYS_bind, SOCKET, SOCKADDR, 0, 0)
 SHADW_RAWSYSCALL(SYS_listen, SOCKET, SOCKLISTEN, 0, 0)
 SHADW_RAWSYSCALL(SYS_setsockopt, SOCKET, SETSOCKOPT, 0, 0)
+SHADW_RAWSYSCALL(SYS_sendto, SOCKET, SENDTO, 0, 0)
+SHADW_RAWSYSCALL(SYS_sendto_nocancel, SOCKET, SENDTO, 0, 0)
+SHADW_RAWSYSCALL(SYS_recvfrom, SOCKET, RECVFROM, 0, 0)
+SHADW_RAWSYSCALL(SYS_recvfrom_nocancel, SOCKET, RECVFROM, 0, 0)
 // Raw-svc / syscall(2) publication paths for direct executable mappings and
 // RW->RX transitions. These bypass the typed mprotect/vm_protect/mmap hooks.
 SHADW_RAWSYSCALL(SYS_mprotect, MPROTECT, MPROTECT, 0, 0)

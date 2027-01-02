@@ -845,16 +845,28 @@ typedef struct {
 static shdw_socket_owned_t shdw_socket_owned[SHDW_SOCKET_OWNED_MAX];
 static pthread_mutex_t shdw_socket_owned_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static BOOL shdw_socket_bound_endpoint(int fd, uint16_t* out_port,
-                                       BOOL* out_serves_v4,
-                                       BOOL* out_serves_v6) {
-    if(fd < 0 || !out_port || !out_serves_v4 || !out_serves_v6) {
+static BOOL shdw_socket_fd_type(int fd, int* out_type) {
+    if(fd < 0 || !out_type) {
         return NO;
     }
 
-    struct sockaddr_storage storage;
-    socklen_t length = (socklen_t) sizeof(storage);
-    if(getsockname(fd, (struct sockaddr*) &storage, &length) != 0) {
+    int type = 0;
+    socklen_t option_len = (socklen_t) sizeof(type);
+    if(getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &option_len) != 0 ||
+       option_len < (socklen_t) sizeof(type)) {
+        return NO;
+    }
+
+    *out_type = type;
+    return YES;
+}
+
+static BOOL shdw_socket_classify_endpoint(const struct sockaddr_storage* storage,
+                                          socklen_t length, BOOL allow_wildcard,
+                                          int fd, uint16_t* out_port,
+                                          BOOL* out_serves_v4,
+                                          BOOL* out_serves_v6) {
+    if(!storage || !out_port || !out_serves_v4 || !out_serves_v6) {
         return NO;
     }
 
@@ -862,20 +874,24 @@ static BOOL shdw_socket_bound_endpoint(int fd, uint16_t* out_port,
     BOOL serves_v4 = NO;
     BOOL serves_v6 = NO;
 
-    if(storage.ss_family == AF_INET && length >= sizeof(struct sockaddr_in)) {
-        const struct sockaddr_in* sin = (const struct sockaddr_in*) &storage;
+    if(storage->ss_family == AF_INET &&
+       length >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in* sin =
+            (const struct sockaddr_in*) storage;
         port = ntohs(sin->sin_port);
         if(shdw_connect_port_restricted(port) &&
-           (sin->sin_addr.s_addr == htonl(INADDR_ANY) ||
+           ((allow_wildcard && sin->sin_addr.s_addr == htonl(INADDR_ANY)) ||
             sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK))) {
             serves_v4 = YES;
         }
-    } else if(storage.ss_family == AF_INET6 &&
+    } else if(storage->ss_family == AF_INET6 &&
               length >= sizeof(struct sockaddr_in6)) {
-        const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*) &storage;
+        const struct sockaddr_in6* sin6 =
+            (const struct sockaddr_in6*) storage;
         port = ntohs(sin6->sin6_port);
         if(shdw_connect_port_restricted(port)) {
-            if(IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) {
+            if(allow_wildcard &&
+               IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) {
                 serves_v6 = YES;
                 int v6only = 1;
                 socklen_t option_len = (socklen_t) sizeof(v6only);
@@ -901,6 +917,48 @@ static BOOL shdw_socket_bound_endpoint(int fd, uint16_t* out_port,
     return YES;
 }
 
+static BOOL shdw_socket_bound_endpoint(int fd, uint16_t* out_port,
+                                       BOOL* out_serves_v4,
+                                       BOOL* out_serves_v6) {
+    if(fd < 0 || !out_port || !out_serves_v4 || !out_serves_v6) {
+        return NO;
+    }
+
+    struct sockaddr_storage storage;
+    socklen_t length = (socklen_t) sizeof(storage);
+    if(getsockname(fd, (struct sockaddr*) &storage, &length) != 0) {
+        return NO;
+    }
+
+    return shdw_socket_classify_endpoint(&storage, length, YES, fd, out_port,
+                                         out_serves_v4, out_serves_v6);
+}
+
+// A connected datagram socket has one remote peer. Record that peer's
+// restricted-loopback endpoint alongside local bound endpoints; stream peers
+// stay out of the table.
+static BOOL shdw_socket_remote_endpoint(int fd, uint16_t* out_port,
+                                        BOOL* out_serves_v4,
+                                        BOOL* out_serves_v6) {
+    if(fd < 0 || !out_port || !out_serves_v4 || !out_serves_v6) {
+        return NO;
+    }
+
+    int type = 0;
+    if(!shdw_socket_fd_type(fd, &type) || type != SOCK_DGRAM) {
+        return NO;
+    }
+
+    struct sockaddr_storage storage;
+    socklen_t length = (socklen_t) sizeof(storage);
+    if(getpeername(fd, (struct sockaddr*) &storage, &length) != 0) {
+        return NO;
+    }
+
+    return shdw_socket_classify_endpoint(&storage, length, NO, fd, out_port,
+                                         out_serves_v4, out_serves_v6);
+}
+
 static void shdw_socket_owned_note_fd(int fd, BOOL listening,
                                       BOOL set_listening) {
     int saved_errno = errno;
@@ -908,6 +966,10 @@ static void shdw_socket_owned_note_fd(int fd, BOOL listening,
     BOOL serves_v4 = NO;
     BOOL serves_v6 = NO;
     BOOL tracked = shdw_socket_bound_endpoint(fd, &port, &serves_v4, &serves_v6);
+    if(!tracked) {
+        tracked = shdw_socket_remote_endpoint(fd, &port, &serves_v4,
+                                              &serves_v6);
+    }
 
     pthread_mutex_lock(&shdw_socket_owned_lock);
 
@@ -946,22 +1008,6 @@ static void shdw_socket_owned_note_fd(int fd, BOOL listening,
     errno = saved_errno;
 }
 
-static BOOL shdw_socket_fd_type(int fd, int* out_type) {
-    if(fd < 0 || !out_type) {
-        return NO;
-    }
-
-    int type = 0;
-    socklen_t option_len = (socklen_t) sizeof(type);
-    if(getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &option_len) != 0 ||
-       option_len < (socklen_t) sizeof(type)) {
-        return NO;
-    }
-
-    *out_type = type;
-    return YES;
-}
-
 static BOOL shdw_socket_owned_matches(int connect_fd, int family, uint16_t port) {
     int saved_errno = errno;
     int connect_type = 0;
@@ -984,7 +1030,17 @@ static BOOL shdw_socket_owned_matches(int connect_fd, int family, uint16_t port)
         uint16_t bound_port = 0;
         BOOL serves_v4 = NO;
         BOOL serves_v6 = NO;
-        if(!shdw_socket_bound_endpoint(fd, &bound_port, &serves_v4, &serves_v6)) {
+        BOOL has_local = shdw_socket_bound_endpoint(
+            fd, &bound_port, &serves_v4, &serves_v6);
+        uint16_t remote_port = 0;
+        BOOL remote_v4 = NO;
+        BOOL remote_v6 = NO;
+        BOOL has_remote = NO;
+        if(connect_type == SOCK_DGRAM) {
+            has_remote = shdw_socket_remote_endpoint(
+                fd, &remote_port, &remote_v4, &remote_v6);
+        }
+        if(!has_local && !has_remote) {
             shdw_socket_owned[i].used = NO;
             shdw_socket_owned[i].listening = NO;
             shdw_socket_owned[i].fd = -1;
@@ -1000,9 +1056,15 @@ static BOOL shdw_socket_owned_matches(int connect_fd, int family, uint16_t port)
             continue;
         }
 
-        if(bound_port == port &&
+        if(has_local && bound_port == port &&
            ((family == AF_INET && serves_v4) ||
             (family == AF_INET6 && serves_v6))) {
+            matched = YES;
+        }
+        if(connect_type == SOCK_DGRAM && has_remote &&
+           remote_port == port &&
+           ((family == AF_INET && remote_v4) ||
+            (family == AF_INET6 && remote_v6))) {
             matched = YES;
         }
     }
@@ -1068,6 +1130,15 @@ void shdw_socket_note_listen(int sockfd) {
 // endpoint too, including listeners it may not have bound itself.
 void shdw_socket_note_accept(int sockfd) {
     shdw_socket_owned_note_fd(sockfd, YES, YES);
+}
+
+void shdw_socket_note_remote(int sockfd) {
+    int saved_errno = errno;
+    int type = 0;
+    if(shdw_socket_fd_type(sockfd, &type) && type == SOCK_DGRAM) {
+        shdw_socket_owned_note_fd(sockfd, NO, NO);
+    }
+    errno = saved_errno;
 }
 
 static void shdw_socket_owned_clear_fd(int sockfd) {
@@ -1207,6 +1278,44 @@ static int replaced_setsockopt(int sockfd, int level, int option_name,
     if(external && result == 0) {
         shdw_socket_note_setsockopt(sockfd, level, option_name, option_value,
                                     option_len);
+    }
+    return result;
+}
+
+static ssize_t (*original_sendto)(int sockfd, const void *buffer,
+                                  size_t length, int flags,
+                                  const struct sockaddr *dest_addr,
+                                  socklen_t dest_len);
+static ssize_t replaced_sendto(int sockfd, const void *buffer, size_t length,
+                               int flags, const struct sockaddr *dest_addr,
+                               socklen_t dest_len) {
+    BOOL external = isCallerExternal();
+    if(external && dest_addr &&
+       shdw_socket_connect_denied(sockfd, dest_addr, dest_len)) {
+        shdw_detector_detected("connect");
+        errno = ECONNREFUSED;
+        return -1;
+    }
+
+    ssize_t result = original_sendto(sockfd, buffer, length, flags, dest_addr,
+                                     dest_len);
+    if(external && result >= 0) {
+        shdw_socket_note_remote(sockfd);
+    }
+    return result;
+}
+
+static ssize_t (*original_recvfrom)(int sockfd, void *buffer, size_t length,
+                                    int flags, struct sockaddr *src_addr,
+                                    socklen_t *src_len);
+static ssize_t replaced_recvfrom(int sockfd, void *buffer, size_t length,
+                                 int flags, struct sockaddr *src_addr,
+                                 socklen_t *src_len) {
+    BOOL external = isCallerExternal();
+    ssize_t result = original_recvfrom(sockfd, buffer, length, flags, src_addr,
+                                       src_len);
+    if(external && result >= 0) {
+        shdw_socket_note_remote(sockfd);
     }
     return result;
 }
@@ -1429,6 +1538,25 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
         }
         SHDWRebindClassicBindSlots("setsockopt", (void *)replaced_setsockopt, sym_setsockopt);
     }
+
+    // sendto/recvfrom cover datagram traffic to restricted loopback ports and
+    // record the remote peer of connected datagram sockets. sendto checks an
+    // explicit destination with the same policy as connect.
+    void* sym_sendto = shdw_resolve_libsystem("_sendto");
+    if(sym_sendto) {
+        if(![hooks hookFunction:sym_sendto withReplacement:replaced_sendto outOldPtr:(void **) &original_sendto]) {
+            [hooks hookRebindSymbol:@"sendto" withReplacement:replaced_sendto outOldPtr:(void **) &original_sendto];
+        }
+        SHDWRebindClassicBindSlots("sendto", (void *)replaced_sendto, sym_sendto);
+    }
+
+    void* sym_recvfrom = shdw_resolve_libsystem("_recvfrom");
+    if(sym_recvfrom) {
+        if(![hooks hookFunction:sym_recvfrom withReplacement:replaced_recvfrom outOldPtr:(void **) &original_recvfrom]) {
+            [hooks hookRebindSymbol:@"recvfrom" withReplacement:replaced_recvfrom outOldPtr:(void **) &original_recvfrom];
+        }
+        SHDWRebindClassicBindSlots("recvfrom", (void *)replaced_recvfrom, sym_recvfrom);
+    }
 }
 
 // Symbol policy for the sandbox C-function group (see dyld.x's
@@ -1460,8 +1588,10 @@ static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
     { "popen", (void*)&replaced_popen, (void* const*)&original_popen },
     { "posix_spawn", (void*)&replaced_posix_spawn, (void* const*)&original_posix_spawn },
     { "posix_spawnp", (void*)&replaced_posix_spawnp, (void* const*)&original_posix_spawnp },
+    { "recvfrom", (void*)&replaced_recvfrom, (void* const*)&original_recvfrom },
     { "sandbox_check", (void*)&replaced_sandbox_check, (void* const*)&original_sandbox_check },
     { "sandbox_check_by_audit_token", (void*)&replaced_sandbox_check_by_audit_token, (void* const*)&original_sandbox_check_by_audit_token },
+    { "sendto", (void*)&replaced_sendto, (void* const*)&original_sendto },
     { "setsockopt", (void*)&replaced_setsockopt, (void* const*)&original_setsockopt },
     { "sigaction", (void*)&replaced_sigaction, (void* const*)&original_sigaction },
     { "signal", (void*)&replaced_signal, (void* const*)&original_signal },

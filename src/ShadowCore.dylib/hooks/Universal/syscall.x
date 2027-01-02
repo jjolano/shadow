@@ -32,6 +32,7 @@ extern void shdw_socket_note_setsockopt(int sockfd, int level,
                                         int option_name,
                                         const void *option_value,
                                         socklen_t option_len);
+extern void shdw_socket_note_remote(int sockfd);
 
 // Forward declaration: shared post-success csops policy, defined in the
 // csops section below (used by the raw SYS_csops dispatch case).
@@ -628,6 +629,8 @@ SHDW_FWD_2(SOCKLISTEN, int, int)
 SHDW_FWD_3(DISCONNECTX, int, sae_associd_t, sae_connid_t)
 SHDW_FWD_3(ACCEPT, int, struct sockaddr *, socklen_t *)
 SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)
+SHDW_FWD_6(SENDTO, int, const void *, size_t, int, const struct sockaddr *, socklen_t)
+SHDW_FWD_6(RECVFROM, int, void *, size_t, int, struct sockaddr *, socklen_t *)
 
 static long shdw_fwd_CLOSE(int number, va_list args) {
     intptr_t a1 = va_arg(args, intptr_t);
@@ -1772,6 +1775,26 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                           number == SYS_accept_nocancel) {
                     (void) va_arg(inspect, struct sockaddr *);
                     (void) va_arg(inspect, socklen_t *);
+                } else if(number == SYS_sendto ||
+                          number == SYS_sendto_nocancel) {
+                    (void) va_arg(inspect, const void *);
+                    (void) va_arg(inspect, intptr_t);  // length
+                    (void) va_arg(inspect, intptr_t);  // flags
+                    const struct sockaddr* dest =
+                        va_arg(inspect, const struct sockaddr *);
+                    socklen_t destlen = (socklen_t) va_arg(inspect, intptr_t);
+                    sk_fd = fd;
+                    if(dest) {
+                        denied = shdw_socket_connect_denied(fd, dest, destlen);
+                    }
+                } else if(number == SYS_recvfrom ||
+                          number == SYS_recvfrom_nocancel) {
+                    (void) va_arg(inspect, void *);
+                    (void) va_arg(inspect, intptr_t);  // length
+                    (void) va_arg(inspect, intptr_t);  // flags
+                    (void) va_arg(inspect, struct sockaddr *);
+                    (void) va_arg(inspect, socklen_t *);
+                    sk_fd = fd;
                 } else if(number == SYS_close ||
                           number == SYS_close_nocancel) {
                     sk_fd = fd;
@@ -2086,6 +2109,14 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                    result >= 0) {
                     int saved_errno = errno;
                     shdw_socket_note_accept((int) result);
+                    errno = saved_errno;
+                } else if((number == SYS_sendto ||
+                           number == SYS_sendto_nocancel ||
+                           number == SYS_recvfrom ||
+                           number == SYS_recvfrom_nocancel) &&
+                          result >= 0) {
+                    int saved_errno = errno;
+                    shdw_socket_note_remote(sk_fd);
                     errno = saved_errno;
                 } else if(result == 0) {
                     int saved_errno = errno;
