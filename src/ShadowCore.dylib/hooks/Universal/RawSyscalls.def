@@ -218,13 +218,15 @@ SHADW_RAWSYSCALL(SYS_fstatfs64, FSTATFS, FSTATFS, 0, 0)
 SHADW_RAWSYSCALL(SYS_mount, PATHPATH, MOUNT, 0, 0)
 SHADW_RAWSYSCALL(SYS_unmount, PATH, P2I, 0, 0)
 // Restricted-loopback socket policy: the libc hooks in sandbox.x cover
-// connect/connectx/bind/listen/setsockopt; the raw paths mirror them.
-// connect/connect_nocancel/connectx deny unowned restricted loopback targets
-// after the app-owned endpoint check; bind/listen/setsockopt record app-owned
-// endpoints after success. Internal callers are untouched.
+// connect/connectx/disconnectx/bind/listen/setsockopt; the raw paths mirror
+// them. connect/connect_nocancel/connectx deny unowned restricted loopback
+// targets after the app-owned endpoint check; bind/listen/setsockopt record
+// app-owned endpoints after success and disconnectx clears the fd. Internal
+// callers are untouched.
 SHADW_RAWSYSCALL(SYS_connect, SOCKET, SOCKADDR, 0, 0)
 SHADW_RAWSYSCALL(SYS_connect_nocancel, SOCKET, SOCKADDR, 0, 0)
 SHADW_RAWSYSCALL(SYS_connectx, SOCKET, CONNECTX, 0, 0)
+SHADW_RAWSYSCALL(SYS_disconnectx, SOCKET, DISCONNECTX, 0, 0)
 SHADW_RAWSYSCALL(SYS_bind, SOCKET, SOCKADDR, 0, 0)
 SHADW_RAWSYSCALL(SYS_listen, SOCKET, SOCKLISTEN, 0, 0)
 SHADW_RAWSYSCALL(SYS_setsockopt, SOCKET, SETSOCKOPT, 0, 0)

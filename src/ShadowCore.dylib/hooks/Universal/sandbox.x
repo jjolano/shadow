@@ -1064,6 +1064,20 @@ void shdw_socket_note_listen(int sockfd) {
     shdw_socket_owned_note_fd(sockfd, YES, YES);
 }
 
+void shdw_socket_note_disconnect(int sockfd) {
+    int saved_errno = errno;
+    pthread_mutex_lock(&shdw_socket_owned_lock);
+    for(int i = 0; i < SHDW_SOCKET_OWNED_MAX; i++) {
+        if(shdw_socket_owned[i].used && shdw_socket_owned[i].fd == sockfd) {
+            shdw_socket_owned[i].used = NO;
+            shdw_socket_owned[i].listening = NO;
+            shdw_socket_owned[i].fd = -1;
+        }
+    }
+    pthread_mutex_unlock(&shdw_socket_owned_lock);
+    errno = saved_errno;
+}
+
 void shdw_socket_note_setsockopt(int sockfd, int level, int option_name,
                                  const void *option_value,
                                  socklen_t option_len) {
@@ -1113,6 +1127,18 @@ static int replaced_connectx(int sockfd, const sa_endpoints_t *endpoints,
 
     return original_connectx(sockfd, endpoints, associd, flags, iov, iovcnt,
                              lenp, connid);
+}
+
+static int (*original_disconnectx)(int sockfd, sae_associd_t associd,
+                                   sae_connid_t connid);
+static int replaced_disconnectx(int sockfd, sae_associd_t associd,
+                                sae_connid_t connid) {
+    BOOL external = isCallerExternal();
+    int result = original_disconnectx(sockfd, associd, connid);
+    if(external && result == 0) {
+        shdw_socket_note_disconnect(sockfd);
+    }
+    return result;
 }
 
 static int (*original_bind)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
@@ -1309,6 +1335,16 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
         SHDWRebindClassicBindSlots("connectx", (void *)replaced_connectx, sym_connectx);
     }
 
+    // disconnectx tears down a connectx association; clear the fd's tracked
+    // app-owned endpoint on success. Runtime-resolved and skipped when absent.
+    void* sym_disconnectx = shdw_resolve_libsystem("_disconnectx");
+    if(sym_disconnectx) {
+        if(![hooks hookFunction:sym_disconnectx withReplacement:replaced_disconnectx outOldPtr:(void **) &original_disconnectx]) {
+            [hooks hookRebindSymbol:@"disconnectx" withReplacement:replaced_disconnectx outOldPtr:(void **) &original_disconnectx];
+        }
+        SHDWRebindClassicBindSlots("disconnectx", (void *)replaced_disconnectx, sym_disconnectx);
+    }
+
     // bind/listen/setsockopt cover inbound listeners and SO_REUSEPORT. They
     // pass through to the kernel and only record app-owned endpoints so
     // restricted-loopback connect filtering does not block an app's own server.
@@ -1350,6 +1386,7 @@ static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
     { "bsd_signal", (void*)&replaced_bsd_signal, (void* const*)&original_bsd_signal },
     { "connect", (void*)&replaced_connect, (void* const*)&original_connect },
     { "connectx", (void*)&replaced_connectx, (void* const*)&original_connectx },
+    { "disconnectx", (void*)&replaced_disconnectx, (void* const*)&original_disconnectx },
     { "execl", (void*)&replaced_execl, NULL },
     { "execle", (void*)&replaced_execle, NULL },
     { "execlp", (void*)&replaced_execlp, NULL },

@@ -2,8 +2,9 @@
 
 Covers connect denial, app-owned bind/listen endpoints, SO_REUSEPORT
 registration, multiple listeners, IPv4/IPv6 wildcard and loopback matching,
-internal-caller pass-through, stale-fd pruning, and the shared helpers used by
-the raw syscall dispatch (connect, connectx, bind, listen, setsockopt).
+internal-caller pass-through, stale-fd pruning, connectx/disconnectx, and the
+shared helpers used by the raw syscall dispatch (connect, connectx, disconnectx,
+bind, listen, setsockopt).
 """
 
 import subprocess
@@ -36,9 +37,11 @@ connect_denied = brace_body(source, "BOOL shdw_socket_connect_denied(")
 connectx_denied = brace_body(source, "BOOL shdw_socket_connectx_denied(")
 note_bind = brace_body(source, "void shdw_socket_note_bind(")
 note_listen = brace_body(source, "void shdw_socket_note_listen(")
+note_disconnect = brace_body(source, "void shdw_socket_note_disconnect(")
 note_setsockopt = brace_body(source, "void shdw_socket_note_setsockopt(")
 connect = brace_body(source, "static int replaced_connect(")
 connectx = brace_body(source, "static int replaced_connectx(")
+disconnectx = brace_body(source, "static int replaced_disconnectx(")
 bind = brace_body(source, "static int replaced_bind(")
 listen = brace_body(source, "static int replaced_listen(")
 setsockopt = brace_body(source, "static int replaced_setsockopt(")
@@ -60,6 +63,15 @@ assert "original_connectx(" in connectx and \
        anchor(connectx, "shdw_socket_connectx_denied") < \
        anchor(connectx, 'shdw_detector_detected("connect")'), \
     "libc connectx hook must apply the shared endpoint policy"
+assert "original_disconnectx(" in disconnectx and \
+       "shdw_socket_note_disconnect(sockfd)" in disconnectx and \
+       "isCallerExternal()" in disconnectx and \
+       "if(external && result == 0)" in disconnectx, \
+    "libc disconnectx hook must clear tracking on external success"
+assert "pthread_mutex_lock(&shdw_socket_owned_lock)" in note_disconnect and \
+       "shdw_socket_owned[i].used = NO" in note_disconnect and \
+       "errno = saved_errno" in note_disconnect, \
+    "disconnect tracking clear must be locked and preserve errno"
 assert "SO_TYPE" in fd_type
 assert "bound_type != connect_type" in matches and \
        "!shdw_socket_owned[i].listening" in matches, \
@@ -84,12 +96,14 @@ for symbol, helper in (("bind", "shdw_socket_note_bind"),
 for number, fwd in (("SYS_connect", "SOCKADDR"),
                     ("SYS_connect_nocancel", "SOCKADDR"),
                     ("SYS_connectx", "CONNECTX"),
+                    ("SYS_disconnectx", "DISCONNECTX"),
                     ("SYS_bind", "SOCKADDR"),
                     ("SYS_listen", "SOCKLISTEN"),
                     ("SYS_setsockopt", "SETSOCKOPT")):
     anchor(raw_def, f"SHADW_RAWSYSCALL({number}, SOCKET, {fwd}, 0, 0)")
 for shape in ("SHDW_FWD_3(SOCKADDR, int, const struct sockaddr *, socklen_t)",
               "SHDW_FWD_2(SOCKLISTEN, int, int)",
+              "SHDW_FWD_3(DISCONNECTX, int, sae_associd_t, sae_connid_t)",
               "SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)"):
     anchor(syscall_source, shape)
 connectx_fwd = brace_body(syscall_source, "static long shdw_fwd_CONNECTX(")
@@ -118,6 +132,10 @@ assert "number == SYS_connectx" in pre_slice and \
        "const sa_endpoints_t* endpoints" in pre_slice and \
        connectx_deny < detect < forward, \
     "raw connectx denial must read endpoints and run before forwarding"
+assert "number == SYS_disconnectx" in pre_slice and \
+       "// sae_associd_t" in pre_slice and \
+       "// sae_connid_t" in pre_slice, \
+    "raw disconnectx must consume associd/connid and capture the fd"
 assert "sk_fd = fd;" in pre_slice and \
        "sk_level = (int) va_arg(inspect, intptr_t);" in pre_slice and \
        "sk_option = (int) va_arg(inspect, intptr_t);" in pre_slice and \
@@ -129,16 +147,19 @@ post_slice = dispatch[after:]
 assert "if(result == 0)" in post_slice and \
        "shdw_socket_note_bind(sk_fd)" in post_slice and \
        "shdw_socket_note_listen(sk_fd)" in post_slice and \
+       "shdw_socket_note_disconnect(sk_fd)" in post_slice and \
        "shdw_socket_note_setsockopt(" in post_slice, \
-    "raw bind/listen/setsockopt must record app-owned endpoints after success"
-for symbol in ("connect", "connectx", "bind", "listen", "setsockopt"):
+    "raw socket hooks must update owned endpoints after success"
+for symbol in ("connect", "connectx", "disconnectx", "bind", "listen",
+               "setsockopt"):
     assert f"hookFunction:sym_{symbol}" in install
     assert f'hookRebindSymbol:@"{symbol}"' in install
     assert f'SHDWRebindClassicBindSlots("{symbol}",' in install
 policy_start = anchor(
     source, "static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[]")
 policy = source[policy_start:anchor(source, "};", policy_start)]
-for symbol in ("connect", "connectx", "bind", "listen", "setsockopt"):
+for symbol in ("connect", "connectx", "disconnectx", "bind", "listen",
+               "setsockopt"):
     assert f'{{ "{symbol}",' in policy, \
         f"dlsym policy must expose {symbol} replacement"
 
@@ -181,6 +202,8 @@ static int replaced_connectx(int sockfd, const sa_endpoints_t *endpoints,
                              sae_associd_t associd, unsigned int flags,
                              const struct iovec *iov, unsigned int iovcnt,
                              size_t *lenp, sae_connid_t *connid);
+static int replaced_disconnectx(int sockfd, sae_associd_t associd,
+                                sae_connid_t connid);
 static int replaced_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 static int replaced_listen(int sockfd, int backlog);
 static int replaced_setsockopt(int sockfd, int level, int option_name,
@@ -201,6 +224,8 @@ static int (*original_connectx)(int sockfd, const sa_endpoints_t *endpoints,
                                 sae_associd_t associd, unsigned int flags,
                                 const struct iovec *iov, unsigned int iovcnt,
                                 size_t *lenp, sae_connid_t *connid);
+static int (*original_disconnectx)(int sockfd, sae_associd_t associd,
+                                   sae_connid_t connid);
 static int (*original_bind)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 static int (*original_listen)(int sockfd, int backlog);
 static int (*original_setsockopt)(int sockfd, int level, int option_name,
@@ -214,6 +239,10 @@ static sae_associd_t g_connectx_associd = 0;
 static unsigned int g_connectx_flags = 0;
 static unsigned int g_connectx_iovcnt = 0;
 static sae_connid_t g_connectx_connid = 0;
+static int g_disconnectx_calls = 0;
+static sae_associd_t g_disconnectx_associd = 0;
+static sae_connid_t g_disconnectx_connid = 0;
+static int g_disconnectx_result = 0;
 
 static void shdw_detector_detected(const char *reason) {
     (void)reason;
@@ -277,6 +306,15 @@ static int test_original_connect(int fd, const struct sockaddr *addr,
     (void)addrlen;
     g_connect_calls++;
     return g_connect_result;
+}
+
+static int test_original_disconnectx(int fd, sae_associd_t associd,
+                                     sae_connid_t connid) {
+    (void)fd;
+    g_disconnectx_calls++;
+    g_disconnectx_associd = associd;
+    g_disconnectx_connid = connid;
+    return g_disconnectx_result;
 }
 
 static int test_original_connectx(int fd, const sa_endpoints_t *endpoints,
@@ -363,6 +401,10 @@ static void reset_state(void) {
     g_connectx_flags = 0;
     g_connectx_iovcnt = 0;
     g_connectx_connid = 0;
+    g_disconnectx_calls = 0;
+    g_disconnectx_associd = 0;
+    g_disconnectx_connid = 0;
+    g_disconnectx_result = 0;
     g_bind_result = 0;
     g_listen_result = 0;
     g_setsockopt_result = 0;
@@ -666,6 +708,37 @@ static void test_connectx_policy(void) {
     assert(g_detector_calls == 0);
 }
 
+static void test_disconnectx_policy(void) {
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
+    assert(connect_v4(27042) == 0);
+    assert(replaced_disconnectx(4, 1, 2) == 0);
+    assert(g_disconnectx_calls == 1);
+    assert(g_disconnectx_associd == 1);
+    assert(g_disconnectx_connid == 2);
+    assert(connect_v4(27042) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
+    g_disconnectx_result = -1;
+    assert(replaced_disconnectx(4, 0, 0) == -1);
+    assert(connect_v4(27042) == 0);
+    assert(g_detector_calls == 0);
+
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
+    g_external = NO;
+    assert(replaced_disconnectx(4, 0, 0) == 0);
+    g_external = YES;
+    assert(connect_v4(27042) == 0);
+    assert(g_detector_calls == 0);
+}
+
 static void test_shared_raw_helpers(void) {
     reset_state();
     g_fd_type[4] = SOCK_STREAM;
@@ -707,11 +780,23 @@ static void test_shared_raw_helpers(void) {
     errno = EAGAIN;
     assert(shdw_socket_connectx_denied(3, &endpoints) == YES);
     assert(errno == EAGAIN);
+
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
+    assert(shdw_socket_connect_denied(3, (const struct sockaddr *)&sin,
+                                      sizeof(sin)) == NO);
+    errno = EAGAIN;
+    shdw_socket_note_disconnect(4);
+    assert(errno == EAGAIN);
+    assert(shdw_socket_connect_denied(3, (const struct sockaddr *)&sin,
+                                      sizeof(sin)) == YES);
 }
 
 int main(void) {
     original_connect = test_original_connect;
     original_connectx = test_original_connectx;
+    original_disconnectx = test_original_disconnectx;
     original_bind = test_original_bind;
     original_listen = test_original_listen;
     original_setsockopt = test_original_setsockopt;
@@ -726,6 +811,7 @@ int main(void) {
     test_tcp_listener_does_not_authorize_udp_connect();
     test_internal_and_stale_reuse();
     test_connectx_policy();
+    test_disconnectx_policy();
     test_shared_raw_helpers();
 
     puts("verify-sandbox-sockets: restricted-loopback socket coverage passed");
@@ -744,9 +830,11 @@ pieces = [
     connectx_denied,
     note_bind,
     note_listen,
+    note_disconnect,
     note_setsockopt,
     connect,
     connectx,
+    disconnectx,
     bind,
     listen,
     setsockopt,
