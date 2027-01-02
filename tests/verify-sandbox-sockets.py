@@ -2,9 +2,9 @@
 
 Covers connect denial, app-owned bind/listen/accept endpoints, SO_REUSEPORT
 registration, multiple listeners, IPv4/IPv6 wildcard and loopback matching,
-internal-caller pass-through, stale-fd pruning, connectx/disconnectx, and the
-shared helpers used by the raw syscall dispatch (connect, connectx, disconnectx,
-accept, bind, listen, setsockopt).
+internal-caller pass-through, stale-fd pruning, connectx/disconnectx/close, and
+the shared helpers used by the raw syscall dispatch (connect, connectx,
+disconnectx, accept, close, bind, listen, setsockopt).
 """
 
 import subprocess
@@ -38,12 +38,15 @@ connectx_denied = brace_body(source, "BOOL shdw_socket_connectx_denied(")
 note_accept = brace_body(source, "void shdw_socket_note_accept(")
 note_bind = brace_body(source, "void shdw_socket_note_bind(")
 note_listen = brace_body(source, "void shdw_socket_note_listen(")
+note_clear = brace_body(source, "static void shdw_socket_owned_clear_fd(")
 note_disconnect = brace_body(source, "void shdw_socket_note_disconnect(")
+note_close = brace_body(source, "void shdw_socket_note_close(")
 note_setsockopt = brace_body(source, "void shdw_socket_note_setsockopt(")
 connect = brace_body(source, "static int replaced_connect(")
 connectx = brace_body(source, "static int replaced_connectx(")
 disconnectx = brace_body(source, "static int replaced_disconnectx(")
 accept_hook = brace_body(source, "static int replaced_accept(")
+close_hook = brace_body(source, "static int replaced_close(")
 bind = brace_body(source, "static int replaced_bind(")
 listen = brace_body(source, "static int replaced_listen(")
 setsockopt = brace_body(source, "static int replaced_setsockopt(")
@@ -77,10 +80,18 @@ assert "original_accept(" in accept_hook and \
     "libc accept hook must track external accepted sockets"
 assert "shdw_socket_owned_note_fd(sockfd, YES, YES)" in note_accept, \
     "accepted stream sockets must be tracked as server-side endpoints"
-assert "pthread_mutex_lock(&shdw_socket_owned_lock)" in note_disconnect and \
-       "shdw_socket_owned[i].used = NO" in note_disconnect and \
-       "errno = saved_errno" in note_disconnect, \
-    "disconnect tracking clear must be locked and preserve errno"
+assert "original_close(" in close_hook and \
+       "shdw_socket_note_close(fd)" in close_hook and \
+       "isCallerExternal()" in close_hook and \
+       "if(external && result == 0)" in close_hook, \
+    "libc close hook must clear tracking on external success"
+assert "pthread_mutex_lock(&shdw_socket_owned_lock)" in note_clear and \
+       "shdw_socket_owned[i].used = NO" in note_clear and \
+       "errno = saved_errno" in note_clear, \
+    "endpoint clear must be locked and preserve errno"
+assert "shdw_socket_owned_clear_fd(sockfd)" in note_disconnect and \
+       "shdw_socket_owned_clear_fd(sockfd)" in note_close, \
+    "disconnectx and close must clear tracked endpoints"
 assert "SO_TYPE" in fd_type
 assert "bound_type != connect_type" in matches and \
        "!shdw_socket_owned[i].listening" in matches, \
@@ -108,6 +119,8 @@ for number, fwd in (("SYS_connect", "SOCKADDR"),
                     ("SYS_disconnectx", "DISCONNECTX"),
                     ("SYS_accept", "ACCEPT"),
                     ("SYS_accept_nocancel", "ACCEPT"),
+                    ("SYS_close", "CLOSE"),
+                    ("SYS_close_nocancel", "CLOSE"),
                     ("SYS_bind", "SOCKADDR"),
                     ("SYS_listen", "SOCKLISTEN"),
                     ("SYS_setsockopt", "SETSOCKOPT")):
@@ -118,6 +131,10 @@ for shape in ("SHDW_FWD_3(SOCKADDR, int, const struct sockaddr *, socklen_t)",
               "SHDW_FWD_3(ACCEPT, int, struct sockaddr *, socklen_t *)",
               "SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)"):
     anchor(syscall_source, shape)
+close_fwd = brace_body(syscall_source, "static long shdw_fwd_CLOSE(")
+assert "va_arg(args, intptr_t)" in close_fwd and \
+       "original_syscall(number, (int) a1)" in close_fwd, \
+    "raw close forwarder must pass the fd as int"
 connectx_fwd = brace_body(syscall_source, "static long shdw_fwd_CONNECTX(")
 for assignment in ("intptr_t a1 =", "intptr_t a2 =", "intptr_t a3 =",
                    "intptr_t a4 =", "intptr_t a5 =", "intptr_t a6 =",
@@ -153,6 +170,9 @@ assert "number == SYS_accept ||" in pre_slice and \
        "va_arg(inspect, struct sockaddr *)" in pre_slice and \
        "va_arg(inspect, socklen_t *)" in pre_slice, \
     "raw accept must consume addr/addrlen arguments"
+assert "number == SYS_close ||" in pre_slice and \
+       "number == SYS_close_nocancel" in pre_slice, \
+    "raw close must capture its fd"
 assert "sk_fd = fd;" in pre_slice and \
        "sk_level = (int) va_arg(inspect, intptr_t);" in pre_slice and \
        "sk_option = (int) va_arg(inspect, intptr_t);" in pre_slice and \
@@ -166,21 +186,22 @@ assert "if(result == 0)" in post_slice and \
        "shdw_socket_note_listen(sk_fd)" in post_slice and \
        "shdw_socket_note_disconnect(sk_fd)" in post_slice and \
        "shdw_socket_note_accept((int) result)" in post_slice and \
+       "shdw_socket_note_close(sk_fd)" in post_slice and \
        "shdw_socket_note_setsockopt(" in post_slice, \
     "raw socket hooks must update owned endpoints after success"
 assert "(number == SYS_accept || number == SYS_accept_nocancel)" in post_slice and \
        "result >= 0" in post_slice, \
     "raw accept must track the returned fd"
-for symbol in ("accept", "connect", "connectx", "disconnectx", "bind", "listen",
-               "setsockopt"):
+for symbol in ("accept", "close", "connect", "connectx", "disconnectx", "bind",
+               "listen", "setsockopt"):
     assert f"hookFunction:sym_{symbol}" in install
     assert f'hookRebindSymbol:@"{symbol}"' in install
     assert f'SHDWRebindClassicBindSlots("{symbol}",' in install
 policy_start = anchor(
     source, "static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[]")
 policy = source[policy_start:anchor(source, "};", policy_start)]
-for symbol in ("accept", "connect", "connectx", "disconnectx", "bind", "listen",
-               "setsockopt"):
+for symbol in ("accept", "close", "connect", "connectx", "disconnectx", "bind",
+               "listen", "setsockopt"):
     assert f'{{ "{symbol}",' in policy, \
         f"dlsym policy must expose {symbol} replacement"
 
@@ -227,6 +248,7 @@ static int replaced_disconnectx(int sockfd, sae_associd_t associd,
                                 sae_connid_t connid);
 static int replaced_accept(int sockfd, struct sockaddr *addr,
                            socklen_t *addrlen);
+static int replaced_close(int fd);
 static int replaced_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 static int replaced_listen(int sockfd, int backlog);
 static int replaced_setsockopt(int sockfd, int level, int option_name,
@@ -251,6 +273,7 @@ static int (*original_disconnectx)(int sockfd, sae_associd_t associd,
                                    sae_connid_t connid);
 static int (*original_accept)(int sockfd, struct sockaddr *addr,
                               socklen_t *addrlen);
+static int (*original_close)(int fd);
 static int (*original_bind)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 static int (*original_listen)(int sockfd, int backlog);
 static int (*original_setsockopt)(int sockfd, int level, int option_name,
@@ -270,6 +293,8 @@ static sae_connid_t g_disconnectx_connid = 0;
 static int g_disconnectx_result = 0;
 static int g_accept_calls = 0;
 static int g_accept_result = 5;
+static int g_close_calls = 0;
+static int g_close_result = 0;
 
 static void shdw_detector_detected(const char *reason) {
     (void)reason;
@@ -354,6 +379,12 @@ static int test_original_accept(int fd, struct sockaddr *addr,
         g_fd_type[g_accept_result] = SOCK_STREAM;
     }
     return g_accept_result;
+}
+
+static int test_original_close(int fd) {
+    (void)fd;
+    g_close_calls++;
+    return g_close_result;
 }
 
 static int test_original_disconnectx(int fd, sae_associd_t associd,
@@ -455,6 +486,8 @@ static void reset_state(void) {
     g_disconnectx_result = 0;
     g_accept_calls = 0;
     g_accept_result = 5;
+    g_close_calls = 0;
+    g_close_result = 0;
     g_bind_result = 0;
     g_listen_result = 0;
     g_setsockopt_result = 0;
@@ -782,6 +815,35 @@ static void test_accept_policy(void) {
     assert(g_detector_calls == 1);
 }
 
+static void test_close_policy(void) {
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
+    assert(connect_v4(27042) == 0);
+    assert(replaced_close(4) == 0);
+    assert(g_close_calls == 1);
+    assert(connect_v4(27042) == -1);
+    assert(errno == ECONNREFUSED);
+    assert(g_detector_calls == 1);
+
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
+    g_close_result = -1;
+    assert(replaced_close(4) == -1);
+    assert(connect_v4(27042) == 0);
+    assert(g_detector_calls == 0);
+
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
+    g_external = NO;
+    assert(replaced_close(4) == 0);
+    g_external = YES;
+    assert(connect_v4(27042) == 0);
+    assert(g_detector_calls == 0);
+}
+
 static void test_disconnectx_policy(void) {
     reset_state();
     bind_v4(4, INADDR_LOOPBACK, 27042);
@@ -865,6 +927,17 @@ static void test_shared_raw_helpers(void) {
     assert(errno == EAGAIN);
     assert(shdw_socket_connect_denied(3, (const struct sockaddr *)&sin,
                                       sizeof(sin)) == YES);
+
+    reset_state();
+    bind_v4(4, INADDR_LOOPBACK, 27042);
+    listen_fd(4);
+    assert(shdw_socket_connect_denied(3, (const struct sockaddr *)&sin,
+                                      sizeof(sin)) == NO);
+    errno = EAGAIN;
+    shdw_socket_note_close(4);
+    assert(errno == EAGAIN);
+    assert(shdw_socket_connect_denied(3, (const struct sockaddr *)&sin,
+                                      sizeof(sin)) == YES);
 }
 
 int main(void) {
@@ -872,6 +945,7 @@ int main(void) {
     original_connectx = test_original_connectx;
     original_disconnectx = test_original_disconnectx;
     original_accept = test_original_accept;
+    original_close = test_original_close;
     original_bind = test_original_bind;
     original_listen = test_original_listen;
     original_setsockopt = test_original_setsockopt;
@@ -888,6 +962,7 @@ int main(void) {
     test_connectx_policy();
     test_disconnectx_policy();
     test_accept_policy();
+    test_close_policy();
     test_shared_raw_helpers();
 
     puts("verify-sandbox-sockets: restricted-loopback socket coverage passed");
@@ -906,13 +981,16 @@ pieces = [
     connectx_denied,
     note_bind,
     note_listen,
+    note_clear,
     note_disconnect,
+    note_close,
     note_accept,
     note_setsockopt,
     connect,
     connectx,
     disconnectx,
     accept_hook,
+    close_hook,
     bind,
     listen,
     setsockopt,

@@ -1070,7 +1070,7 @@ void shdw_socket_note_accept(int sockfd) {
     shdw_socket_owned_note_fd(sockfd, YES, YES);
 }
 
-void shdw_socket_note_disconnect(int sockfd) {
+static void shdw_socket_owned_clear_fd(int sockfd) {
     int saved_errno = errno;
     pthread_mutex_lock(&shdw_socket_owned_lock);
     for(int i = 0; i < SHDW_SOCKET_OWNED_MAX; i++) {
@@ -1082,6 +1082,14 @@ void shdw_socket_note_disconnect(int sockfd) {
     }
     pthread_mutex_unlock(&shdw_socket_owned_lock);
     errno = saved_errno;
+}
+
+void shdw_socket_note_disconnect(int sockfd) {
+    shdw_socket_owned_clear_fd(sockfd);
+}
+
+void shdw_socket_note_close(int sockfd) {
+    shdw_socket_owned_clear_fd(sockfd);
 }
 
 void shdw_socket_note_setsockopt(int sockfd, int level, int option_name,
@@ -1143,6 +1151,16 @@ static int replaced_accept(int sockfd, struct sockaddr *addr,
     int result = original_accept(sockfd, addr, addrlen);
     if(external && result >= 0) {
         shdw_socket_note_accept(result);
+    }
+    return result;
+}
+
+static int (*original_close)(int fd);
+static int replaced_close(int fd) {
+    BOOL external = isCallerExternal();
+    int result = original_close(fd);
+    if(external && result == 0) {
+        shdw_socket_note_close(fd);
     }
     return result;
 }
@@ -1363,6 +1381,18 @@ void shdw_universal_sandbox(SHDWHookSession* hooks) {
         SHDWRebindClassicBindSlots("disconnectx", (void *)replaced_disconnectx, sym_disconnectx);
     }
 
+    // close clears a tracked endpoint as soon as the descriptor is released.
+    void* sym_close = shdw_resolve_libsystem("_close");
+    if(sym_close) {
+        if(![hooks hookFunction:sym_close withReplacement:replaced_close outOldPtr:(void **) &original_close]) {
+            [hooks hookRebindSymbol:@"close" withReplacement:replaced_close outOldPtr:(void **) &original_close];
+        }
+        if(!original_close) {
+            original_close = (int (*)(int)) sym_close;
+        }
+        SHDWRebindClassicBindSlots("close", (void *)replaced_close, sym_close);
+    }
+
     // accept records the accepted stream socket's local endpoint as app-owned
     // even when the listener was inherited rather than bound through our hooks.
     void* sym_accept = shdw_resolve_libsystem("_accept");
@@ -1413,6 +1443,7 @@ static const shdw_sym_policy_entry_t shdw_sandbox_sym_policy_table[] = {
     { "accept", (void*)&replaced_accept, (void* const*)&original_accept },
     { "bind", (void*)&replaced_bind, (void* const*)&original_bind },
     { "bsd_signal", (void*)&replaced_bsd_signal, (void* const*)&original_bsd_signal },
+    { "close", (void*)&replaced_close, (void* const*)&original_close },
     { "connect", (void*)&replaced_connect, (void* const*)&original_connect },
     { "connectx", (void*)&replaced_connectx, (void* const*)&original_connectx },
     { "disconnectx", (void*)&replaced_disconnectx, (void* const*)&original_disconnectx },

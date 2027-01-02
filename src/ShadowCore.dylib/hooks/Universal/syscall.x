@@ -27,6 +27,7 @@ extern void shdw_socket_note_accept(int sockfd);
 extern void shdw_socket_note_bind(int sockfd);
 extern void shdw_socket_note_listen(int sockfd);
 extern void shdw_socket_note_disconnect(int sockfd);
+extern void shdw_socket_note_close(int sockfd);
 extern void shdw_socket_note_setsockopt(int sockfd, int level,
                                         int option_name,
                                         const void *option_value,
@@ -627,6 +628,11 @@ SHDW_FWD_2(SOCKLISTEN, int, int)
 SHDW_FWD_3(DISCONNECTX, int, sae_associd_t, sae_connid_t)
 SHDW_FWD_3(ACCEPT, int, struct sockaddr *, socklen_t *)
 SHDW_FWD_5(SETSOCKOPT, int, int, int, const void *, socklen_t)
+
+static long shdw_fwd_CLOSE(int number, va_list args) {
+    intptr_t a1 = va_arg(args, intptr_t);
+    return original_syscall(number, (int) a1);
+}
 
 // connectx(fd, endpoints, associd, flags, iov, iovcnt, lenp, connidp).
 static long shdw_fwd_CONNECTX(int number, va_list args) {
@@ -1766,6 +1772,9 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                           number == SYS_accept_nocancel) {
                     (void) va_arg(inspect, struct sockaddr *);
                     (void) va_arg(inspect, socklen_t *);
+                } else if(number == SYS_close ||
+                          number == SYS_close_nocancel) {
+                    sk_fd = fd;
                 } else if(number == SYS_bind) {
                     (void) va_arg(inspect, const struct sockaddr *);
                     (void) va_arg(inspect, intptr_t);  // socklen_t
@@ -2086,6 +2095,9 @@ static long shdw_syscall_dispatch(int number, BOOL ext, va_list args) {
                         shdw_socket_note_listen(sk_fd);
                     } else if(number == SYS_disconnectx) {
                         shdw_socket_note_disconnect(sk_fd);
+                    } else if(number == SYS_close ||
+                              number == SYS_close_nocancel) {
+                        shdw_socket_note_close(sk_fd);
                     } else if(number == SYS_setsockopt) {
                         shdw_socket_note_setsockopt(
                             sk_fd, sk_level, sk_option, sk_optval, sk_optlen);
